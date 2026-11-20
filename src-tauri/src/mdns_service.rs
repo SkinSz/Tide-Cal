@@ -749,4 +749,39 @@ mod browse_loop_tests {
         assert_eq!(src.start_calls.load(Ordering::SeqCst), 2);
         assert_eq!(pushed.first().map(String::as_str), Some("a"));
     }
+
+    /// TD-111: the added event carries ALL resolved addresses (`hosts`), never
+    /// link-local ones (fe80::/10 with or without a zone, 169.254/16), in a
+    /// fixed order (IPv4 first, then global IPv6, each ascending), at most 4,
+    /// without duplicates, independent of the order mDNS delivered them in.
+    #[test]
+    fn td111_added_event_forwards_all_non_link_local_addresses_in_fixed_order_bounded() {
+        let mk = |addrs: &[&str]| DiscoveredService {
+            instance_name: "a-1".to_string(),
+            addresses: addrs.iter().map(|a| a.to_string()).collect(),
+            port: 47471,
+            txt: HashMap::new(),
+        };
+        let hosts = |addrs: &[&str]| -> Vec<String> {
+            let ev = added_event(&mk(addrs)).expect("event");
+            let v = serde_json::to_value(&ev).unwrap();
+            v["hosts"]
+                .as_array()
+                .unwrap_or_else(|| panic!("event has no `hosts` array: {v}"))
+                .iter()
+                .map(|h| h.as_str().unwrap().to_string())
+                .collect()
+        };
+        // all forwarded, link-local dropped, v4 before v6, deterministic
+        let a = hosts(&["2001:db8::1", "fe80::1%7", "192.0.2.9", "fe80::2", "169.254.3.4", "192.0.2.7"]);
+        assert_eq!(a, vec!["192.0.2.7", "192.0.2.9", "2001:db8::1"]);
+        // same set, other arrival order, same result
+        let b = hosts(&["192.0.2.7", "192.0.2.9", "fe80::1%7", "2001:db8::1"]);
+        assert_eq!(a, b);
+        // bounded at 4, duplicates removed
+        let many = hosts(&["10.0.0.1", "10.0.0.2", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6"]);
+        assert_eq!(many, vec!["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]);
+        // only link-local addresses: nothing to dial, no event
+        assert!(added_event(&mk(&["fe80::1%7", "169.254.1.1"])).is_none());
+    }
 }
