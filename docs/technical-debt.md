@@ -143,20 +143,22 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-110 | Test suite inventory: levels, stand-ins, duplicates, transport coverage | OPEN | TD-109 |
 | TD-111 | Windows dials a paired device at an unreachable IPv6 link-local address first; sync fails silently | OPEN | TD-105 |
 | TD-112 | Reminder notification text should read "<event> starts in <time>" | OPEN | - |
+| TD-113 | The app window does not notice when its sidecar dies | OPEN | TD-105 |
+| TD-114 | Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded | OPEN | TD-082 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
 | FIXED | 34 |
-| OPEN | 49 |
+| OPEN | 51 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 6 |
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 6 |
 | MERGED | 1 |
-| **Total** | **111** |
+| **Total** | **113** |
 
 ---
 
@@ -1075,3 +1077,15 @@ Count per status:
 - **Title:** A reminder notification currently shows the event title and "Starts YYYY-MM-DD HH:MM". Requested: "<event name> starts in <reminder time>" (e.g. "Dentist starts in 10 minutes"), with minute precision.
 - **Priority:** 3/10 — LOW (wording)
 - **Status:** OPEN (requested change)
+
+## TD-113 — The app window does not notice when its sidecar dies
+- **ID:** TD-113
+- **Title:** When the sidecar process exits (observed: SIGSEGV on 2026-11-20), the app window keeps running without a backend: no sync, no reminders, no log line from the shell and no message to the user. The listener on the sync port is gone, so other devices cannot reach this one either. Required: detect the exit, log it, tell the user plainly, and restart the sidecar (or offer to).
+- **Priority:** 7/10 — HIGH (silent loss of sync and reminders until the user restarts the app)
+- **Status:** OPEN (OBSERVED: app process alive, sidecar process gone, last log line 26 s before the crash)
+
+## TD-114 — Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded
+- **ID:** TD-114
+- **Title:** The shell's build script copies the sidecar's resources (including the native database module) into src-tauri/target/debug/ in place. Rebuilding the shell while a dev instance runs from that folder (for example a running `tauri dev` reacting to a source change, plus another build in the same checkout) overwrites a native module the running sidecar has loaded, which crashes it with SIGSEGV. Observed 2026-11-20 (timestamps: edit 02:08:30, app restart 02:08:31, sidecar start 02:08:36, module rewritten 02:08:39, crash 02:09:01); earlier sidecar crashes on 2026-11-13/14 fit the same pattern (INFERRED). Development only; installed builds are not affected. Mitigation in use: never build in the checkout a dev instance runs from; use a separate worktree.
+- **Priority:** 3/10 — LOW (development only)
+- **Status:** OPEN
