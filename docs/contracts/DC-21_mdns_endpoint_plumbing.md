@@ -112,7 +112,10 @@ be talked to.
 
      (a) PUSH: `mdns_event` notifications. Rust -> sidecar, one
          per browse transition: { kind: "added" | "removed",
-         instance_name, host, port, interface, observed_at }.
+         instance_name, hosts[], port, interface, observed_at }
+         (hosts: all resolved addresses of that answer; link-local,
+         unspecified and IPv4-mapped link-local addresses removed;
+         see D7).
          The sidecar maintains an in-memory endpoint cache keyed
          by instance_name (DC-11 §3.4 shape: TTL-bound,
          non-authoritative, deletable without consequence).
@@ -223,8 +226,8 @@ be talked to.
      events carry the same instance name and the (possibly new)
      port; browse results on a new interface update cache entries
      in place (keyed by instance_name; host may differ per
-     interface — cache keeps the MOST RECENTLY OBSERVED host per
-     DC-11 §3.4's last_seen semantics).
+     interface — cache keeps the MOST RECENTLY OBSERVED answer, with
+     all of its addresses, per DC-11 §3.4's last_seen semantics).
 
 5.3  SHUTDOWN (DECIDED)
 
@@ -280,10 +283,8 @@ be talked to.
 
   - Enabling the `mdns` cargo feature by default in release builds
     (DC-15 packaging scope; feature stays opt-in for dev).
-  - IPv6/interface-specific dial preferences (implementation agent
-    may need to pick a concrete host from multi-address browse
-    results; any deterministic choice within DC-11 §3.4 semantics
-    is acceptable and must be documented in the PR).
+  - IPv6/interface-specific dial preferences beyond D7 (D7 now fixes
+    the order among multiple addresses).
   - Endpoint reachability probing before scheduling (v1 dials
     optimistically; no pre-probe).
 
@@ -321,9 +322,18 @@ D5. Peers table gains last_endpoint_host/port/seen (nullable,
 D6. Last-known endpoints written ONLY after a successful
     authenticated session; never from browse results; never
     cleared on browse removal. DECIDED (§4.2).
-D7. Endpoint source precedence: live mDNS cache > last-known
-    endpoint > skip-with-log. Stale cache entries never shadow
-    last-known. DECIDED (§4.3).
+D7. Dial order for one attempt: the last-known endpoint (the
+    address that worked last) first, then the addresses of the live
+    mDNS answer (IPv4, then global IPv6), without duplicates; all
+    are tried within the same attempt and a failing address never
+    ends it. Link-local addresses are dropped everywhere. Memory
+    keeps only the latest answer per announcement (at most 4
+    addresses, replaced on each answer; one entry per device is open
+    debt TD-115, since an announcement name changes when a device
+    restarts); disk keeps exactly one address per
+    device, the last one that worked. With no address at all the
+    attempt reports that and the shell says what to do. Stale cache
+    entries never resolve. DECIDED (§4.3).
 D8. Startup is order-independent via idempotent snapshot + port
     exchange; no startup state machine. DECIDED (§5.1).
 D9. All failure modes degrade Tier-1 style: mdns off ->

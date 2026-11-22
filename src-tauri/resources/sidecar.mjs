@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "82880abd6d64c130c87e7e9a18271273b431c285" : "unknown",
+    commit: true ? "29eac152455067fea2300f810ba89b664fc56747" : "unknown",
     dirty: true ? true : false,
-    label: true ? "82880abd6d64-dirty" : "unknown"
+    label: true ? "29eac1524550-dirty" : "unknown"
   };
 }
 
@@ -6508,6 +6508,9 @@ function localIpHint() {
   return "127.0.0.1";
 }
 
+// src/network/endpoint_bridge.ts
+import { isIP } from "node:net";
+
 // src/network/discovery.ts
 import { createHash, randomBytes as randomBytes4 } from "node:crypto";
 var PROTOCOL_VERSION = "1";
@@ -6553,6 +6556,40 @@ function buildTxtRecord(opts) {
 }
 
 // src/network/endpoint_bridge.ts
+var MAX_CANDIDATES = 4;
+function canonicalHost(host) {
+  const bare = host.split("%")[0];
+  const fam = isIP(bare);
+  if (fam === 4) return bare;
+  if (fam === 6) return new URL(`http://[${bare}]`).hostname.slice(1, -1);
+  return null;
+}
+function isLinkLocalOrInvalid(host) {
+  const canon = canonicalHost(host);
+  if (canon === null) return true;
+  if (!canon.includes(":")) return canon === "0.0.0.0" || canon.startsWith("169.254.");
+  if (canon === "::") return true;
+  if (canon.startsWith("::ffff:")) {
+    const [hi, lo] = canon.slice(7).split(":");
+    if (hi === "a9fe") return true;
+    if (hi === "0" && (lo === void 0 || lo === "0")) return true;
+  }
+  const first = parseInt(canon.split(":")[0] || "0", 16);
+  return (first & 65472) === 65152;
+}
+function normalizeHosts(hosts) {
+  const seen = /* @__PURE__ */ new Set();
+  const v4 = [];
+  const v6 = [];
+  for (const h2 of hosts) {
+    if (typeof h2 !== "string" || isLinkLocalOrInvalid(h2)) continue;
+    const canon = canonicalHost(h2);
+    if (seen.has(canon)) continue;
+    seen.add(canon);
+    (canon.includes(":") ? v6 : v4).push(canon);
+  }
+  return [...v4, ...v6].slice(0, MAX_CANDIDATES);
+}
 var EndpointCache = class {
   constructor(now = Date.now) {
     this.now = now;
@@ -6571,7 +6608,7 @@ var EndpointCache = class {
     }
     this.entries.set(event.instance_name, {
       deviceId,
-      host: event.host,
+      hosts: normalizeHosts(Array.isArray(event.hosts) ? event.hosts : []),
       port: event.port,
       expiresAt: this.now() + Math.max(0, event.ttl_ms)
     });
@@ -6597,7 +6634,7 @@ var EndpointCache = class {
     for (const entry of this.entries.values()) {
       if (entry.deviceId !== deviceId) continue;
       if (entry.expiresAt <= ts) continue;
-      return { host: entry.host, port: entry.port };
+      return { hosts: entry.hosts, port: entry.port };
     }
     return void 0;
   }
@@ -6616,12 +6653,19 @@ function matchInstanceToPeer(instanceName, pairedDeviceIds) {
   }
   return void 0;
 }
-function resolveEndpoint(cache, source, deviceId) {
-  const live = cache.getForDevice(deviceId);
-  if (live !== void 0) return { deviceId, endpoint: live };
+function resolveCandidates(cache, source, deviceId) {
+  const out = [];
+  const add2 = (c) => {
+    if (isLinkLocalOrInvalid(c.host)) return;
+    const host = canonicalHost(c.host);
+    if (out.some((o) => o.host === host && o.port === c.port)) return;
+    out.push({ host, port: c.port });
+  };
   const last = source.lastKnown(deviceId);
-  if (last !== null) return { deviceId, endpoint: { host: last.host, port: last.port } };
-  return void 0;
+  if (last !== null) add2({ host: last.host, port: last.port });
+  const live = cache.getForDevice(deviceId);
+  if (live !== void 0) for (const h2 of live.hosts) add2({ host: h2, port: live.port });
+  return out;
 }
 
 // src/interop/ics_shared.ts
@@ -10463,15 +10507,8 @@ var defaultLog2 = (message) => {
   console.log(`[tide-scheduler] ${message}`);
 };
 function makeSessionOpener(deps) {
-  return async ({ deviceId, endpoint }) => {
-    const session = await withTimeout(
-      connectSync(deps.privateKey, endpoint.host, endpoint.port),
-      SYNC_CONNECT_TIMEOUT_MS,
-      `sync connect timed out waiting for peer ${endpoint.host}:${endpoint.port} (no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`
-    );
-    session.dialEndpoint = { host: endpoint.host, port: endpoint.port };
-    session.deviceId = deviceId;
-    await deps.runSession(session);
+  return async ({ deviceId, candidates }) => {
+    await deps.dial(deviceId, candidates);
     return true;
   };
 }
@@ -10519,7 +10556,7 @@ var SchedulerRuntime = class {
     const delay = Math.max(0, decision.fireAtMs - this.deps.now());
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      const availablePeers = this.deps.listPeers().filter((p) => p.endpoint !== null).map((p) => p.deviceId);
+      const availablePeers = this.deps.listPeers().filter((p) => p.candidates.length > 0).map((p) => p.deviceId);
       this.consume(this.scheduler.onDebounceFired(availablePeers), { manual: false });
     }, delay);
   }
@@ -10556,7 +10593,7 @@ var SchedulerRuntime = class {
   // Session lifecycle (§4.1 one session per peer, §4.2 concurrency cap)
   // ------------------------------------------------------------------
   async attempt(peer, manual) {
-    if (peer.endpoint === null) {
+    if (peer.candidates.length === 0) {
       this.log(`peer ${peer.deviceId}: no endpoint known \u2014 skipped`);
       this.deps.onPeerUnreachable?.();
       return;
@@ -10575,7 +10612,7 @@ var SchedulerRuntime = class {
     try {
       success = await this.deps.openSession({
         deviceId: peer.deviceId,
-        endpoint: peer.endpoint
+        candidates: peer.candidates
       });
     } catch (err2) {
       this.log(
@@ -11600,6 +11637,12 @@ function notifyDataChanged(stats, sink) {
   } catch {
   }
 }
+var IdentityMismatchError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "IdentityMismatchError";
+  }
+};
 var SyncRefusedError = class extends Error {
   constructor(decision, deviceId) {
     super(`sync refused: ${decision}${deviceId !== void 0 ? " " + shortDeviceId(deviceId) : ""}`);
@@ -11802,7 +11845,7 @@ var SyncManager = class {
           ed25519ToX25519PublicKey(new Uint8Array(row.public_key))
         ).toString("hex") : null;
         if (row === void 0 || trustedX25519Hex !== remoteX25519Hex) {
-          throw new Error(
+          throw new IdentityMismatchError(
             `DC-21 D3 identity mismatch: endpoint attributed to ${shortDeviceId(expectedDeviceId)} presented a different handshake key \u2014 session aborted, endpoint NOT persisted (DC-11 \xA74.6 silent drop)`
           );
         }
@@ -12372,43 +12415,79 @@ function withTimeout(p, ms, message) {
     }
   })();
 }
+function candidatesForPeer(cache, p) {
+  return resolveCandidates(
+    cache,
+    {
+      deviceIds: () => [p.device_id],
+      lastKnown: () => p.last_endpoint_host != null && p.last_endpoint_port != null && p.last_endpoint_seen != null ? { host: p.last_endpoint_host, port: p.last_endpoint_port, seen: p.last_endpoint_seen } : null
+    },
+    p.device_id
+  );
+}
+var NoCandidateSyncedError = class extends Error {
+  constructor(attempts) {
+    super(
+      attempts.length === 0 ? "no address to dial for this device" : `no address synced: ` + attempts.map((a) => `${a.host}:${a.port} ${a.outcome}${a.detail ? ` (${a.detail})` : ""}`).join(", ")
+    );
+    this.attempts = attempts;
+    this.name = "NoCandidateSyncedError";
+  }
+  attempts;
+};
+async function dialCandidates(sync, deviceId, candidates) {
+  const attempts = [];
+  for (const { host, port } of candidates) {
+    const timeoutMsg = `sync connect timed out waiting for peer ${host}:${port} (no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`;
+    let raw;
+    try {
+      raw = await withTimeout(
+        connectSync(sync.identity.privateKey, host, port),
+        SYNC_CONNECT_TIMEOUT_MS,
+        timeoutMsg
+      );
+    } catch (err2) {
+      attempts.push({
+        host,
+        port,
+        outcome: err2 instanceof Error && err2.message === timeoutMsg ? "connect_timeout" : "connect_failed"
+      });
+      continue;
+    }
+    try {
+      const session = await sync.runEngineSession(
+        { ...raw, dialEndpoint: { host, port } },
+        deviceId
+      );
+      attempts.push({ host, port, outcome: "synced" });
+      return { endpoint: { host, port }, attempts, session };
+    } catch (err2) {
+      attempts.push({
+        host,
+        port,
+        outcome: err2 instanceof IdentityMismatchError ? "identity_mismatch" : "session_failed",
+        ...err2 instanceof Error && !(err2 instanceof IdentityMismatchError) ? { detail: err2.message } : {}
+      });
+    }
+  }
+  throw new NoCandidateSyncedError(attempts);
+}
 function makeSyncDispatcher(sync, core, endpoints) {
   const trustedEndpoints = () => {
     const peers = listTrustedPeers(core.db);
-    const byDevice = new Map(peers.map((p) => [p.device_id, p]));
     return peers.map((p) => ({
       device_id: p.device_id,
-      endpoint: resolveEndpoint(
-        endpoints.endpointCache,
-        {
-          deviceIds: () => peers.map((x) => x.device_id),
-          lastKnown: (deviceId) => {
-            const row = byDevice.get(deviceId);
-            return row?.last_endpoint_host != null && row.last_endpoint_port != null && row.last_endpoint_seen != null ? {
-              host: row.last_endpoint_host,
-              port: row.last_endpoint_port,
-              seen: row.last_endpoint_seen
-            } : null;
-          }
-        },
-        p.device_id
-      )?.endpoint ?? null
+      candidates: candidatesForPeer(endpoints.endpointCache, p)
     }));
   };
   sync.urgentPush ??= () => {
     void (async () => {
       for (const t of trustedEndpoints()) {
-        if (t.endpoint === null) continue;
-        const { host, port } = t.endpoint;
+        if (t.candidates.length === 0) continue;
         try {
-          const session = await withTimeout(
-            connectSync(sync.identity.privateKey, host, port),
-            SYNC_CONNECT_TIMEOUT_MS,
-            "urgent push: connect timed out"
-          );
-          await sync.runEngineSession({ ...session, dialEndpoint: { host, port } }, t.device_id);
+          await dialCandidates(sync, t.device_id, t.candidates);
         } catch (err2) {
-          const code = err2 instanceof SyncRefusedError ? err2.decision : err2 instanceof Error ? err2.name : "error";
+          const code = err2 instanceof NoCandidateSyncedError ? err2.attempts.map((x) => x.outcome).join("+") || "no_address" : err2 instanceof SyncRefusedError ? err2.decision : err2 instanceof Error ? err2.name : "error";
           console.error(`[tide] unpair: urgent push to ${shortDeviceId(t.device_id)} failed (${code})`);
         }
       }
@@ -12492,21 +12571,22 @@ function makeSyncDispatcher(sync, core, endpoints) {
         }));
       }
       case "sync_now": {
-        if (typeof args.host !== "string" || typeof args.port !== "number") {
-          throw new Error("host and port required");
+        if (typeof args.device_id !== "string" || args.device_id.length === 0) {
+          throw new Error("device_id required");
         }
-        return (async () => {
-          const session = await withTimeout(
-            connectSync(
-              sync.identity.privateKey,
-              args.host,
-              args.port
-            ),
-            SYNC_CONNECT_TIMEOUT_MS,
-            `sync connect timed out waiting for peer ${args.host}:${args.port} (no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`
-          );
-          return sync.runEngineSession(session);
-        })();
+        const deviceId = args.device_id;
+        const peer = listTrustedPeers(core.db).find((p) => p.device_id === deviceId);
+        if (peer === void 0) throw new Error("device is not a trusted paired peer");
+        return dialCandidates(
+          sync,
+          deviceId,
+          candidatesForPeer(endpoints.endpointCache, peer)
+        ).then((r) => ({
+          device_id: deviceId,
+          endpoint: r.endpoint,
+          attempts: r.attempts,
+          session: r.session
+        }));
       }
       // TD-001 §2 Option A "Sync Errors": read-only quarantine listing for
       // the UI badge + dialog. No retry/delete surface exists by design.
@@ -12710,7 +12790,7 @@ function main() {
   const combinedWithMdns = (op, args) => {
     if (op === "mdns_event") {
       const e = args;
-      if (e.kind !== "added" && e.kind !== "removed" || typeof e.instance_name !== "string" || typeof e.host !== "string" || typeof e.port !== "number") {
+      if (e.kind !== "added" && e.kind !== "removed" || typeof e.instance_name !== "string" || !Array.isArray(e.hosts) || !e.hosts.every((h2) => typeof h2 === "string") || typeof e.port !== "number") {
         console.error("[tide] mdns_event: malformed event ignored");
         return { applied: false };
       }
@@ -12801,32 +12881,13 @@ function main() {
     },
     listPeers: () => {
       const peers = listTrustedPeers(core.db);
-      const byDevice = new Map(peers.map((p) => [p.device_id, p]));
       return peers.map((p) => ({
         deviceId: p.device_id,
-        endpoint: resolveEndpoint(
-          endpointCache,
-          {
-            deviceIds: () => peers.map((x) => x.device_id),
-            lastKnown: (deviceId) => {
-              const row = byDevice.get(deviceId);
-              return row?.last_endpoint_host != null && row.last_endpoint_port != null && row.last_endpoint_seen != null ? {
-                host: row.last_endpoint_host,
-                port: row.last_endpoint_port,
-                seen: row.last_endpoint_seen
-              } : null;
-            }
-          },
-          p.device_id
-        )?.endpoint ?? null
+        candidates: candidatesForPeer(endpointCache, p)
       }));
     },
     openSession: makeSessionOpener({
-      privateKey: sync.identity.privateKey,
-      runSession: (rawSession) => {
-        const session = rawSession;
-        return sync.runEngineSession(session, session.deviceId);
-      }
+      dial: (deviceId, candidates) => dialCandidates(sync, deviceId, candidates)
     }),
     log: (m) => console.error(`[tide] ${m}`)
   });
@@ -12842,10 +12903,13 @@ if (process.env.VITEST === void 0 && /sidecar\.(mjs|ts|cjs)$/.test(self)) {
   main();
 }
 export {
+  IdentityMismatchError,
+  NoCandidateSyncedError,
   SYNC_CONNECT_TIMEOUT_MS,
   SyncManager,
   SyncRefusedError,
   dataChangedNoticeLine,
+  dialCandidates,
   discoveryKickNoticeLine,
   handleLine,
   makeDispatcher,

@@ -25,6 +25,7 @@
 // All addresses of one mDNS answer share one port, so a deterministic
 // "refuses at once" first candidate is built from the stored last-known
 // endpoint (a port nobody listens on any more) followed by the live answer.
+import { createServer, type Server, type Socket } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { instancePrefix } from "../src/network/discovery.ts";
 import {
@@ -252,4 +253,55 @@ describe("TD-111: the in-memory candidate list is bounded and replaced", () => {
     expect(hosts.slice(firstV6).every((h) => h.includes(":"))).toBe(true);
     expect(hosts.slice(0, firstV6).every((h) => !h.includes(":"))).toBe(true);
   }, 60_000);
+});
+
+describe("TD-111 real transport: the backend owns the timeout of a manual sync", () => {
+  test("remembered address accepts TCP but never answers: no outcome until the backend's final answer, then synced via the next address", async () => {
+    // A runs with the production connect bound (15 s, the sidecar default).
+    const a = new RealSidecar("td111slowA", bundle, await freePort(), { TIDE_SYNC_CONNECT_TIMEOUT_MS: "15000" });
+    live.push(a);
+    a.start();
+    await a.ready();
+    const p1 = await freePort();
+    const b = await start("td111slowB", p1);
+    await pairDevices(a, b);
+    await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p1));
+    expect((await a.rpc("sync_now", { device_id: b.deviceId })).endpoint.port).toBe(p1); // A remembers p1
+
+    // B moves to p2; p1 is now taken by a listener that accepts and never answers.
+    let p2 = await freePort();
+    while (p2 === p1) p2 = await freePort();
+    await b.restart({ TIDE_SYNC_PORT: String(p2) });
+    const socks: Socket[] = [];
+    const hole: Server = createServer((c) => socks.push(c));
+    await new Promise<void>((res) => hole.listen(p1, "127.0.0.1", res));
+    try {
+      await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p2));
+      expect(await candidatesOf(a, b)).toEqual([
+        { host: "127.0.0.1", port: p1 },
+        { host: "127.0.0.1", port: p2 },
+      ]);
+
+      const t0 = Date.now();
+      let settled = false;
+      const pending = a.rpc("sync_now", { device_id: b.deviceId }, 60_000).finally(() => (settled = true));
+      // Past the shell's old 15 s request limit's neighbourhood (and well into
+      // the stalled first address) nothing has been reported yet.
+      await new Promise((r) => setTimeout(r, 10_000));
+      expect(settled, "an outcome was reported before the backend's final answer").toBe(false);
+      expect(socks.length, "the stalled address was really dialed").toBeGreaterThan(0);
+
+      const r = await pending;
+      const elapsed = Date.now() - t0;
+      expect(r.attempts.map((x: Attempt) => [x.port, x.outcome])).toEqual([
+        [p1, "connect_timeout"],
+        [p2, "synced"],
+      ]);
+      expect(r.endpoint).toEqual({ host: "127.0.0.1", port: p2 });
+      expect(elapsed).toBeGreaterThanOrEqual(14_000); // the backend's 15 s connect bound decided it
+    } finally {
+      for (const c of socks) c.destroy();
+      await new Promise<void>((res) => hole.close(() => res()));
+    }
+  }, 120_000);
 });

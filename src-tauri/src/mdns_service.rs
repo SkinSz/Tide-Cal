@@ -20,7 +20,8 @@ use std::time::Duration;
 pub struct MdnsEvent {
     pub kind: String, // "added" | "removed"
     pub instance_name: String,
-    pub host: String,
+    /// TD-111: all resolved, non-link-local addresses (IPv4 first, bounded).
+    pub hosts: Vec<String>,
     pub port: u16,
     pub interface: String,
     pub observed_at: u64,
@@ -60,7 +61,7 @@ impl EventSink for PingSink {
         if let Err(e) = self.sc.notify_mdns_event(
             &event.kind,
             &event.instance_name,
-            &event.host,
+            &event.hosts,
             event.port,
             event.observed_at,
             event.ttl_ms,
@@ -312,16 +313,45 @@ impl BrowseSource for crate::mdns_service::MdnsAdapterImpl {
     }
 }
 
-/// DC-21 §3.2(a): one "added" notification for a resolved service. Host =
-/// first observed address (deterministic; DC-21 §8 defers multi-address
-/// selection). None when the service has no address yet.
+/// TD-111: most addresses forwarded for one device.
+const MAX_HOSTS: usize = 4;
+
+/// TD-111: the addresses worth dialing from one mDNS answer: link-local
+/// (fe80::/10 with or without a zone, 169.254/16) and unparseable entries are
+/// dropped, duplicates removed, IPv4 before global IPv6 (ascending in each
+/// family), at most MAX_HOSTS. Deterministic for any arrival order.
+#[cfg_attr(not(feature = "mdns"), allow(dead_code))]
+pub(crate) fn forwardable_hosts(addresses: &[String]) -> Vec<String> {
+    use std::net::IpAddr;
+    let mut ips: Vec<IpAddr> = addresses
+        .iter()
+        .filter_map(|a| a.split('%').next().and_then(|b| b.parse::<IpAddr>().ok()))
+        .filter(|ip| match ip {
+            IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                (v6.segments()[0] & 0xffc0) != 0xfe80
+                    && !v6.is_unspecified()
+                    && !v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        })
+        .collect();
+    ips.sort_by_key(|ip| (ip.is_ipv6(), *ip));
+    ips.dedup();
+    ips.into_iter().take(MAX_HOSTS).map(|ip| ip.to_string()).collect()
+}
+
+/// DC-21 §3.2(a) / TD-111: one "added" notification for a resolved service,
+/// carrying all dialable addresses. None when none are left.
 #[cfg(feature = "mdns")]
 fn added_event(service: &crate::tide_discovery::DiscoveredService) -> Option<MdnsEvent> {
-    let host = service.addresses.first()?.clone();
+    let hosts = forwardable_hosts(&service.addresses);
+    if hosts.is_empty() {
+        return None;
+    }
     Some(MdnsEvent {
         kind: "added".to_string(),
         instance_name: service.instance_name.clone(),
-        host,
+        hosts,
         port: service.port,
         interface: String::new(),
         observed_at: now_ms(),
@@ -438,6 +468,13 @@ fn run_browse_loop<S: BrowseSource>(
                     if let Some(event) = added_event(&service) {
                         live.insert(event.instance_name.clone(), event.clone());
                         forward(&sink, event);
+                    } else if let Some(mut gone) = live.remove(&service.instance_name) {
+                        // The newest answer has nothing dialable (only
+                        // link-local): it REPLACES the previous one, so the
+                        // old addresses must not be kept or re-sent.
+                        gone.kind = "removed".to_string();
+                        gone.observed_at = now_ms();
+                        forward(&sink, gone);
                     }
                 }
                 BrowsePoll::Removed(name) => {
@@ -783,5 +820,33 @@ mod browse_loop_tests {
         assert_eq!(many, vec!["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]);
         // only link-local addresses: nothing to dial, no event
         assert!(added_event(&mk(&["fe80::1%7", "169.254.1.1"])).is_none());
+    }
+
+    /// TD-111 minor 5: a newer answer with only link-local addresses REPLACES
+    /// the older one: the old addresses are removed and never re-sent.
+    #[test]
+    fn td111_link_local_only_answer_replaces_the_previous_answer() {
+        let ll = BrowsePoll::Resolved(DiscoveredService {
+            instance_name: "a".to_string(),
+            addresses: vec!["fe80::1%7".to_string(), "169.254.1.1".to_string()],
+            port: 47471,
+            txt: HashMap::new(),
+        });
+        let (_src, pushed) = run(vec![], vec![svc("a"), ll, BrowsePoll::Idle]);
+        let at = pushed.iter().position(|n| n == "-a").expect("old answer removed");
+        assert!(
+            pushed.iter().skip(at + 1).all(|n| n != "a"),
+            "old addresses re-sent after the replacing answer: {pushed:?}"
+        );
+    }
+
+    /// TD-111 minor 6: unspecified and IPv4-mapped link-local never forwarded.
+    #[test]
+    fn td111_unspecified_and_mapped_link_local_addresses_are_dropped() {
+        let got = forwardable_hosts(&[
+            "0.0.0.0".into(), "::".into(), "::ffff:169.254.1.1".into(),
+            "::ffff:0.0.0.0".into(), "192.0.2.1".into(),
+        ]);
+        assert_eq!(got, vec!["192.0.2.1"]);
     }
 }

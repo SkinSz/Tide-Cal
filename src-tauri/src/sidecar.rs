@@ -22,7 +22,10 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(not(test))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longest single sidecar stderr line forwarded to the log; longer lines are
 /// clipped (a runaway payload dump must not blow up the log file).
 const MAX_LOGGED_LINE_BYTES: usize = 2048;
@@ -112,6 +115,18 @@ impl Sidecar {
 
     /// Send one request line and await the correlated response.
     pub fn call(&self, op: &str, args: Value) -> Result<Value, String> {
+        self.call_inner(op, args, Some(REQUEST_TIMEOUT))
+    }
+
+    /// As `call`, but with no shell-side timer: the backend owns the deadline
+    /// of the operation and the caller waits for its final answer (manual
+    /// sync). A dead backend is still detected: the reader's end fails every
+    /// pending request ("sidecar terminated").
+    pub fn call_until_answered(&self, op: &str, args: Value) -> Result<Value, String> {
+        self.call_inner(op, args, None)
+    }
+
+    fn call_inner(&self, op: &str, args: Value, timeout: Option<Duration>) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = channel();
 
@@ -132,11 +147,17 @@ impl Sidecar {
             }
         }
 
-        match rx.recv_timeout(REQUEST_TIMEOUT) {
+        let Some(limit) = timeout else {
+            return match rx.recv() {
+                Ok(res) => res,
+                Err(_) => Err("sidecar reader died".to_string()),
+            };
+        };
+        match rx.recv_timeout(limit) {
             Ok(res) => res,
             Err(RecvTimeoutError::Timeout) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(format!("sidecar request timed out after {}s", REQUEST_TIMEOUT.as_secs()))
+                Err(format!("sidecar request timed out after {}s", limit.as_secs()))
             }
             Err(RecvTimeoutError::Disconnected) => Err("sidecar reader died".to_string()),
         }
@@ -154,7 +175,7 @@ impl Sidecar {
         &self,
         kind: &str,
         instance_name: &str,
-        host: &str,
+        hosts: &[String],
         port: u16,
         observed_at: u64,
         ttl_ms: u64,
@@ -170,7 +191,7 @@ impl Sidecar {
             "args": {
                 "kind": kind,
                 "instance_name": instance_name,
-                "host": host,
+                "hosts": hosts,
                 "port": port,
                 "interface": "",
                 "observed_at": observed_at,
@@ -353,6 +374,32 @@ fn parse_id(v: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn td111_call_until_answered_has_no_shell_timer_but_detects_a_dead_backend() {
+        // Fake backend answers 2.5 s late; the test-build request timeout is 1 s.
+        let script = "while IFS= read -r l; do sleep 2.5; \
+                      printf '{\"id\":1,\"ok\":true,\"result\":\"late\"}\\n'; done";
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        let sc = Sidecar::spawn(cmd).expect("spawn slow sidecar");
+        let r = sc.call_until_answered("sync_now", json!({}));
+        assert_eq!(r.expect("final answer awaited"), json!("late"));
+
+        // Same backend through the bounded path: other requests keep their timer.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("while IFS= read -r l; do sleep 2.5; done");
+        let sc = Sidecar::spawn(cmd).expect("spawn silent sidecar");
+        let e = sc.call("ping", json!({})).unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+
+        // Dead backend: the pending unbounded request fails when the reader ends.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("read -r l; exit 0");
+        let sc = Sidecar::spawn(cmd).expect("spawn dying sidecar");
+        let e = sc.call_until_answered("sync_now", json!({})).unwrap_err();
+        assert!(e.contains("terminated") || e.contains("exited") || e.contains("reader died"), "{e}");
+    }
 
     #[test]
     fn roundtrip_echo() {

@@ -20,7 +20,7 @@ interface Harness {
   logs: string[];
   clock: { now: number };
   peers: RuntimePeer[];
-  setEndpoint(deviceId: string, endpoint: RuntimePeer["endpoint"]): void;
+  setEndpoint(deviceId: string, candidates: RuntimePeer["candidates"]): void;
   failNext: { value: boolean };
 }
 
@@ -28,9 +28,9 @@ function makeHarness(clockNow = 1_000_000): Harness {
   const clock = { now: clockNow };
   const scheduler = new Scheduler({ now: () => clock.now });
   const peers: RuntimePeer[] = [
-    { deviceId: "peer-a", endpoint: { host: "127.0.0.1", port: 41001 } },
-    { deviceId: "peer-b", endpoint: { host: "127.0.0.1", port: 41002 } },
-    { deviceId: "peer-c", endpoint: null },
+    { deviceId: "peer-a", candidates: [{ host: "127.0.0.1", port: 41001 }] },
+    { deviceId: "peer-b", candidates: [{ host: "127.0.0.1", port: 41002 }] },
+    { deviceId: "peer-c", candidates: [] },
   ];
   const opened: Array<{ deviceId: string; manual: boolean }> = [];
   const sessions: Array<{ deviceId: string; success: boolean }> = [];
@@ -59,9 +59,9 @@ function makeHarness(clockNow = 1_000_000): Harness {
     logs,
     clock,
     peers,
-    setEndpoint(id, endpoint) {
+    setEndpoint(id, candidates) {
       const p = peers.find((x) => x.deviceId === id);
-      if (p) p.endpoint = endpoint;
+      if (p) p.candidates = candidates;
     },
     failNext,
   };
@@ -177,7 +177,7 @@ describe("startSchedulerRuntime factory", () => {
     const opened: string[] = [];
     const handle = startSchedulerRuntime({
       now: () => Date.now(),
-      listPeers: () => [{ deviceId: "p", endpoint: { host: "h", port: 1 } }],
+      listPeers: () => [{ deviceId: "p", candidates: [{ host: "h", port: 1 }] }],
       openSession: async ({ deviceId }) => {
         opened.push(deviceId);
         return true;
@@ -200,8 +200,8 @@ describe("SchedulerRuntime: DC-11 A.2 unreachable-peer hook", () => {
     let kicks = 0;
     let fail = false;
     const peers: RuntimePeer[] = [
-      { deviceId: "peer-a", endpoint: { host: "127.0.0.1", port: 41001 } },
-      { deviceId: "peer-c", endpoint: null },
+      { deviceId: "peer-a", candidates: [{ host: "127.0.0.1", port: 41001 }] },
+      { deviceId: "peer-c", candidates: [] },
     ];
     const runtime = new SchedulerRuntime({
       scheduler: new Scheduler({ now: () => 1_000_000 }),

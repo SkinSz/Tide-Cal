@@ -127,16 +127,19 @@ export class RealSidecar {
   async ready(): Promise<void> {
     const info = await this.rpc("device_info", {}, 10_000);
     this.deviceId = info.device_id;
+    // Probe the port this process was actually started with: restart() may
+    // move it (extraEnv.TIDE_SYNC_PORT overrides the constructor's port).
+    const port = Number(this.extraEnv.TIDE_SYNC_PORT ?? this.port);
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       const ok = await new Promise<boolean>((resolve) => {
-        const s = connect({ host: "127.0.0.1", port: this.port }, () => (s.destroy(), resolve(true)));
+        const s = connect({ host: "127.0.0.1", port }, () => (s.destroy(), resolve(true)));
         s.once("error", () => resolve(false));
       });
       if (ok) return;
       await new Promise((r) => setTimeout(r, 100));
     }
-    throw new Error(`${this.name}: listener never accepted on ${this.port}`);
+    throw new Error(`${this.name}: listener never accepted on ${port}`);
   }
 
   /** Stop the process but keep the data dir, then start again with extra env. */

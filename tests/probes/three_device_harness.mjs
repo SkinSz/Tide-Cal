@@ -303,7 +303,15 @@ async function pair(a, b) {
 const pace = (ms = INTER_SESSION_PACE_MS) => new Promise((r) => setTimeout(r, ms));
 
 async function syncNow(from, to) {
-  const stats = await from.rpc("sync_now", { host: "127.0.0.1", port: to.port }, SYNC_RPC_TIMEOUT_MS);
+  // Same path as the product: the shell's mDNS answer for `to` (all addresses
+  // + shared port) reaches `from`, then sync_now {device_id} dials it.
+  const toInfo = await to.rpc("device_info");
+  await from.rpc("mdns_event", {
+    kind: "added", instance_name: toInfo.instance_name, hosts: ["127.0.0.1"], port: to.port,
+    interface: "lo", observed_at: Date.now(), ttl_ms: 120000,
+  });
+  const res = await from.rpc("sync_now", { device_id: to.deviceId }, SYNC_RPC_TIMEOUT_MS);
+  const stats = res.session;
   return {
     from: from.name,
     to: to.name,
@@ -782,7 +790,7 @@ SCENARIOS.unpair_propagation = async (rec, portBase) => {
       id: null,
       notification: "mdns_event",
       args: {
-        kind: "added", instance_name: cInfo.instance_name, host: "127.0.0.1", port: c.port,
+        kind: "added", instance_name: cInfo.instance_name, hosts: ["127.0.0.1"], port: c.port,
         interface: "lo", observed_at: Date.now(), ttl_ms: 120000,
       },
     }) + "\n",

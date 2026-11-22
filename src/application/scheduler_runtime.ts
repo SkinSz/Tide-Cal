@@ -35,12 +35,6 @@ import {
   type SchedulerSettings,
   type SyncDecision,
 } from "./scheduler.ts";
-import {
-  SYNC_CONNECT_TIMEOUT_MS,
-  withTimeout,
-} from "../persistence/bridges/sidecar_server.ts";
-import { connectSync } from "../network/sync_runtime.ts";
-
 export interface PeerEndpoint {
   host: string;
   port: number;
@@ -48,13 +42,16 @@ export interface PeerEndpoint {
 
 export interface RuntimePeer {
   deviceId: string;
-  /** null = no known endpoint (skipped with a log line, DC-11 wiring pending). */
-  endpoint: PeerEndpoint | null;
+  /**
+   * TD-111: addresses to try in ONE attempt, in dial order. Empty = no known
+   * address (skipped with a log line).
+   */
+  candidates: PeerEndpoint[];
 }
 
 export interface SessionOpenerArgs {
   deviceId: string;
-  endpoint: PeerEndpoint;
+  candidates: PeerEndpoint[];
 }
 
 export interface SchedulerRuntimeDeps {
@@ -87,31 +84,17 @@ const defaultLog = (message: string): void => {
 };
 
 /**
- * Production session opener: the SAME connect/handshake/session path the
- * sidecar's sync_now op runs (sidecar_server.ts case "sync_now"), reused via
- * its exported withTimeout/SYNC_CONNECT_TIMEOUT_MS + connectSync + the
- * SyncManager's engine session. Injected `runSession` is
- * SyncManager.runEngineSession bound to the live manager.
+ * Production session opener: ONE attempt over all candidates of a device
+ * (TD-111). The injected `dial` is the sidecar's dialCandidates (connect per
+ * address, attributed engine session with the D3 identity check, store of the
+ * address that worked). It throws when no address synced, which the runtime
+ * maps to a failed attempt (backoff arms only after the whole list failed).
  */
 export function makeSessionOpener(deps: {
-  privateKey: Uint8Array;
-  runSession: (session: unknown) => Promise<unknown>;
+  dial: (deviceId: string, candidates: PeerEndpoint[]) => Promise<unknown>;
 }): (args: SessionOpenerArgs) => Promise<boolean> {
-  return async ({ deviceId, endpoint }) => {
-    const session = await withTimeout(
-      connectSync(deps.privateKey, endpoint.host, endpoint.port),
-      SYNC_CONNECT_TIMEOUT_MS,
-      `sync connect timed out waiting for peer ${endpoint.host}:${endpoint.port} ` +
-        `(no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`,
-    );
-    // DC-21 D6: the session records WHICH endpoint it dialed, so a successful
-    // authenticated session can persist that endpoint as last-known. The
-    // deviceId rides along for the D3 post-handshake identity check.
-    (session as unknown as { dialEndpoint?: { host: string; port: number }; deviceId?: string }).dialEndpoint =
-      { host: endpoint.host, port: endpoint.port };
-    (session as unknown as { dialEndpoint?: { host: string; port: number }; deviceId?: string }).deviceId =
-      deviceId;
-    await deps.runSession(session);
+  return async ({ deviceId, candidates }) => {
+    await deps.dial(deviceId, candidates);
     return true;
   };
 }
@@ -170,7 +153,7 @@ export class SchedulerRuntime {
       this.debounceTimer = null;
       const availablePeers = this.deps
         .listPeers()
-        .filter((p) => p.endpoint !== null)
+        .filter((p) => p.candidates.length > 0)
         .map((p) => p.deviceId);
       this.consume(this.scheduler.onDebounceFired(availablePeers), { manual: false });
     }, delay);
@@ -215,7 +198,7 @@ export class SchedulerRuntime {
   // ------------------------------------------------------------------
 
   private async attempt(peer: RuntimePeer, manual: boolean): Promise<void> {
-    if (peer.endpoint === null) {
+    if (peer.candidates.length === 0) {
       this.log(`peer ${peer.deviceId}: no endpoint known — skipped`);
       this.deps.onPeerUnreachable?.();
       return;
@@ -235,7 +218,7 @@ export class SchedulerRuntime {
     try {
       success = await this.deps.openSession({
         deviceId: peer.deviceId,
-        endpoint: peer.endpoint,
+        candidates: peer.candidates,
       });
     } catch (err) {
       this.log(

@@ -367,10 +367,19 @@ A.2  ASK AGAIN WHEN IT MATTERS. An on-demand query round (re-issue the
      At most ONE round per 60 s, whatever the number of triggers.
      Trigger (b) takes effect once scheduler sessions are wired (DC-13
      sweep currently unwired; every product sync today is a Sync now).
-     Because a round needs time to be answered, a Sync now press retries
-     each peer it could not reach ONCE, 3 s later, and only if that peer
-     now resolves to a different endpoint (an offline peer is not
-     dialled twice).
+     There is no delayed second try. For each paired device, one Sync
+     now attempt walks ALL of the device's known addresses in a fixed
+     order (the address that worked last time, then IPv4, then global
+     IPv6) and ends at the first address that completes an
+     authenticated session; a failing address never ends the attempt.
+     Link-local addresses are never used. The attempt runs in the
+     background service, which owns its time limits; the shell waits for
+     that service's final answer and records the result in the app log
+     (no on-screen display of manual sync results yet). A device with no
+     known address yet reports "No address known for device <name> yet.
+     Searching the network; try again in a moment." Browsing runs
+     continuously; the press also requests an on-demand round, subject
+     to the one-per-60 s limit above.
      Reconciliation: after a round, a live entry the library does not
      re-confirm within 3 s is treated as removed (A.3), so a removal
      lost while the browse was re-issued cannot linger.

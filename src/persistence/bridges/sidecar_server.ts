@@ -42,7 +42,8 @@ import { ed25519ToX25519PublicKey } from "../../network/noise_transport.ts";
 import {
   EndpointCache,
   matchInstanceToPeer,
-  resolveEndpoint,
+  resolveCandidates,
+  type Candidate,
   type MdnsEvent,
 } from "../../network/endpoint_bridge.ts";
 import { instancePrefix, buildInstanceName, buildTxtRecord } from "../../network/discovery.ts";
@@ -162,6 +163,14 @@ export function notifyDataChanged(
  * before any sync message). The message is the §4.12 log line itself:
  * decision + short id only (no keys, no full ids).
  */
+/** TD-111: DC-21 D3 refusal, typed so dialers can report the outcome. */
+export class IdentityMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IdentityMismatchError";
+  }
+}
+
 export class SyncRefusedError extends Error {
   constructor(
     readonly decision: string,
@@ -450,7 +459,7 @@ export class SyncManager {
           : null;
         if (row === undefined || trustedX25519Hex !== remoteX25519Hex) {
           // DC-27 P9: short id only, no key material in the message.
-          throw new Error(
+          throw new IdentityMismatchError(
             `DC-21 D3 identity mismatch: endpoint attributed to ${shortDeviceId(expectedDeviceId)} ` +
               `presented a different handshake key — session aborted, endpoint NOT ` +
               `persisted (DC-11 §4.6 silent drop)`,
@@ -1229,6 +1238,121 @@ export function withTimeout<T>(
   })();
 }
 
+function candidatesForPeer(
+  cache: EndpointCache,
+  p: {
+    device_id: string;
+    last_endpoint_host: string | null;
+    last_endpoint_port: number | null;
+    last_endpoint_seen: number | null;
+  },
+): Candidate[] {
+  return resolveCandidates(
+    cache,
+    {
+      deviceIds: () => [p.device_id],
+      lastKnown: () =>
+        p.last_endpoint_host != null &&
+        p.last_endpoint_port != null &&
+        p.last_endpoint_seen != null
+          ? { host: p.last_endpoint_host, port: p.last_endpoint_port, seen: p.last_endpoint_seen }
+          : null,
+    },
+    p.device_id,
+  );
+}
+
+export type DialOutcome =
+  | "synced"
+  | "connect_failed"
+  | "connect_timeout"
+  | "identity_mismatch"
+  | "session_failed";
+
+export interface DialAttempt extends Candidate {
+  outcome: DialOutcome;
+  /** Why a session failed after connecting (engine error text), when known. */
+  detail?: string;
+}
+
+export class NoCandidateSyncedError extends Error {
+  constructor(
+    readonly attempts: DialAttempt[],
+  ) {
+    super(
+      attempts.length === 0
+        ? "no address to dial for this device"
+        : `no address synced: ` +
+            attempts
+              .map((a) => `${a.host}:${a.port} ${a.outcome}${a.detail ? ` (${a.detail})` : ""}`)
+              .join(", "),
+    );
+    this.name = "NoCandidateSyncedError";
+  }
+}
+
+/**
+ * TD-111: ONE attempt over all candidates of a device, in the given order.
+ * Each address gets connect (bounded by SYNC_CONNECT_TIMEOUT_MS) + the
+ * attributed engine session (DC-21 D3 identity check against deviceId; D6
+ * stores the address only after success). One failing address never ends the
+ * attempt; it rejects only when none synced. Worst case is
+ * candidates x SYNC_CONNECT_TIMEOUT_MS (an address that refuses costs ~0).
+ */
+export async function dialCandidates(
+  sync: SyncManager,
+  deviceId: string,
+  candidates: readonly Candidate[],
+): Promise<{
+  endpoint: Candidate;
+  attempts: DialAttempt[];
+  session: Awaited<ReturnType<SyncManager["runEngineSession"]>>;
+}> {
+  const attempts: DialAttempt[] = [];
+  for (const { host, port } of candidates) {
+    const timeoutMsg =
+      `sync connect timed out waiting for peer ${host}:${port} ` +
+      `(no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`;
+    let raw: Awaited<ReturnType<typeof connectSync>>;
+    try {
+      raw = await withTimeout(
+        connectSync(sync.identity.privateKey, host, port),
+        SYNC_CONNECT_TIMEOUT_MS,
+        timeoutMsg,
+      );
+    } catch (err) {
+      attempts.push({
+        host,
+        port,
+        outcome:
+          err instanceof Error && err.message === timeoutMsg
+            ? "connect_timeout"
+            : "connect_failed",
+      });
+      continue;
+    }
+    try {
+      const session = await sync.runEngineSession(
+        { ...raw, dialEndpoint: { host, port } },
+        deviceId,
+      );
+      attempts.push({ host, port, outcome: "synced" });
+      return { endpoint: { host, port }, attempts, session };
+    } catch (err) {
+      attempts.push({
+        host,
+        port,
+        outcome:
+          err instanceof IdentityMismatchError ? "identity_mismatch" : "session_failed",
+        ...(err instanceof Error && !(err instanceof IdentityMismatchError)
+          ? { detail: err.message }
+          : {}),
+      });
+    }
+  }
+  throw new NoCandidateSyncedError(attempts);
+}
+
 export function makeSyncDispatcher(
   sync: SyncManager,
   core: EventCore,
@@ -1238,36 +1362,16 @@ export function makeSyncDispatcher(
     endpointCache: EndpointCache;
   },
 ): Dispatcher {
-  // DC-21 §4.3/D7: each TRUSTED peer's endpoint via the scheduler's chain
-  // (live mDNS cache first, then last-known). Revoked peers never appear.
+  // DC-21 §4.3/D7 + TD-111: each TRUSTED peer's dial candidates (last
+  // working address, then the live mDNS answer). Revoked peers never appear.
   const trustedEndpoints = (): Array<{
     device_id: string;
-    endpoint: { host: string; port: number } | null;
+    candidates: Candidate[];
   }> => {
     const peers = listTrustedPeers(core.db);
-    const byDevice = new Map(peers.map((p) => [p.device_id, p]));
     return peers.map((p) => ({
       device_id: p.device_id,
-      endpoint:
-        resolveEndpoint(
-          endpoints.endpointCache,
-          {
-            deviceIds: () => peers.map((x) => x.device_id),
-            lastKnown: (deviceId: string) => {
-              const row = byDevice.get(deviceId);
-              return row?.last_endpoint_host != null &&
-                row.last_endpoint_port != null &&
-                row.last_endpoint_seen != null
-                ? {
-                    host: row.last_endpoint_host,
-                    port: row.last_endpoint_port,
-                    seen: row.last_endpoint_seen,
-                  }
-                : null;
-            },
-          },
-          p.device_id,
-        )?.endpoint ?? null,
+      candidates: candidatesForPeer(endpoints.endpointCache, p),
     }));
   };
   // DC-27 §4.6 / DC-10 §2.3 urgent push (V7: run in the sidecar, not the
@@ -1278,18 +1382,14 @@ export function makeSyncDispatcher(
   sync.urgentPush ??= () => {
     void (async () => {
       for (const t of trustedEndpoints()) {
-        if (t.endpoint === null) continue;
-        const { host, port } = t.endpoint;
+        if (t.candidates.length === 0) continue;
         try {
-          const session = await withTimeout(
-            connectSync(sync.identity.privateKey, host, port),
-            SYNC_CONNECT_TIMEOUT_MS,
-            "urgent push: connect timed out",
-          );
-          await sync.runEngineSession({ ...session, dialEndpoint: { host, port } }, t.device_id);
+          await dialCandidates(sync, t.device_id, t.candidates);
         } catch (err) {
           const code =
-            err instanceof SyncRefusedError ? err.decision
+            err instanceof NoCandidateSyncedError
+              ? err.attempts.map((x) => x.outcome).join("+") || "no_address"
+            : err instanceof SyncRefusedError ? err.decision
             : err instanceof Error ? err.name : "error";
           console.error(`[tide] unpair: urgent push to ${shortDeviceId(t.device_id)} failed (${code})`);
         }
@@ -1388,33 +1488,28 @@ export function makeSyncDispatcher(
         }));
       }
       case "sync_now": {
-        if (
-          typeof args.host !== "string" ||
-          typeof args.port !== "number"
-        ) {
-          throw new Error("host and port required");
+        if (typeof args.device_id !== "string" || args.device_id.length === 0) {
+          throw new Error("device_id required");
         }
-        return (async () => {
-          // Pkg4 (BND-08): connect + Noise handshake are bounded by a
-          // watchdog — an unroutable/dead host's TCP connect would otherwise
-          // hang sync_now for minutes (the OS-level connect timeout). The
-          // watchdog covers ONLY the pre-data phase; once connectSync
-          // resolves, mid-session peer failures are bounded by the engine's
-          // per-message idle timeout (SYNC_IDLE_TIMEOUT_MS, sync_engine.ts)
-          // — a whole-session deadline here would false-timeout a
-          // legitimately large/slow transfer.
-          const session = await withTimeout(
-            connectSync(
-              sync.identity.privateKey,
-              args.host as string,
-              args.port as number,
-            ),
-            SYNC_CONNECT_TIMEOUT_MS,
-            `sync connect timed out waiting for peer ${args.host}:${args.port} ` +
-              `(no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`,
-          );
-          return sync.runEngineSession(session);
-        })();
+        const deviceId = args.device_id;
+        const peer = listTrustedPeers(core.db).find((p) => p.device_id === deviceId);
+        if (peer === undefined) throw new Error("device is not a trusted paired peer");
+        // TD-111: ONE attempt over every candidate (last working address,
+        // then the live answer), D3 identity check + store-after-success on
+        // the same path the automatic sync uses. The connect + handshake
+        // phase of each address is bounded by SYNC_CONNECT_TIMEOUT_MS (Pkg4
+        // BND-08); once connected, mid-session failures are bounded by the
+        // engine's per-message idle timeout, not a whole-session deadline.
+        return dialCandidates(
+          sync,
+          deviceId,
+          candidatesForPeer(endpoints.endpointCache, peer),
+        ).then((r) => ({
+          device_id: deviceId,
+          endpoint: r.endpoint,
+          attempts: r.attempts,
+          session: r.session,
+        }));
       }
       // TD-001 §2 Option A "Sync Errors": read-only quarantine listing for
       // the UI badge + dialog. No retry/delete surface exists by design.
@@ -1694,7 +1789,8 @@ function main(): void {
       if (
         (e.kind !== "added" && e.kind !== "removed") ||
         typeof e.instance_name !== "string" ||
-        typeof e.host !== "string" ||
+        !Array.isArray(e.hosts) ||
+        !e.hosts.every((h) => typeof h === "string") ||
         typeof e.port !== "number"
       ) {
         console.error("[tide] mdns_event: malformed event ignored");
@@ -1839,39 +1935,13 @@ function main(): void {
     listPeers: () => {
       // pkg10 review F6: ONE query per decision pass, not N+1.
       const peers = listTrustedPeers(core.db);
-      const byDevice = new Map(peers.map((p) => [p.device_id, p]));
       return peers.map((p) => ({
         deviceId: p.device_id,
-        endpoint:
-          resolveEndpoint(
-            endpointCache,
-            {
-              deviceIds: () => peers.map((x) => x.device_id),
-              lastKnown: (deviceId: string) => {
-                const row = byDevice.get(deviceId);
-                return row?.last_endpoint_host != null &&
-                  row.last_endpoint_port != null &&
-                  row.last_endpoint_seen != null
-                  ? {
-                      host: row.last_endpoint_host,
-                      port: row.last_endpoint_port,
-                      seen: row.last_endpoint_seen,
-                    }
-                  : null;
-              },
-            },
-            p.device_id,
-          )?.endpoint ?? null,
+        candidates: candidatesForPeer(endpointCache, p),
       }));
     },
     openSession: makeSessionOpener({
-      privateKey: sync.identity.privateKey,
-      runSession: (rawSession) => {
-        // makeSessionOpener passes the InboundSession plus the deviceId the
-        // scheduler attributed to the endpoint (SessionOpenerArgs.deviceId).
-        const session = rawSession as InboundSession & { deviceId?: string };
-        return sync.runEngineSession(session, session.deviceId);
-      },
+      dial: (deviceId, candidates) => dialCandidates(sync, deviceId, candidates),
     }),
     log: (m: string) => console.error(`[tide] ${m}`),
   });

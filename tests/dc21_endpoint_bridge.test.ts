@@ -9,7 +9,8 @@ import { describe, expect, test } from "vitest";
 import {
   EndpointCache,
   matchInstanceToPeer,
-  resolveEndpoint,
+  normalizeHosts,
+  resolveCandidates,
   type MdnsEvent,
   type PeerEndpointSource,
 } from "../src/network/endpoint_bridge.ts";
@@ -17,7 +18,7 @@ import { instancePrefix } from "../src/network/discovery.ts";
 
 const mkEvent = (over: Partial<MdnsEvent> & { instance_name: string }): MdnsEvent => ({
   kind: "added",
-  host: "192.168.1.50",
+  hosts: ["192.168.1.50"],
   port: 47471,
   interface: "wlan0",
   observed_at: 1_000,
@@ -49,7 +50,7 @@ describe("DC-21 D2: endpoint cache — one cache, keyed by instance_name", () =>
     const deviceId = "d-abc123";
     const instance = `${instancePrefix(deviceId)}-a1b2`;
     cache.applyEvent(mkEvent({ instance_name: instance }), deviceId);
-    expect(cache.getForDevice(deviceId)).toEqual({ host: "192.168.1.50", port: 47471 });
+    expect(cache.getForDevice(deviceId)).toEqual({ hosts: ["192.168.1.50"], port: 47471 });
 
     cache.applyEvent(mkEvent({ instance_name: instance, kind: "removed" }), deviceId);
     expect(cache.getForDevice(deviceId)).toBeUndefined();
@@ -68,7 +69,7 @@ describe("DC-21 D2: endpoint cache — one cache, keyed by instance_name", () =>
     const cache = new EndpointCache();
     const deviceId = "d-abc123";
     const prefixes = new Map([[instancePrefix(deviceId), deviceId]]);
-    const entries = [{ instance_name: `${instancePrefix(deviceId)}-a1b2`, host: "10.0.0.2", port: 47471, interface: "eth0", observed_at: 1, ttl_ms: 60_000 }];
+    const entries = [{ instance_name: `${instancePrefix(deviceId)}-a1b2`, hosts: ["10.0.0.2"], port: 47471, interface: "eth0", observed_at: 1, ttl_ms: 60_000 }];
     expect(cache.applySnapshot(entries, prefixes)).toBe(1);
     expect(cache.applySnapshot(entries, prefixes)).toBe(1);
     expect(cache.size()).toBe(1);
@@ -80,8 +81,8 @@ describe("DC-21 D2: endpoint cache — one cache, keyed by instance_name", () =>
     const prefixes = new Map([[instancePrefix(deviceId), deviceId]]);
     const applied = cache.applySnapshot(
       [
-        { instance_name: "deadbeef-ffff", host: "10.9.9.9", port: 1, interface: "", observed_at: 1, ttl_ms: 1000 },
-        { instance_name: `${instancePrefix(deviceId)}-a1b2`, host: "10.0.0.2", port: 47471, interface: "", observed_at: 1, ttl_ms: 60_000 },
+        { instance_name: "deadbeef-ffff", hosts: ["10.9.9.9"], port: 1, interface: "", observed_at: 1, ttl_ms: 1000 },
+        { instance_name: `${instancePrefix(deviceId)}-a1b2`, hosts: ["10.0.0.2"], port: 47471, interface: "", observed_at: 1, ttl_ms: 60_000 },
       ],
       prefixes,
     );
@@ -90,7 +91,7 @@ describe("DC-21 D2: endpoint cache — one cache, keyed by instance_name", () =>
   });
 });
 
-describe("DC-21 D7: endpoint precedence — live cache > last-known > skip", () => {
+describe("DC-21 D7 / TD-111: candidate order — last working address, then the live answer, else skip", () => {
   const deviceId = "d-abc123";
 
   function makeSource(lastKnown: { host: string; port: number; seen: number } | null): PeerEndpointSource {
@@ -100,36 +101,45 @@ describe("DC-21 D7: endpoint precedence — live cache > last-known > skip", () 
     };
   }
 
-  test("live cache entry wins over last-known", () => {
-    let now = 1_000;
-    const cache = new EndpointCache(() => now);
-    cache.applyEvent(mkEvent({ instance_name: `${instancePrefix(deviceId)}-a1b2`, host: "10.0.0.9", port: 9999 }), deviceId);
-    const resolution = resolveEndpoint(cache, makeSource({ host: "10.0.0.2", port: 47471, seen: 500 }), deviceId);
-    expect(resolution).toEqual({ deviceId, endpoint: { host: "10.0.0.9", port: 9999 } });
-    void now;
+  test("last working address comes first, then the live answer", () => {
+    const cache = new EndpointCache(() => 1_000);
+    cache.applyEvent(mkEvent({ instance_name: `${instancePrefix(deviceId)}-a1b2`, hosts: ["10.0.0.9"], port: 9999 }), deviceId);
+    const c = resolveCandidates(cache, makeSource({ host: "10.0.0.2", port: 47471, seen: 500 }), deviceId);
+    expect(c).toEqual([{ host: "10.0.0.2", port: 47471 }, { host: "10.0.0.9", port: 9999 }]);
   });
 
-  test("stale cache entry falls back to last-known (never shadows)", () => {
+  test("stale cache entry contributes nothing; last-known remains (never shadows)", () => {
     let now = 1_000;
     const cache = new EndpointCache(() => now);
-    cache.applyEvent(mkEvent({ instance_name: `${instancePrefix(deviceId)}-a1b2`, host: "10.0.0.9", port: 9999, ttl_ms: 1_000 }), deviceId);
+    cache.applyEvent(mkEvent({ instance_name: `${instancePrefix(deviceId)}-a1b2`, hosts: ["10.0.0.9"], port: 9999, ttl_ms: 1_000 }), deviceId);
     now += 2_000; // cache entry expired
-    const resolution = resolveEndpoint(
-      cache,
-      makeSource({ host: "10.0.0.2", port: 47471, seen: 500 }),
-      deviceId,
-    );
-    expect(resolution).toEqual({ deviceId, endpoint: { host: "10.0.0.2", port: 47471 } });
+    const c = resolveCandidates(cache, makeSource({ host: "10.0.0.2", port: 47471, seen: 500 }), deviceId);
+    expect(c).toEqual([{ host: "10.0.0.2", port: 47471 }]);
   });
 
-  test("no cache + no last-known → undefined (skip with log, INVARIANT 1)", () => {
+  test("no cache + no last-known → empty (skip with log, INVARIANT 1)", () => {
     const cache = new EndpointCache();
-    expect(resolveEndpoint(cache, makeSource(null), deviceId)).toBeUndefined();
+    expect(resolveCandidates(cache, makeSource(null), deviceId)).toEqual([]);
   });
 });
 
-// NOTE (pkg10 review F5): the live D3 verification lives in
-// SyncManager.runEngineSession (sidecar_server.ts) — enforced against the
-// trust store on the real scheduler path. The pure helper that used to live
-// here was removed as dead code; the x25519-vs-ed25519 conversion pitfall is
-// documented in endpoint_bridge.ts.
+describe("TD-111: address normalisation", () => {
+  test("duplicates differing only in case or notation count once, before the cap of 4", () => {
+    expect(
+      normalizeHosts(["2001:DB8::1", "2001:db8::1", "2001:db8:0:0:0:0:0:1", "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]),
+    ).toEqual(["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]);
+    // the duplicates do not use up cap slots
+    expect(normalizeHosts(["10.0.0.1", "2001:DB8::1", "2001:db8::1", "2001:db8::2", "2001:db8::3"])).toEqual([
+      "10.0.0.1", "2001:db8::1", "2001:db8::2", "2001:db8::3",
+    ]);
+  });
+
+  test("unspecified, IPv4-mapped link-local and other link-local forms are dropped", () => {
+    expect(
+      normalizeHosts([
+        "0.0.0.0", "::", "::ffff:169.254.1.1", "::ffff:0.0.0.0",
+        "FE80::1%eth0", "febf::1", "169.254.0.1", "not-an-ip", "192.0.2.1",
+      ]),
+    ).toEqual(["192.0.2.1"]);
+  });
+});

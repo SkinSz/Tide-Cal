@@ -133,6 +133,24 @@ struct SidecarState(Mutex<Option<Arc<sidecar::Sidecar>>>);
 /// the "Sync now" disabled state (DC-19 §4.2) and the SYNCING tooltip.
 struct SyncFlight(AtomicBool);
 
+impl SyncFlight {
+    /// Take the gate; Err when a manual sync is already running. It stays
+    /// held until the backend's final answer for the whole pass.
+    fn try_begin(&self) -> Result<(), String> {
+        self.0
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| ())
+            .map_err(|_| "sync already in flight".to_string())
+    }
+}
+
+/// What a manual "Sync now" says for a paired device that has no address yet.
+/// True because pressing Sync now starts a fresh network query (see
+/// `BrowseService::kick`) and browsing runs continuously.
+fn no_address_message(device_name: &str) -> String {
+    format!("No address known for device {device_name} yet. Searching the network; try again in a moment.")
+}
+
 /// Tray "Sync now" menu item handle, so the shell can grey it during flight.
 struct TraySyncItem(Mutex<Option<MenuItem<tauri::Wry>>>);
 
@@ -1112,13 +1130,7 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
         sidecar_handle(&state)?
     };
     let flight = app.state::<SyncFlight>();
-    if flight
-        .0
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("sync already in flight".into());
-    }
+    flight.try_begin()?;
     let start = |ok: bool, msg: &str| -> Result<serde_json::Value, String> {
         if !ok {
             flight.0.store(false, Ordering::SeqCst);
@@ -1132,16 +1144,20 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
     // DC-19 §4.2: disabled when no peers are paired. device_info is a cheap
     // read over the same RPC surface.
     let peers = proxy(&sc, "device_info", json!({}))
-        .and_then(|v| {
-            serde_json::from_value::<Vec<String>>(v["paired_peers"]
+        .map(|v| {
+            // (device_id, display name) per paired device.
+            v["paired_peers"]
                 .as_array()
                 .map(|a| {
                     a.iter()
-                        .filter_map(|p| p["device_id"].as_str().map(String::from))
-                        .collect()
+                        .filter_map(|p| {
+                            let id = p["device_id"].as_str()?.to_string();
+                            let name = p["label"].as_str().unwrap_or(&id).to_string();
+                            Some((id, name))
+                        })
+                        .collect::<Vec<(String, String)>>()
                 })
-                .unwrap_or_default())
-            .map_err(|e| e.to_string())
+                .unwrap_or_default()
         });
     let peers = match peers {
         Ok(p) => p,
@@ -1164,92 +1180,74 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
         return start(false, "sync unavailable: Windows Firewall rules could not be established (see notice; Try again to re-attempt)");
     }
 
-    // DC-11 A.2 (owner 2026-11-14): pressing Sync now also asks the network
-    // again (rate-limited in BrowseService); the pass below retries unreached
-    // peers once after the query round had time to answer.
+    // DC-11 A.2: pressing Sync now also asks the network again (rate-limited
+    // in BrowseService). TD-111 (owner 2026-11-20): the old "retry once if the
+    // endpoint changed" round is gone; the sidecar tries every known address
+    // of a device within one attempt.
     if let Some(svc) = app.try_state::<mdns_service::BrowseService>() {
         svc.kick();
     }
 
-    // Bug #1b (owner decision B, 2026-11-13): resolve each paired peer's
-    // endpoint through the sidecar's sync_endpoints op — the SAME live-mDNS /
-    // last-known chain the scheduler uses (DC-21 §4.3/D7). Each resolved peer
-    // gets its own sync_now pass; peers with no resolvable endpoint are
-    // skipped with a log line (honest degradation, DC-21 §4.3 step 3).
-    //
-    // DC-11 A.2 (owner 2026-11-14, review MAJOR-2): the kick above cannot
-    // help a pass that resolves endpoints immediately, so a peer that was
-    // skipped or failed gets ONE more attempt after SYNC_NOW_REQUERY_WAIT,
-    // and only if it now resolves to a DIFFERENT endpoint (a peer that is
-    // simply offline is not dialled twice). Resolution runs on the worker,
+    // sync_endpoints lists every paired device with its addresses; each one
+    // with an address gets ONE sync_now {device_id}, and the sidecar iterates the
+    // candidates (last working address, then IPv4, then global IPv6) with the
+    // identity check and stores the address that worked. A device with no
+    // address gets the "no address yet" result (the press also started a
+    // fresh network query above). Serial passes
+    // keep load and log output predictable; resolution runs on the worker,
     // never on the tray/menu thread.
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = tauri::async_runtime::spawn_blocking(move || {
-            use std::collections::{HashMap, HashSet};
             let mut results: Vec<serde_json::Value> = Vec::new();
-            let mut done: HashSet<String> = HashSet::new();
-            let mut tried: HashMap<String, (String, u16)> = HashMap::new();
-            for round in 0..2 {
-                if round == 1 {
-                    if done.len() >= peers.len() {
-                        break;
-                    }
-                    std::thread::sleep(SYNC_NOW_REQUERY_WAIT);
+            let resolved = match resolve_sync_endpoints(&sc) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("manual sync_now: sync_endpoints failed: {e}");
+                    Vec::new()
                 }
-                let resolved = match resolve_sync_endpoints(&sc) {
-                    Ok(r) => r,
+            };
+            log::info!(
+                "manual sync_now -> {} device(s): {} (peers paired: {})",
+                resolved.len(),
+                resolved
+                    .iter()
+                    .map(|(d, c)| format!("{d}@[{}]", c.join(",")))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                peers.len()
+            );
+            for (device_id, candidates) in &resolved {
+                if candidates.is_empty() {
+                    let name = peers
+                        .iter()
+                        .find(|(id, _)| id == device_id)
+                        .map(|(_, n)| n.as_str())
+                        .unwrap_or(device_id.as_str());
+                    let msg = no_address_message(name);
+                    log::info!("manual sync_now {device_id}: {msg}");
+                    results.push(json!({ "device_id": device_id, "ok": false, "error": msg }));
+                    continue;
+                }
+                // The backend owns the timeout for this call (per-address
+                // connect bound, tried in order); the shell waits for its
+                // final answer and holds the in-flight gate until then.
+                match sc
+                    .call_until_answered("sync_now", json!({ "device_id": device_id }))
+                    .map_err(|e| {
+                        log::warn!("sidecar sync_now failed: {e}");
+                        e
+                    })
+                {
+                    Ok(v) => {
+                        log::info!("manual sync_now {device_id} finished: {v}");
+                        results.push(json!({ "device_id": device_id, "ok": true, "result": v }));
+                    }
                     Err(e) => {
-                        log::warn!("manual sync_now: sync_endpoints failed: {e}");
-                        continue;
-                    }
-                };
-                if round == 0 {
-                    log::info!(
-                        "manual sync_now -> {} peer(s): {} (peers paired: {})",
-                        resolved.len(),
-                        resolved
-                            .iter()
-                            .map(|(d, h, p)| format!("{d}@{h}:{p}"))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        peers.len()
-                    );
-                }
-                // Serial passes: a manual pass is user-triggered; serial keeps
-                // load and log output predictable (DC-13 §4.1 allows either).
-                for (device_id, host, port) in resolved {
-                    if done.contains(&device_id) {
-                        continue;
-                    }
-                    if round == 1 && tried.get(&device_id) == Some(&(host.clone(), port)) {
-                        continue; // same endpoint already failed this press
-                    }
-                    if round == 1 {
-                        log::info!("manual sync_now: retrying {device_id} at a newly discovered endpoint (DC-11 A.2)");
-                    }
-                    tried.insert(device_id.clone(), (host.clone(), port));
-                    match proxy(&sc, "sync_now", json!({ "host": host, "port": port })) {
-                        Ok(v) => {
-                            log::info!("manual sync_now {device_id}@{host}:{port} finished: {v}");
-                            done.insert(device_id.clone());
-                            results.push(json!({
-                                "device_id": device_id, "host": host, "port": port,
-                                "ok": true, "result": v
-                            }));
-                        }
-                        Err(e) => {
-                            log::warn!("manual sync_now {device_id}@{host}:{port} failed: {e}");
-                            results.push(json!({
-                                "device_id": device_id, "host": host, "port": port,
-                                "ok": false, "error": e
-                            }));
-                        }
+                        log::warn!("manual sync_now {device_id} failed: {e}");
+                        results.push(json!({ "device_id": device_id, "ok": false, "error": e }));
                     }
                 }
-            }
-            if tried.is_empty() {
-                log::warn!("manual sync_now: no resolvable peer endpoints (peers paired, but mDNS browse found nothing and no last-known endpoint is stored)");
             }
             serde_json::to_value(results).unwrap_or(serde_json::Value::Null)
         })
@@ -1266,15 +1264,11 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
     start(true, "")
 }
 
-/// DC-11 A.2: how long a Sync now press waits for the on-demand mDNS query
-/// round before its single retry of unreached peers.
-const SYNC_NOW_REQUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// sync_endpoints → [(device_id, host, port)] for peers with an endpoint;
-/// peers without one are logged and left out.
+/// sync_endpoints -> [(device_id, ["host:port", ...])] for every paired
+/// device; the list is empty for a device with no address yet.
 fn resolve_sync_endpoints(
     sc: &sidecar::Sidecar,
-) -> Result<Vec<(String, String, u16)>, String> {
+) -> Result<Vec<(String, Vec<String>)>, String> {
     proxy(sc, "sync_endpoints", json!({}))
         .and_then(|v| {
             serde_json::from_value::<Vec<serde_json::Value>>(serde_json::Value::Array(
@@ -1286,14 +1280,17 @@ fn resolve_sync_endpoints(
             rows.into_iter()
                 .filter_map(|row| {
                     let device_id = row["device_id"].as_str()?.to_string();
-                    let ep = &row["endpoint"];
-                    if ep.is_null() {
-                        log::info!("manual sync_now: peer {device_id} has no resolvable endpoint (mDNS + last-known empty) — skipped");
-                        return None;
-                    }
-                    let host = ep["host"].as_str()?.to_string();
-                    let port = ep["port"].as_u64()? as u16;
-                    Some((device_id, host, port))
+                    let cands: Vec<String> = row["candidates"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|c| {
+                                    Some(format!("{}:{}", c["host"].as_str()?, c["port"].as_u64()?))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some((device_id, cands))
                 })
                 .collect()
         })
@@ -1799,7 +1796,7 @@ pub fn run() {
                         if let Err(e) = self.sc.notify_mdns_event(
                             &event.kind,
                             &event.instance_name,
-                            &event.host,
+                            &event.hosts,
                             event.port,
                             event.observed_at,
                             event.ttl_ms,
@@ -2146,5 +2143,32 @@ mod dc28_device_name_config_tests {
         let start = src.find("const ALLOWED: [&str; ").expect("ALLOWED list");
         let list = &src[start..start + src[start..].find("];").expect("end of ALLOWED")];
         assert!(list.contains("\"pairing_offer_status\","));
+    }
+
+    /// TD-111: the in-flight gate refuses a second manual sync while the
+    /// first holds it, and re-opens only when released.
+    #[test]
+    fn td111_second_manual_sync_is_refused_while_the_first_runs() {
+        let gate = SyncFlight(AtomicBool::new(false));
+        assert!(gate.try_begin().is_ok());
+        assert_eq!(gate.try_begin().unwrap_err(), "sync already in flight");
+        gate.0.store(false, Ordering::SeqCst);
+        assert!(gate.try_begin().is_ok());
+    }
+
+    #[test]
+    fn td111_no_address_message_names_the_device_and_says_what_to_do() {
+        assert_eq!(
+            no_address_message("Anna's laptop"),
+            "No address known for device Anna's laptop yet. Searching the network; try again in a moment."
+        );
+    }
+
+    /// TD-111: manual sync_now goes through the call without a shell timer.
+    #[test]
+    fn td111_manual_sync_now_uses_the_unbounded_call() {
+        let src = include_str!("lib.rs");
+        assert!(src.contains(".call_until_answered(\"sync_now\""));
+        assert!(!src.contains("proxy(&sc, \"sync_now\""));
     }
 }
