@@ -11,6 +11,7 @@ import { createServer, connect } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { instancePrefix } from "../src/network/discovery.ts";
 
 export const REPO_ROOT = join(import.meta.dirname, "..");
 
@@ -31,6 +32,27 @@ export function buildSidecar(tag: string, extraEnv: NodeJS.ProcessEnv = {}): str
     );
   }
   return outfile;
+}
+
+/**
+ * Build a REAL OLD sidecar from a past commit (git archive into a temp dir,
+ * node_modules symlinked), for mismatched-build tests. Returns the bundle path
+ * and a cleanup function. Fails loudly if the commit is not in this checkout.
+ */
+export function buildOldSidecar(commit: string): { bundle: string; cleanup(): void } {
+  const dir = mkdtempSync(join(tmpdir(), "tide-oldbuild-"));
+  const sh = (cmd: string): void => {
+    const r = spawnSync("bash", ["-c", cmd], { cwd: REPO_ROOT, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`old build step failed: ${cmd}\n${r.stdout}\n${r.stderr}`);
+  };
+  sh(`git archive ${commit} | tar -x -C '${dir}'`);
+  sh(`ln -s '${join(REPO_ROOT, "node_modules")}' '${dir}/node_modules'`);
+  const r = spawnSync("npm", ["run", "--silent", "sidecar:build"], { cwd: dir, encoding: "utf8" });
+  const bundle = join(dir, "dist", "sidecar.mjs");
+  if (r.status !== 0 || !existsSync(bundle)) {
+    throw new Error(`old sidecar build FAILED (exit ${r.status})\n${r.stdout}\n${r.stderr}`);
+  }
+  return { bundle, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 export function removeBuild(tag: string): void {
@@ -184,4 +206,32 @@ export async function pairDevices(a: RealSidecar, b: RealSidecar): Promise<void>
     await new Promise((r) => setTimeout(r, 200));
   }
   throw new Error("pairing trust not visible on both sides");
+}
+
+/**
+ * TD-111 dial helpers: a manual sync_now is addressed by device id, so the
+ * dialer first learns where the peer is the way the shell tells it (an mDNS
+ * "added" answer). `port` defaults to the peer's own listener; tests that put
+ * a relay or a fake server in between pass the relay's port.
+ */
+export async function announce(dialer: RealSidecar, peer: RealSidecar, port: number = peer.port): Promise<void> {
+  await dialer.rpc("mdns_event", {
+    kind: "added",
+    instance_name: `${instancePrefix(peer.deviceId)}-abcd`,
+    hosts: ["127.0.0.1"],
+    port,
+    interface: "",
+    observed_at: Date.now(),
+    ttl_ms: 120_000,
+  });
+}
+
+/** announce + sync_now {device_id}; resolves with the sidecar's sync_now result. */
+export async function syncWith<T = any>(
+  dialer: RealSidecar,
+  peer: RealSidecar,
+  opts: { port?: number; timeoutMs?: number } = {},
+): Promise<T> {
+  await announce(dialer, peer, opts.port ?? peer.port);
+  return dialer.rpc<T>("sync_now", { device_id: peer.deviceId }, opts.timeoutMs ?? 60_000);
 }

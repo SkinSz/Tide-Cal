@@ -13,6 +13,7 @@
 //               may abandon a pending receive and start a fresh one); pin
 //               "newest receive gets the next frame" so nobody turns it
 //               into a FIFO that hands frames to abandoned receivers.
+import { runScripted } from "./session_helpers.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -141,7 +142,8 @@ describe("TD-007 (1): hard-block lookup prepared once per engine", () => {
       misbehavior: new PeerMisbehaviorTracker(DEFAULT_MISBEHAVIOR_CONFIG, () => T0),
     });
     hardBlockProducer(db, PEER); // durable block lands after construction
-    const stats = await engine.runSession(
+    const stats = await runScripted(
+      engine,
       scriptedTransport([
         { v: 1, type: "HELLO", device_clock: { [PEER]: 3 } as VectorClock },
         { v: 1, type: "CHANGES_BATCH", changes: [1, 2, 3].map((s) => makeRecord(s)) },

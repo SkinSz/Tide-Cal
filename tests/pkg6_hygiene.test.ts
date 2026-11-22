@@ -11,6 +11,7 @@
 //      GC'd at engine construction / session start.
 //   8. P11 (pkg5b-review §3/§6-A): HELLO advertising device_clock[self] >
 //      our own is flagged as an anomaly (health cue, not enforcement).
+import { runScripted } from "./session_helpers.ts";
 import { describe, expect, test, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -436,7 +437,8 @@ describe("Pkg6 item 8: HELLO clock anomaly signal (DC-02 §4.1 impossibility)", 
         selfDeviceId: core.selfDeviceId,
         mutateEntity: makeEntityMutator(),
       });
-      const stats = await eng.runSession(
+      const stats = await runScripted(
+        eng,
         scriptedPeer({ "dev-honest-peer": 3 }) as never,
       );
       expect(stats.helloClockAnomaly).toBeUndefined();

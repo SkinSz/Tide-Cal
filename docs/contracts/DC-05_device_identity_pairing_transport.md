@@ -192,6 +192,26 @@ Pattern choice within Noise: XX vs KK.
     performed entirely inside the established library. The QR announces
     the Ed25519 identity key; the X25519 static key is bound to it by
     this deterministic conversion and verified accordingly (§6.3).
+  - Prologue (AMENDED 2026-11-15, owner-approved, DC-08 Appendix C.8):
+    every handshake (sync sessions AND the pairing ceremony) uses the
+    Noise prologue "tide-sync/2" (UTF-8, 11 bytes). It names the protocol
+    generation: builds with a different prologue fail the handshake
+    before any application message, on both sides. Earlier builds used
+    an empty prologue and cannot connect to or pair with this one. A
+    future incompatible wire change bumps the number. The first
+    handshake message carries the same tag as its plaintext payload so a
+    peer of another version can be recognised. "Incompatible version"
+    is reported only on positive evidence (an explicit refusal frame or
+    a complete message 2 that fails authentication); every other
+    handshake failure is a generic failure (DC-08 Appendix C.8).
+  - Pre-authentication frame limit: until the handshake is complete, a
+    frame announced larger than 4 KiB (handshake messages are about 100
+    bytes) is refused at its length header and the connection is closed
+    without buffering it. The limit covers the first two frames a
+    responder reads and the first frame an initiator reads; after the
+    handshake the ordinary frame limit applies. A session that ended or
+    was refused stops taking data; a refused session's socket is closed
+    once the refusal has been sent.
 
 ==================================================
 5. PAIRING CEREMONY (QR)

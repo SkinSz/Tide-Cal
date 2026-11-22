@@ -17,17 +17,31 @@ import {
   type DeviceIdentity,
 } from "../security/identity.ts";
 import {
+  CarrierClosedError,
   FramingError,
   handshakeOverTransport,
+  IncompatibleVersionError,
+  VERSION_REFUSAL_FRAME,
   type FramedByteTransport,
   type NoiseTransportHandle,
   type RawSessionHandle,
   NoiseSessionTransport,
 } from "./noise_transport.ts";
+import { SYNC_IDLE_TIMEOUT_MS } from "../sync/sync_engine.ts";
 
 const KEY_FILE = "device_identity.key";
 export const SYNC_DEFAULT_PORT = 47471;
 const MAX_FRAME = 4 * 1024 * 1024;
+/**
+ * TD-068: size limit for the frames read BEFORE the peer is authenticated
+ * (the Noise_XX handshake messages: the responder reads 2, the initiator 1).
+ * Those messages are about 100 bytes (a 32-byte key, a 48-byte encrypted key,
+ * the 16-byte tag, the 11-byte version tag); 4 KiB leaves ample room. A longer
+ * announced frame is refused at its header, before any of it is buffered.
+ */
+export const PRE_AUTH_MAX_FRAME = 4 * 1024;
+const HANDSHAKE_FRAMES_INITIATOR = 1;
+const HANDSHAKE_FRAMES_RESPONDER = 2;
 
 export type SyncChannel = NoiseTransportHandle;
 
@@ -58,7 +72,8 @@ export function loadOrCreateIdentity(dataDir: string): DeviceIdentity {
  */
 function socketFraming(
   sock: Socket,
-): FramedByteTransport & { readonly flushing: boolean } {
+  preAuthFrames: number,
+): FramedByteTransport & { stopIntake(): void } {
   let buffer = Buffer.alloc(0);
   const queue: Buffer[] = [];
   let notify: (() => void) | null = null;
@@ -87,17 +102,24 @@ function socketFraming(
     wake();
   };
 
+  let framesIn = 0;
+  // After a session has ended (or a peer was refused) nothing more may be
+  // queued or buffered: further bytes are read and dropped (TD-068).
+  let intakeStopped = false;
   sock.on("data", (chunk: Buffer) => {
+    if (intakeStopped) return;
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length >= 4 && !closed) {
       const len = buffer.readUInt32BE(0);
-      if (len > MAX_FRAME) {
+      const limit = framesIn < preAuthFrames ? PRE_AUTH_MAX_FRAME : MAX_FRAME;
+      if (len > limit) {
         failed = true; // protocol-level framing violation: carrier failure
         sock.destroy();
         return;
       }
       if (buffer.length < 4 + len) break;
       queue.push(Buffer.from(buffer.subarray(4, 4 + len)));
+      framesIn++;
       buffer = Buffer.from(buffer.subarray(4 + len));
     }
     wake();
@@ -106,42 +128,37 @@ function socketFraming(
   sock.on("error", () => fail(true)); // carrier failure
   sock.on("end", () => fail()); // peer half-close: clean, NOT failed
 
-  let pendingWrites = 0;
+  const closedError = (): Error =>
+    failed
+      ? new FramingError("sync carrier failed (RST/socket error/oversize frame)")
+      : new CarrierClosedError("sync connection already closed");
   return {
-    /** Resolves when the frame is handed to the kernel AND flushed. */
+    stopIntake(): void {
+      intakeStopped = true;
+      queue.length = 0;
+      buffer = Buffer.alloc(0);
+    },
+    /**
+     * Resolves when the frame has been handed to the kernel (the write
+     * callback). DC-08 Appendix C.6: rejects with CarrierClosedError when
+     * the connection was closed cleanly before the write, FramingError when
+     * the carrier failed. Header and frame go out in ONE write, so a peer
+     * FIN can never land between them.
+     */
     async send(frame: Uint8Array): Promise<void> {
-      if (closed || sock.destroyed) throw new Error("socket closed");
+      if (failed || closed || sock.destroyed || sock.writableEnded) throw closedError();
       const head = Buffer.alloc(4);
       head.writeUInt32BE(frame.length, 0);
-      pendingWrites++;
-      await new Promise<void>((resolve, reject) => {
-        sock.write(head, (e1) => {
-          if (e1) {
-            pendingWrites--;
-            reject(e1);
-            return;
-          }
-          sock.write(Buffer.from(frame), (e2) => {
-            pendingWrites--;
-            if (e2) reject(e2);
-            else resolve();
-          });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          sock.write(Buffer.concat([head, frame]), (e) => (e ? reject(e) : resolve()));
         });
-      });
-      // cork: wait until kernel buffer flushed below watermark
-      await new Promise<void>((resolve) => {
-        if (pendingWrites > 0 || sock.writableLength > 0) {
-          const check = (): void => {
-            if (sock.writableLength === 0 || sock.destroyed) resolve();
-            else sock.once("drain", check);
-          };
-          check();
-        } else resolve();
-      });
-    },
-    /** True while frames are still being flushed to the kernel. */
-    get flushing(): boolean {
-      return pendingWrites > 0 || sock.writableLength > 0;
+      } catch {
+        // The socket's 'error'/'end' event may follow the write callback;
+        // let it land before classifying.
+        await new Promise((r) => setImmediate(r));
+        throw closedError();
+      }
     },
     async receive(): Promise<Uint8Array | null> {
       if (queue.length > 0) return new Uint8Array(queue.shift()!);
@@ -161,6 +178,108 @@ function socketFraming(
 }
 
 // ---------------------------------------------------------------------------
+// Closing a session (DC-08 Appendix C.6)
+// ---------------------------------------------------------------------------
+
+/** Thrown by finish() when the closing drain made no progress for the idle bound. */
+export class SyncDrainStalledError extends Error {
+  constructor(idleMs: number) {
+    super(`sync connection stalled while sending the last messages (no progress for ${idleMs}ms)`);
+    this.name = "SyncDrainStalledError";
+  }
+}
+
+/**
+ * Wait until every queued frame has left. Bounded by the existing idle
+ * value (SYNC_IDLE_TIMEOUT_MS), re-armed on progress like the engine's idle
+ * wait (Appendix C.3): it measures a stalled connection, not the time a
+ * large queue takes.
+ */
+async function drainQueued(raw: RawSessionHandle, idleMs: number): Promise<void> {
+  const drained = raw.drain();
+  let seen = raw.framesSent();
+  for (;;) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = new Promise<"tick">((r) => {
+      timer = setTimeout(() => r("tick"), idleMs);
+    });
+    try {
+      const r = await Promise.race([drained, tick]);
+      if (r !== "tick") return; // drained, or the peer closed cleanly first
+    } finally {
+      clearTimeout(timer);
+    }
+    const now = raw.framesSent();
+    if (now === seen) {
+      void drained.catch(() => {});
+      throw new SyncDrainStalledError(idleMs);
+    }
+    seen = now;
+  }
+}
+
+/** Reset that can neither throw nor leave the socket open. */
+function resetSocket(sock: Socket): void {
+  try {
+    sock.resetAndDestroy();
+  } catch {
+    sock.destroy();
+  }
+}
+
+/** Write the version refusal frame (4-byte length header) and end the socket. */
+function refusalSender(sock: Socket): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(VERSION_REFUSAL_FRAME.length, 0);
+    sock.write(Buffer.concat([head, Buffer.from(VERSION_REFUSAL_FRAME)]), (e) => {
+      if (e) reject(e);
+      else {
+        sock.end();
+        resolve();
+      }
+    });
+  });
+}
+
+function closers(
+  sock: Socket,
+  raw: RawSessionHandle,
+  stopIntake: () => void,
+): Pick<InboundSession, "done" | "finish" | "destroy" | "reset" | "refuse"> {
+  let finishing: Promise<void> | undefined;
+  const finish = (): Promise<void> => {
+    finishing ??= drainQueued(raw, SYNC_IDLE_TIMEOUT_MS).then(() => {
+      sock.end();
+      stopIntake(); // the session is over: drop whatever the peer still sends
+    });
+    return finishing;
+  };
+  return {
+    finish,
+    done: () => {
+      finish().catch((err: unknown) => {
+        console.warn(
+          "[tide] sync connection could not deliver its last messages; resetting:",
+          err instanceof Error ? err.message : String(err),
+        );
+        resetSocket(sock);
+      });
+    },
+    refuse: () => {
+      // Stop reading at once; once the FIN has left, close the socket fully
+      // (no half-open readable socket, no timers). An honest dialer still
+      // sees the FIN before any message, which it reports as a refusal.
+      stopIntake();
+      sock.once("finish", () => sock.destroy());
+      finish().catch(() => resetSocket(sock));
+    },
+    destroy: () => sock.destroy(),
+    reset: () => resetSocket(sock),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Host / connect
 // ---------------------------------------------------------------------------
 
@@ -171,13 +290,38 @@ export interface InboundSession {
   transport: NoiseTransportHandle;
   /** Free-form JSON channel for the pairing ceremony. */
   json: JsonChannel;
-  /** Ends the underlying connection (call after use finishes). */
+  /**
+   * Ends the connection with a FIN once every queued frame has left
+   * (DC-08 Appendix C.6). Never throws or rejects; a failure while
+   * draining is logged and the connection is reset instead.
+   */
   done(): void;
+  /**
+   * Like done(), but the caller learns the outcome: resolves after the FIN
+   * when every queued frame left (or the peer closed cleanly first, Appendix
+   * A.2.2); rejects when the carrier failed or the drain made no progress
+   * for SYNC_IDLE_TIMEOUT_MS. On rejection the connection is NOT yet closed:
+   * the caller resets it.
+   */
+  finish(): Promise<void>;
+  /**
+   * A refused session (trust gate, DC-27): stops accepting inbound data at
+   * once and closes the socket fully once the FIN has left. The peer sees a
+   * clean end before any message.
+   */
+  refuse(): void;
   /**
    * Drops the connection at once, without flushing (DC-05 Appendix B.4:
    * a connection without a valid proof is closed without any message).
    */
   destroy(): void;
+  /**
+   * DC-08 Appendix C.6: ends the connection with a TCP reset, so the peer
+   * reports the session as FAILED (a FIN would read as a clean end).
+   * For engine/transport failures only; refusals keep done(). Safe to call
+   * on an already-closed socket.
+   */
+  reset(): void;
   /**
    * DC-21 D6: the endpoint this session DIALED (scheduler/connectSync path
    * only; undefined for inbound sessions). Recorded into the peers table as
@@ -199,26 +343,12 @@ export function serveSync(
   const server: Server = createServer((sock) => {
     void (async () => {
       try {
-        const inner = socketFraming(sock);
+        const inner = socketFraming(sock, HANDSHAKE_FRAMES_RESPONDER);
         const raw = await handshakeOverTransport(
           "responder",
           inner,
           identitySeed,
         );
-        const framing = inner as FramedByteTransport & { flushing?: boolean };
-        const doneOnce = (() => {
-          let called = false;
-          return (): void => {
-            if (called) return;
-            called = true;
-            // Give queued frames a moment to flush before ending the socket.
-            const finish = (): void => {
-              sock.end();
-            };
-            if (framing.flushing) setTimeout(finish, 50);
-            else finish();
-          };
-        })();
         onSession({
           raw,
           transport: new NoiseSessionTransport(
@@ -229,12 +359,26 @@ export function serveSync(
             raw.inbound,
             raw.outbound,
             "responder",
+            undefined,
+            raw,
           ),
           json: makeJsonChannel(raw),
-          done: doneOnce,
-          destroy: () => sock.destroy(),
+          ...closers(sock, raw, inner.stopIntake),
         });
-      } catch {
+      } catch (err) {
+        if (err instanceof IncompatibleVersionError && !sock.destroyed) {
+          console.error(
+            "[tide] refused a connection: the other device runs an incompatible version of Tide",
+          );
+          // One plaintext refusal frame naming our version, then close; the
+          // dialer treats it as proof of a version mismatch (DC-08 C.8).
+          const stop = (): void => {
+            sock.destroy();
+          };
+          sock.once("finish", stop);
+          void refusalSender(sock).catch(stop);
+          return;
+        }
         // Fail-closed: any handshake error kills the socket, no plaintext path.
         sock.destroy();
       }
@@ -262,8 +406,18 @@ export async function connectSync(
     const s = connect({ host, port }, () => resolve(s));
     s.once("error", reject);
   });
-  const inner = socketFraming(sock);
-  const raw = await handshakeOverTransport("initiator", inner, identitySeed);
+  const inner = socketFraming(sock, HANDSHAKE_FRAMES_INITIATOR);
+  let raw: RawSessionHandle;
+  try {
+    raw = await handshakeOverTransport("initiator", inner, identitySeed);
+  } catch (err) {
+    if (err instanceof IncompatibleVersionError) {
+      console.error(
+        `[tide] could not sync with ${host}:${port}: the other device runs an incompatible version of Tide`,
+      );
+    }
+    throw err;
+  }
   return {
     raw,
     transport: new NoiseSessionTransport(
@@ -274,14 +428,11 @@ export async function connectSync(
       raw.inbound,
       raw.outbound,
       "initiator",
+      undefined,
+      raw,
     ),
     json: makeJsonChannel(raw),
-    done: () => {
-      const framing = inner as FramedByteTransport & { flushing?: boolean };
-      if (framing.flushing) setTimeout(() => sock.end(), 50);
-      else sock.end();
-    },
-    destroy: () => sock.destroy(),
+    ...closers(sock, raw, inner.stopIntake),
   };
 }
 

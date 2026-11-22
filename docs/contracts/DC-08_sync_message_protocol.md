@@ -817,3 +817,438 @@ B.3  CLOCK RULE. The §3.6 rule "applied_upto := dominated-merge with
      (0 when missing) (DC-09 Appendix A.3).
 B.4  OLDER SENDERS. A message without the field is valid. A receiver
      that holds a cutoff treats it as tainted (DC-27 Appendix B.4).
+
+==================================================
+APPENDIX C — AMENDMENT v4: MESSAGE SIZE, FRAGMENTATION, FAILURE SIGNALLING
+==================================================
+Status: APPROVED by project owner (2026-11-15). Drafted 2026-11-15
+        (TD-064), revised after the owner decisions below and after the
+        TD-064 blind review (session-end drain, memory bounds).
+Owner decisions this appendix implements (binding input, 2026-11-15):
+  - Fragmentation at the transport level, below every message type
+    (snapshots included), with a reassembly cap of about 8 MiB per
+    message.
+  - Batches sized by bytes: about 1 MiB per CHANGES_BATCH, fragmented
+    routinely; the 256-record count cap stays as a second bound.
+  - Failures visible on BOTH peers: an engine or transport failure ends
+    the connection with a reset; deliberate refusals keep the clean FIN.
+    "Clean FIN after HELLO before the peer's CHANGES_ACK" stays a valid
+    session end (Appendix A.2.2 unchanged).
+  - No backwards compatibility (early alpha): no capability field, no
+    compatibility matrix. Mismatched builds refuse each other at the
+    handshake (C.8: Noise prologue "tide-sync/2", DC-05 §4, approved
+    2026-11-15).
+  - Not in this change: a length bound on text fields (separate
+    follow-up), a pull throttle for older peers, and the duplicate
+    traffic of C.5.3 (separate technical-debt entry).
+Evidence: TD-064 (docs/technical-debt.md), tests/td064_batch_size.test.ts,
+          harness scenario large_backlog.
+
+C.0  WHY THIS LIVES IN DC-08 (NOT DC-05)
+
+     DC-05 §10 sends "sync message framing/envelope" to deferred decision
+     #11, which is this contract. DC-08 §2.1 and §9 hold the current
+     "no framing below the JSON object" statement and §6 holds the batch
+     limits, so the change is made here. DC-05 §6.2/§6.3 (cipher,
+     fail-closed rules) are unchanged and apply to every fragment.
+
+C.1  WHAT THIS SUPERSEDES
+
+     a) §2.1, third bullet ("No framing beyond one JSON object per Noise
+        transport message ... implementation details"): REPLACED by C.2.
+        One sync message is still one JSON object. It is carried either
+        whole in one Noise transport message or in fragments (C.2).
+     b) §9, first bullet (transport framing out of scope): REMOVED for
+        the fragment layer. The 4-byte length prefix of the TCP carrier
+        stays an implementation detail.
+     c) §6.1 constants ("~256 records or ~1 MiB"): made exact by C.4 for
+        CHANGES_BATCH. The normative rule "senders MUST chunk" stays.
+     d) §6.3 "no implementation may accumulate a full sync payload in
+        memory beyond one batch limit": NOT met by the current
+        implementation and NOT changed by this appendix; C.3.1 states the
+        real bounds. The reassembly buffer itself holds at most one
+        message up to the cap (C.3) per inbound direction.
+     e) TR-11 is extended by C.6 (failure signalling).
+
+     Noise fact this appendix rests on: one Noise transport message
+     carries at most 65,535 bytes of ciphertext, which is 65,519 bytes of
+     plaintext plus the 16-byte ChaChaPoly tag (Noise spec §3). Before
+     this appendix one sync message was exactly one Noise message
+     (src/network/noise_transport.ts send(): one EncryptWithAd call), so
+     any message over 65,519 bytes failed with "encrypt failed".
+
+C.2  FRAGMENT WIRE FORMAT
+
+     Scope: the sync-session transport (NoiseSessionTransport, both TCP
+     roles and the in-memory loopback pair). NOT changed: the pairing
+     ceremony's JSON channel (sync_runtime.ts makeJsonChannel; it never
+     fragments, and its proof-frame cap, DC-05 Appendix B, stays) and the
+     test-only wrapWithEncryption primitive.
+
+     There is no negotiation. Every peer that implements this appendix
+     can reassemble; peers that do not are not supported (owner decision,
+     no backwards compatibility; see C.8 for how mismatched builds fail).
+
+     The first byte of every decrypted Noise transport payload decides
+     its kind:
+
+       0x7B ("{")  WHOLE MESSAGE: the payload is one complete JSON
+                   object, exactly as before this appendix.
+       0x01        FRAGMENT: 16-byte header followed by data (below).
+       anything    PROTOCOL VIOLATION → fail closed (C.3, C.6).
+       else
+
+     A sync message whose UTF-8 JSON is at most 65,519 bytes MUST be sent
+     whole. A larger message up to the cap (C.3) MUST be fragmented.
+
+     Fragment header (all integers unsigned, big-endian):
+
+       offset size  field            rule
+       0      1     kind             0x01
+       1      1     flags            bit 0 = LAST; bits 1-7 MUST be 0
+       2      2     reserved         MUST be 0
+       4      4     message_id       per direction per session: 1 for the
+                                     first fragmented message, +1 for
+                                     each further one
+       8      4     fragment_index   0 for the first fragment, +1 each
+       12     4     total_length     full reassembled length in bytes;
+                                     identical in every fragment of the
+                                     message; > 65,519 and <= the cap
+       16     n     data             n = 65,503 (= 65,519 - 16) for every
+                                     fragment except the last; the last
+                                     carries the rest (1..65,503 bytes)
+
+     So a message of L bytes travels as ceil(L / 65,503) fragments, and
+     the receiver can check every field exactly.
+
+     Ordering: the fragments of one message are sent back to back. No
+     other Noise message (whole or fragment) of the same direction may
+     be sent between the first and the LAST fragment. The sender
+     guarantees this by encrypting and queueing all fragments of one
+     message in one uninterrupted step (no await between them). Delivery
+     order is already enforced by the Noise nonce: a reordered, dropped
+     or replayed frame fails the AEAD check (DC-05 §6.3). message_id and
+     fragment_index are strict consistency checks, not a security
+     mechanism.
+
+     Reassembled payload: the concatenated data MUST be exactly
+     total_length bytes, MUST start with "{", and is then handled exactly
+     like a whole message (§5 stage 1 onward). Fragments are never
+     passed to the engine one by one.
+
+     Reassembly state belongs to the session transport, not to one
+     receive() call: the engine may abandon a pending receive and start
+     a new one (TD-019 F4), and the call that receives the LAST fragment
+     returns the message.
+
+C.3  REASSEMBLY CAP AND RECEIVER RULES
+
+     Cap: MAX_MESSAGE_BYTES = 8,388,608 (8 MiB) of plaintext per message,
+     a transport constant, the same on every peer. It is independent of
+     the TCP carrier's 4 MiB per-frame limit (sync_runtime.ts MAX_FRAME),
+     which applies to one Noise frame (at most 65,535 bytes).
+
+     Sender: a message larger than the cap is NEVER sent. The sender
+     fails the session (C.6) before encrypting anything, with the local
+     error "<role>: message too large to send (<n> bytes, limit
+     8388608)".
+
+     Receiver, enforced in the session transport's receive path BEFORE
+     any data is buffered:
+       - first fragment: total_length > cap → violation, nothing
+         buffered;
+       - every fragment: data may not run past total_length.
+     At most ONE message is in reassembly per direction per session: the
+     reassembly buffer is at most one cap (8 MiB) per inbound direction.
+
+C.3.1 MEMORY BOUNDS AS IMPLEMENTED (no backpressure added)
+
+     The reassembly buffer is not the only buffer. As implemented:
+       - outbound: the engine's send() only queues encrypted frames; the
+         carrier pump writes them one at a time. One CHANGES_REQUEST
+         answer is queued whole, so the outbound queue holds up to every
+         record the peer asked for in one request (in the worst case the
+         whole database, about 1.07x its JSON size with fragment headers
+         and tags), plus the duplicate answers of C.5.3. Bound: the data
+         requested, not a fixed number.
+       - inbound: the TCP framing adapter (sync_runtime.ts socketFraming)
+         queues every complete frame the socket delivers until the
+         session reads it; it never pauses the socket. Bound: what the
+         peer sends before this side reads it, not a fixed number. Each
+         frame is limited to 4 MiB (MAX_FRAME) and in practice 65,535 B.
+     A backpressure bound was NOT added in this change: pausing the
+     socket would stall a peer that is still draining its queue after
+     this side's engine finished (C.6), and bounding send() changes
+     engine timing next to the snapshot waits that TD-052/TD-063 are
+     redesigning. Tracked in the TD-064 entry as a follow-up.
+
+     Every case below is a PROTOCOL VIOLATION. The reassembly buffer is
+     discarded, nothing from the partial message reaches the engine, the
+     transport is dead (DC-05 §6.3), and the session fails per C.6
+     (connection reset):
+       - overflow: total_length > cap, or data beyond total_length;
+       - total_length <= 65,519 (a small message must be sent whole);
+       - wrong message_id (not previous + 1), wrong fragment_index (not
+         previous + 1, or not 0 on a new message), total_length changed
+         between fragments, reserved or unknown flag bits set;
+       - interleaving: a whole message ("{") arriving while a message is
+         incomplete;
+       - truncation: LAST set before total_length bytes arrived, or
+         total_length bytes arrived without LAST, or a non-last fragment
+         with data length other than 65,503;
+       - first payload byte neither 0x7B nor 0x01;
+       - reassembled bytes not valid JSON or not a SyncMessage object.
+     Connection drop in the middle of a message:
+       - a clean FIN (EOF) while a message is incomplete is a FAILURE,
+         never a clean end;
+       - a reset or carrier error is a failure as before (TD-018 path).
+
+     Idle bound: each Noise frame received (whole or fragment) counts as
+     peer activity for the existing per-message idle bound
+     (SYNC_IDLE_TIMEOUT_MS, 15 s). The engine's idle wait re-arms when
+     the transport reports frames received since the wait began, so the
+     bound measures silence on the connection, not the time a large
+     message takes. The value is not changed and no new timeout is added.
+     Transports without frame counting (test doubles) keep the plain
+     per-message bound.
+
+C.4  BYTE-BASED BATCH SIZING (CHANGES_BATCH)
+
+     BATCH_TARGET_BYTES = 1,048,576 (1 MiB, UTF-8 bytes of the COMPLETE
+     serialized CHANGES_BATCH message, envelope included), with the
+     record count cap of 256 as a second bound.
+
+     Rule (greedy, in the existing order): add records while the
+     serialized message stays <= BATCH_TARGET_BYTES AND the record count
+     stays <= 256. The size is the exact byte length of the message that
+     will be sent (envelope + each record's JSON + separators), not an
+     estimate. A record whose own one-record message is over
+     BATCH_TARGET_BYTES is sent ALONE; if that message is over the cap
+     (C.3), the session fails (C.3 sender rule, C.6). One change record
+     is never split across messages; only the transport fragments it.
+
+     Why about 1 MiB and not "fits one Noise message" (owner decision):
+     the pulling side applies one CHANGES_BATCH per CHANGES_REQUEST and
+     requests the rest again (sync_engine.ts pull loop), while the
+     serving side sends every batch for one request (C.5.3). Small
+     batches multiply that duplicate traffic. Routine traffic also keeps
+     the fragment path exercised. A 1 MiB batch is 17 fragments.
+
+     Applies to every CHANGES_BATCH build site (the barrier serve loop,
+     the post-ACK drain, and the interleaved request inside the pull).
+
+C.5  WHAT IS NOT BYTE-SIZED (DEFERRED)
+
+     C.5.1 FULL_STATE_SNAPSHOT: DEFERRED. Snapshot streams stay sized by
+           count (src/sync/full_state.ts buildSnapshot). Fragmentation
+           carries them unchanged: a count-sized snapshot message up to
+           the cap travels in fragments. A snapshot message over the cap
+           fails the session loudly with a reset on both sides (C.6);
+           the receiver's staged stream is discarded like any other
+           interrupted stream (DC-09 §5.1: nothing commits before
+           final). Reason for the deferral: the snapshot receive/apply
+           path is being redesigned separately (TD-052, TD-063); byte-
+           splitting the snapshot stream belongs to that work. The DC-09
+           §5.1 atomic staging and Appendix A/B rules are unchanged:
+           fragmentation is below the message boundary, so the snapshot
+           layer never sees a fragment.
+     C.5.2 REVOCATION_RECORDS: not split; covered by fragmentation like
+           every other message.
+     C.5.3 Duplicate batch traffic (pre-existing §3.3 deviation): the
+           serving side sends ALL batches for one CHANGES_REQUEST without
+           remaining_ranges, while the pulling side takes one batch per
+           request and re-requests the rest. NOT changed here; tracked as
+           a separate technical-debt entry.
+
+C.6  FAILURE SIGNALLING ON BOTH PEERS
+
+     Two ways a session can end, and they must not be confused:
+
+       DELIBERATE END (clean FIN):
+         - a refusal before the engine starts (canSynchronize DENY_*,
+           DC-27 V8; an identity mismatch on a dialed endpoint, DC-21 D3);
+         - the mid-session revocation stop (§3.7 "close the session
+           cleanly");
+         - the normal end after the CHANGES_ACK barrier (Appendix A);
+         - the peer closed before its HELLO (PeerClosedBeforeHelloError):
+           nothing failed on this side, the peer ended the session.
+       FAILURE (TCP reset):
+         - any other error that makes the engine session throw on this
+           side: "message too large to send", a C.3 violation, decrypt
+           failure, carrier failure, idle timeout, protocol violation,
+           local database error.
+         The failing side MUST close with a reset (Node:
+         socket.resetAndDestroy()), not with end() / destroy(). A reset
+         that throws falls back to destroy(); it never replaces the
+         session's own error.
+
+     Closing drain (TD-064 blind review): send() only queues frames, so a
+     FIN is sent only after every queued frame has been handed to the
+     kernel. The wait is bounded by the existing idle value
+     (SYNC_IDLE_TIMEOUT_MS), re-armed while frames keep leaving; no new
+     value is added. Outcomes:
+       - queue drained → FIN, session OK;
+       - the peer closed cleanly (FIN) before the queue drained → the
+         remaining frames are dropped, session OK: the peer ended the
+         session after its CHANGES_ACK or by EOF (Appendix A.2.2), so
+         what it did not read are answers it no longer wanted;
+       - the carrier failed (reset/socket error) or the drain stalled for
+         the idle bound → session FAILED, reset.
+     A carrier write failure at any point kills the session transport
+     (the next send throws, a pending receive fails), so the session
+     ends with a reset instead of reporting success.
+     Local bookkeeping after the engine run (the dialed endpoint, DC-21
+     D6; the data-changed notice, DC-26 §3.1) runs BEFORE the connection
+     closes, so a local error there still resets and both peers report
+     the session as failed.
+
+     OBSERVED 2026-11-15 (temporary probe over real TCP + Noise_XX):
+       - end() and destroy() → the peer's receive() resolves null (clean
+         EOF);
+       - resetAndDestroy()  → the peer's receive() rejects "decryption
+         failed" (the TD-018 sentinel path), i.e. the peer reports the
+         session as FAILED.
+
+     Receiver interpretation (unchanged):
+       - reset / carrier error → FAILED (TD-018);
+       - FIN before the peer's HELLO → refused (PeerClosedBeforeHelloError);
+       - FIN after HELLO → a session end ONLY if the session protocol had
+         completed. Completion condition (pulling side): every
+         CHANGES_REQUEST it sent was answered by a CHANGES_BATCH; and if
+         the peer's stream then ends without the peer's CHANGES_ACK
+         (Appendix A.2.2 allows a clean end), no change this side still
+         needs is outstanding. End of stream while a requested batch is
+         outstanding is a FAILED session, never "the peer sent a
+         request". A killed process closes its sockets with a FIN, so a
+         FIN alone cannot be taken as proof that the peer finished. The
+         ending of the stream says nothing about what the OTHER side
+         received; each side reports only its own pull.
+     Whatever is already applied stays applied (§5: no batch atomicity;
+     INVARIANT 14); "failed" only means the session did not complete.
+     The user-facing error text follows existing rules (no internal
+     jargon in user-visible strings).
+
+C.7  INTERACTION WITH SNAPSHOTS
+
+     FULL_STATE_OFFER/ACCEPT are small and always whole. FULL_STATE_
+     SNAPSHOT messages keep their count sizing (C.5.1) and are
+     fragmented when over 65,519 bytes. A snapshot message over the cap
+     fails the session on both sides (C.6).
+
+C.8  MISMATCHED BUILDS (NO BACKWARDS COMPATIBILITY)
+
+     Older builds are not supported (owner decision). Without a version
+     signal a mismatched pair could still look successful on one side
+     (INFERRED from source: an older peer fails on a fragment or on its
+     own oversize batch and closes with FIN). Therefore (APPROVED
+     2026-11-15, owner decision C.10 item 1, option a): the Noise
+     prologue is "tide-sync/2" (DC-05 §4 as amended). Builds with a
+     different prologue fail the XX handshake (the transcripts differ, so
+     the second handshake message fails to decrypt), before any sync or
+     pairing message, and both sides report the failure. This also
+     separates pairing between mismatched builds.
+
+     Version signal. The first handshake message carries the tag
+     "tide-sync/2" as its (plaintext) payload. "Incompatible version" is
+     reported ONLY on positive evidence of a version mismatch, which is
+     exactly one of:
+       (a) A responder that receives a well-formed first message whose
+           payload is empty (a build that predates the tag sends exactly
+           32 bytes) or names another "tide-sync/" version sends ONE
+           plaintext refusal frame ("TIDE-REFUSED-VERSION " followed by
+           its own tag), logs "incompatible version" and closes. A dialer
+           that receives that frame reports the incompatible version and
+           logs it.
+       (b) A dialer receives a complete, well-formed message 2 (exactly
+           96 bytes, the size of an XX message 2 with an empty payload)
+           that fails Noise authentication. In XX this means the two sides
+           computed a different handshake hash, which is what a different
+           prologue causes (a build without the tag). Other causes are
+           possible but unlikely: another application that uses the same
+           Noise protocol name with a different prologue, or an active
+           attacker; neither is a Tide device that can sync with this one.
+     Everything else is a GENERIC handshake failure, reported in plain
+     wording that never suggests updating ("Could not connect to the other
+     device (the connection was closed during setup)." or "... (it did not
+     answer as expected)."): a close or reset before or during message 2,
+     a frame of any other length, garbage, an oversize header, a service
+     that is not Tide, a peer that was killed. A responder logs
+     "incompatible version" only for (a); it stays silent for anything
+     else. Both outcomes are visible to the user and neither side reports
+     success. A build that predates the tag sees only a closed connection
+     (its own error text is unchanged).
+
+C.9  TESTABLE REQUIREMENTS (ACCEPTANCE)
+
+     tests/td064_batch_size.test.ts:
+       T1 limit: over the real Noise transport (loopback pair) a
+          65,519-byte message travels whole (one frame); a 65,520-byte
+          message travels as 2 fragments and arrives intact; an
+          8 MiB-byte message round-trips; 8 MiB + 1 is refused by the
+          sender ("message too large to send") and the transport is dead.
+       T2 repro: a 1,202-event backlog with realistic payloads over real
+          TCP + Noise: every CHANGES_BATCH <= BATCH_TARGET_BYTES (or a
+          single record) and <= 256 records; at least one batch is over
+          65,519 bytes (fragment path used); both outcomes ok; 1,202
+          events on the fresh peer.
+       T3 failure reporting:
+          (a) an 80 KB record between two peers over real TCP: both
+              outcomes ok, the record arrives;
+          (b) 300 ordinary events, then one record whose message is
+              over the 8 MiB cap (written with createEvent; no text-field
+              bound exists yet): both outcomes ok:false, and the serving
+              side closes with a reset, not a FIN;
+          (c) a deliberate refusal (the listener does not trust the
+              dialer): both sides close with FIN, never a reset.
+       T4 snapshot: a count-sized snapshot stream (300 events + 600
+          tombstones), messages over 65,519 bytes, sent over a real
+          Noise pair: every message arrives intact through fragmentation.
+     tests/td064_fragmentation.test.ts (fragment codec, no ciphertext
+     needed):
+       TR-C1 every C.3 violation (overflow, small message fragmented,
+             bad message_id, bad fragment_index, changed total_length,
+             reserved/flag bits, whole message inside a fragmented one,
+             LAST early, LAST missing, short non-last fragment, unknown
+             first byte) is rejected with nothing delivered;
+       TR-C2 a clean FIN in the middle of a message fails the receive
+             (real TCP + Noise); a violation on the wire kills the
+             transport;
+       TR-C3 idle bound over real TCP + Noise (the transport's own
+             receivedFrames()): a HELLO trickled in fragments over about
+             2.7 idle windows gets past HELLO; the same delay without
+             frames times out in HELLO;
+       TR-C4 is in tests/td064_session_end.test.ts (below);
+       TR-C5 byte splitter: no batch over BATCH_TARGET_BYTES except a
+             one-record batch; never more than 256 records; no record
+             lost, duplicated or reordered; sizes are exact.
+     tests/td064_session_end.test.ts (C.6, real TCP + Noise):
+       TR-C4 a) 20 x 1 MiB messages queued, then done(): all 20 arrive,
+                then a clean EOF (reader delay 0 and 20 ms);
+             b) finish() resolves only after the queue drained;
+             c) 6,000-event backlog over a throttled link (~4 MB/s): both
+                peers ok, both close with finish (FIN), 6,000/6,000;
+             d) the peer resets while the serving side's queue is full:
+                the serving side reports FAILED and resets;
+             e) an abandoned receive() in the middle of a message: the
+                next receive() gets the whole message;
+             f) a reset in the middle of a fragmented message fails the
+                receive;
+             g) a failing DIALER (its record over the cap) resets; the
+                listener reports FAILED;
+             h) a reassembly violation from the peer: the listener fails
+                with the violation and resets; the peer sees a failure;
+             i) an idle timeout: the listener resets; the peer sees a
+                failure.
+     Harness large_backlog (1,500 events, built bundle, 3 devices) —
+       PASS (all three devices converge).
+     Full gate: npx tsc --noEmit; full vitest; the three-device harness
+       (all scenarios); cd src-tauri && cargo test; cargo check (Linux
+       and x86_64-pc-windows-gnu). The change is TypeScript-only.
+
+C.10 OWNER DECISIONS (2026-11-15)
+
+     1. Protocol version bump for mismatched builds: APPROVED, option (a)
+        Noise prologue "tide-sync/2" (C.8, DC-05 §4). Rejected: (b)
+        HELLO "v": 2 (one side could still see a valid FIN after HELLO),
+        (c) none.
+     2. Idle bound counts received fragments as activity (C.3): KEEP.

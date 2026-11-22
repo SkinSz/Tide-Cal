@@ -855,6 +855,46 @@ SCENARIOS.unpair_propagation = async (rec, portBase) => {
   if (!rec.pass) rec.error = rec.result.detail.join(" | ") || `hint=${hint} repairRefused=${repairRefused}`;
 };
 
+SCENARIOS.large_backlog = async (rec, portBase) => {
+  // TD-064 on the BUILT bundle: a backlog far above one 256-record batch,
+  // with realistic event payloads (~1 KB per record), created on A and then
+  // synced to B and C. Batches are byte-sized and larger than one Noise
+  // transport message, so this exercises the fragment path (DC-08
+  // Appendix C); a failed session must not report success.
+  const [a, b, c] = await spawnAndPair(rec, portBase, 3);
+  const expected = new ExpectedState();
+  const N = 1500;
+  rec.expected_state = `A creates ${N} events with realistic descriptions; B and C must reach exactly that state`;
+  const desc = (i) =>
+    `Agenda #${i}: Quartalsplanung mit dem Team Nord — Budget, Roadmap, Urlaubsplanung. ` +
+    `Bitte vorher die Unterlagen im geteilten Ordner lesen (Präsentation v3, Zahlen Q3). ` +
+    `Dial-in: +49 30 1234567, PIN 4711#. Ort: Gebäude B, Raum 3.14, 3. OG, links neben der Küche. ` +
+    `Notes: bring laptop, charger; parking at the rear entrance. Follow-up actions owner: Jürgen, Ana, Søren. ` +
+    `Reminder: café order by 09:30 ☕. Links: https://example.invalid/meetings/${i}/notes?ref=calendar&lang=de`;
+  for (let i = 0; i < N; i++) {
+    await mkEvent(a, expected, `Planning session ${i} — Büro Nord`, 1 + (i % 60), 8 + (i % 10), desc(i));
+  }
+  rec.sync_sessions = [];
+  const drive = await driveToConvergence(
+    a, b, c,
+    async (devices) => {
+      for (const d of devices) d._lastListEvents = await readEvents(d);
+      return verifyDevices(devices, expected).ok;
+    },
+    rec.sync_sessions,
+  );
+  rec.drive_rounds = drive.rounds;
+  rec.event_counts = Object.fromEntries([a, b, c].map((d) => [d.name, (d._lastListEvents ?? []).length]));
+  rec.stages = [`event counts after drive: ${JSON.stringify(rec.event_counts)}`];
+  rec.result = verifyDevices([a, b, c], expected);
+  rec.pass = rec.result.ok && drive.converged;
+  if (!rec.pass) {
+    rec.error =
+      `not converged: counts ${JSON.stringify(rec.event_counts)} (expected ${N} each); ` +
+      `sessions ${JSON.stringify(rec.sync_sessions.map((s) => [s.from, s.to, s.receivedApplied ?? s.error]))}`;
+  }
+};
+
 // --- report formatting -------------------------------------------------------
 function markdownDigest(run) {
   const L = [];

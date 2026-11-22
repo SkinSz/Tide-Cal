@@ -46,6 +46,8 @@ import {
   DEFAULT_MISBEHAVIOR_CONFIG,
 } from "./misbehavior.ts";
 import type { Database } from "better-sqlite3";
+// DC-08 Appendix C.4: byte-sized CHANGES_BATCH splitting.
+import { BATCH_TARGET_BYTES, splitChangesByBytes } from "./batch_split.ts";
 // DC-09 full-state snapshot construction/application (M-7 trigger layer).
 import {
   SnapshotStream,
@@ -243,6 +245,26 @@ export class PeerRevokedCutoff extends Error {
  * can tell "closed after handshake" (e.g. the peer refused us at its trust
  * gate) from "unreachable" (connect/handshake failure).
  */
+/**
+ * The peer's stream ended before the session protocol had completed (DC-08
+ * Appendix C.6: completion = HELLO exchanged, every requested CHANGES_BATCH
+ * received, and the peer's CHANGES_ACK seen). Never a success.
+ */
+export class SessionIncompleteError extends Error {
+  constructor(
+    readonly phase: "pull" | "ack",
+    /** What the session had done when it ended (already applied stays applied). */
+    readonly stats: SessionStats,
+  ) {
+    super(
+      phase === "pull"
+        ? "The other device closed the connection before it sent all the changes."
+        : "The other device closed the connection before the sync was finished.",
+    );
+    this.name = "SessionIncompleteError";
+  }
+}
+
 export class PeerClosedBeforeHelloError extends Error {
   constructor() {
     super("protocol violation: expected HELLO, got closed");
@@ -264,6 +286,14 @@ export interface SyncTransport {
    * in-memory pipes). Optional: test doubles without it are unaffected.
    */
   close?(): void;
+  /**
+   * DC-08 Appendix C.3: optional count of carrier frames (whole messages or
+   * fragments) received so far. When present, the idle bound treats a
+   * change as peer activity, so it measures silence, not the time a large
+   * fragmented message takes. Transports without it keep the plain
+   * per-message bound.
+   */
+  receivedFrames?(): number;
 }
 
 export interface SyncEngineDeps {
@@ -506,23 +536,33 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     phase: string,
   ): Promise<SyncMessage | null> {
     const pending = getNext();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const idle = new Promise<typeof IDLE_TICK>((resolve) => {
-      timer = setTimeout(() => resolve(IDLE_TICK), idleTimeoutMs);
-    });
-    let msg: SyncMessage | null | typeof IDLE_TICK;
-    try {
-      msg = await Promise.race([pending, idle]);
-    } catch (e) {
+    // DC-08 Appendix C.3: frames received during the window (fragments of a
+    // large message) are peer activity; the window re-arms with the SAME
+    // value. A window with no frame at all still fails as before.
+    const frames = (): number | undefined => sessionTransport?.receivedFrames?.();
+    let seen = frames();
+    for (;;) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const idle = new Promise<typeof IDLE_TICK>((resolve) => {
+        timer = setTimeout(() => resolve(IDLE_TICK), idleTimeoutMs);
+      });
+      let msg: SyncMessage | null | typeof IDLE_TICK;
+      try {
+        msg = await Promise.race([pending, idle]);
+      } catch (e) {
+        clearTimeout(timer);
+        throw e;
+      }
       clearTimeout(timer);
-      throw e;
-    }
-    clearTimeout(timer);
-    if (msg === IDLE_TICK) {
+      if (msg !== IDLE_TICK) return msg;
+      const now = frames();
+      if (now !== undefined && now !== seen) {
+        seen = now;
+        continue;
+      }
       void pending.catch(() => {}); // late transport failure: not ours anymore
       throw new SyncIdleTimeoutError(phase, idleTimeoutMs);
     }
-    return msg;
   }
 
   /**
@@ -667,8 +707,12 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     sessionHeld.clear();
   }
 
+  /** The transport of the running session (idle-bound frame activity, C.3). */
+  let sessionTransport: SyncTransport | undefined;
+
   async function runSession(transport: SyncTransport): Promise<SessionStats> {
     sessionHeld.clear();
+    sessionTransport = transport;
     const stats: SessionStats = {
       sent: 0,
       receivedApplied: 0,
@@ -710,6 +754,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // session-end terminator before the real peer ACK arrives (closing the
     // transport on a phantom ACK). Same root as TD-019 F3; fixed here.
     stashed.length = 0;
+    peerAckSeen = false;
     // DC-09 Appendix A.2: a declined snapshot stream stays declined.
     snapshotStreamDeclined = false;
     // Pkg5b: truthful self-frontier seeding BEFORE the pull loop (see doc).
@@ -770,7 +815,10 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       await transport.send({ v: 1, type: "CHANGES_REQUEST", ranges });
       stats.sent++;
       const batch = await expectBatchOrPeerRequest(nextMessage(transport), transport, stats);
-      if (batch === null) break; // peer sent a request instead; serve loop follows
+      // A null here is end-of-stream (any other message type is stashed and
+      // waited past by expectBatchOrPeerRequest). The batch we asked for never
+      // came: the session is incomplete, never a success (DC-08 C.6).
+      if (batch === null) throw new SessionIncompleteError("pull", stats);
       const notYetBefore = stats.receivedNotApplicableYet ?? 0;
       applyBatch(batch.changes, stats);
       const before = JSON.stringify(ranges);
@@ -909,7 +957,19 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         ? await receiveIdleBounded(() => nextMessage(transport), "serve/barrier")
         : await receiveWithTimeout(() => nextMessage(transport), 5);
       if (msg === null) {
-        if (untilPeerAck) return; // clean EOF: peer closed after its ACK
+        if (untilPeerAck) {
+          // DC-08 A.2.2: a clean end after our own pull is a valid session
+          // end. But if the peer left WITHOUT its ACK and we still need
+          // changes from it, our pull never completed: not a success
+          // (Appendix C.6).
+          if (
+            !peerAckSeen &&
+            clampRevoked(neededRanges(holder.knowledge, peerClock, deps.selfDeviceId)).length > 0
+          ) {
+            throw new SessionIncompleteError("ack", stats);
+          }
+          return;
+        }
         quiet++;
         continue;
       }
@@ -935,20 +995,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   ): Promise<boolean> {
     switch (msg.type) {
       case "CHANGES_REQUEST": {
-        const changes = fetchRanges(msg.ranges);
-        for (let i = 0; i < changes.length; i += maxBatch) {
-          const slice = changes.slice(i, i + maxBatch);
-          await transport.send({
-            v: 1,
-            type: "CHANGES_BATCH",
-            changes: slice,
-          });
-          stats.sent++;
-        }
-        if (changes.length === 0) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: [] });
-          stats.sent++;
-        }
+        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
         return false;
       }
       case "CHANGES_BATCH":
@@ -961,6 +1008,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         applyIncomingSnapshot(msg, stats);
         return false;
       case "CHANGES_ACK":
+        peerAckSeen = true;
         mergeAckIntoLastKnownClock(msg.applied_upto);
         if (barrierMode) {
           // TD-020: joint terminator seen — drain what remains (bounded)
@@ -999,18 +1047,12 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       const msg = await receiveWithTimeout(() => nextMessage(transport), 5);
       if (msg === null) return; // EOF: nothing further can arrive
       if (msg.type === "CHANGES_REQUEST") {
-        const changes = fetchRanges(msg.ranges);
-        for (let i = 0; i < changes.length; i += maxBatch) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: changes.slice(i, i + maxBatch) });
-          stats.sent++; // Pkg7 review (finding 5): per-batch, like serveRequests
-        }
-        if (changes.length === 0) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: [] });
-          stats.sent++;
-        }
+        // Pkg7 review (finding 5): stats.sent per batch, like serveRequests.
+        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
       } else if (msg.type === "CHANGES_BATCH") {
         applyBatch(msg.changes, stats);
       } else if (msg.type === "CHANGES_ACK") {
+        peerAckSeen = true;
         mergeAckIntoLastKnownClock(msg.applied_upto); // duplicate terminator: no-op
       } else if (msg.type === "HELLO") {
         advancePeerKnowledge(msg.device_clock);
@@ -1053,6 +1095,8 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     return msg;
   }
 
+  /** The peer's CHANGES_ACK (joint session terminator) was seen this session. */
+  let peerAckSeen = false;
   const stashed: SyncMessage[] = [];
   /**
    * DC-09 Appendix A.2: the current snapshot stream was declined (or
@@ -1089,16 +1133,11 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       if (msg.type === "CHANGES_BATCH" && msg.v === 1) return msg;
       // any other message type while pulling: handle inline
       if (msg.type === "CHANGES_REQUEST") {
-        const changes = fetchRanges(msg.ranges);
-        for (const sliceStart of chunk(changes, maxBatch)) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: sliceStart });
-        }
-        if (changes.length === 0) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: [] });
-        }
+        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, false);
       } else if (msg.type === "HELLO") {
         advancePeerKnowledge(msg.device_clock);
       } else if (msg.type === "CHANGES_ACK") {
+        peerAckSeen = true;
         mergeAckIntoLastKnownClock(msg.applied_upto);
       } else if (msg.type === "FULL_STATE_OFFER") {
         await handleIncomingOffer(msg, nextMessage, transport, stats);
@@ -1417,10 +1456,22 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     await acceptOffer(offer, getNext, transport, stats);
   }
 
-  function chunk<T>(arr: T[], size: number): T[][] {
-    const out: T[][] = [];
-    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-    return out;
+  /**
+   * DC-08 Appendix C.4: answer one CHANGES_REQUEST with byte-sized batches
+   * (BATCH_TARGET_BYTES, record cap maxBatch), or one empty batch when
+   * nothing matches. `countSent` keeps each call site's existing stats.
+   */
+  async function sendChangesBatches(
+    transport: SyncTransport,
+    changes: ChangeRecord[],
+    stats: SessionStats,
+    countSent: boolean,
+  ): Promise<void> {
+    const batches = changes.length === 0 ? [[]] : splitChangesByBytes(changes, BATCH_TARGET_BYTES, maxBatch);
+    for (const slice of batches) {
+      await transport.send({ v: 1, type: "CHANGES_BATCH", changes: slice });
+      if (countSent) stats.sent++;
+    }
   }
 
   /**

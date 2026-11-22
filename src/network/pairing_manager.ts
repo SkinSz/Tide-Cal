@@ -27,7 +27,7 @@ import {
   verifyPairingProof,
   type PairingPayload,
 } from "../security/pairing.ts";
-import { ed25519ToX25519PublicKey } from "../network/noise_transport.ts";
+import { ed25519ToX25519PublicKey, HandshakeFailedError } from "../network/noise_transport.ts";
 import { isKnownRevoked } from "../security/revocation_store.ts";
 import { announcedNameFromPeer, validateName } from "../domain/device_names.ts";
 import {
@@ -544,7 +544,9 @@ function refused(reason: string): PairingCodeInvalidError {
 function isConnRefusedOrClosed(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   if (code === "ECONNREFUSED" || code === "ECONNRESET") return true;
-  return err instanceof Error && err.message === "peer closed during handshake";
+  if (err instanceof Error && err.message === "peer closed during handshake") return true;
+  // The initiator reports a close or reset during setup in plain wording.
+  return err instanceof HandshakeFailedError && err.message.includes("connection was closed");
 }
 
 /**

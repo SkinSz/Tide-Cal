@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "29eac152455067fea2300f810ba89b664fc56747" : "unknown",
+    commit: true ? "d7ae762ff91369afa23c308505158fa498f8ebe4" : "unknown",
     dirty: true ? true : false,
-    label: true ? "29eac1524550-dirty" : "unknown"
+    label: true ? "d7ae762ff913-dirty" : "unknown"
   };
 }
 
@@ -5920,6 +5920,159 @@ var x25519 = /* @__PURE__ */ (() => {
   });
 })();
 
+// src/network/fragmentation.ts
+var NOISE_MAX_PLAINTEXT = 65519;
+var FRAGMENT_HEADER_BYTES = 16;
+var FRAGMENT_DATA_BYTES = NOISE_MAX_PLAINTEXT - FRAGMENT_HEADER_BYTES;
+var MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
+var KIND_WHOLE = 123;
+var KIND_FRAGMENT = 1;
+var FLAG_LAST = 1;
+var FragmentError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "FragmentError";
+  }
+};
+function buildFragment(h2, data) {
+  const out = new Uint8Array(FRAGMENT_HEADER_BYTES + data.length);
+  const view = new DataView(out.buffer);
+  out[0] = KIND_FRAGMENT;
+  out[1] = h2.flags;
+  view.setUint16(2, h2.reserved);
+  view.setUint32(4, h2.messageId);
+  view.setUint32(8, h2.index);
+  view.setUint32(12, h2.totalLength);
+  out.set(data, FRAGMENT_HEADER_BYTES);
+  return out;
+}
+var Fragmenter = class {
+  lastMessageId = 0;
+  /**
+   * One payload (the message itself) when it fits one Noise message;
+   * otherwise ceil(L / 65,503) fragments. Throws FragmentError, before
+   * anything is produced, for a message over MAX_MESSAGE_BYTES (C.3).
+   */
+  split(plaintext) {
+    const total = plaintext.length;
+    if (total > MAX_MESSAGE_BYTES) {
+      throw new FragmentError(
+        `message too large to send (${total} bytes, limit ${MAX_MESSAGE_BYTES})`
+      );
+    }
+    if (total <= NOISE_MAX_PLAINTEXT) return [plaintext];
+    const messageId = ++this.lastMessageId;
+    const out = [];
+    for (let off = 0, index = 0; off < total; off += FRAGMENT_DATA_BYTES, index++) {
+      const end = Math.min(off + FRAGMENT_DATA_BYTES, total);
+      out.push(
+        buildFragment(
+          { flags: end === total ? FLAG_LAST : 0, reserved: 0, messageId, index, totalLength: total },
+          plaintext.subarray(off, end)
+        )
+      );
+    }
+    return out;
+  }
+};
+var Reassembler = class {
+  lastMessageId = 0;
+  partial = null;
+  /** True while a fragmented message is incomplete. */
+  get incomplete() {
+    return this.partial !== null;
+  }
+  /**
+   * Feed one decrypted payload. Returns the complete message bytes, or null
+   * when more fragments are needed. Throws FragmentError on any violation;
+   * the partial buffer is dropped and nothing is delivered.
+   */
+  accept(payload) {
+    try {
+      return this.acceptInner(payload);
+    } catch (err2) {
+      this.partial = null;
+      throw err2;
+    }
+  }
+  acceptInner(payload) {
+    const kind = payload.length > 0 ? payload[0] : -1;
+    if (kind === KIND_WHOLE) {
+      if (this.partial !== null) {
+        throw new FragmentError("whole message inside an incomplete fragmented message");
+      }
+      return payload;
+    }
+    if (kind !== KIND_FRAGMENT) {
+      throw new FragmentError("decrypted frame has an unknown kind");
+    }
+    if (payload.length < FRAGMENT_HEADER_BYTES) {
+      throw new FragmentError("fragment shorter than its header");
+    }
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const flags = payload[1];
+    const reserved = view.getUint16(2);
+    const messageId = view.getUint32(4);
+    const index = view.getUint32(8);
+    const totalLength = view.getUint32(12);
+    const data = payload.subarray(FRAGMENT_HEADER_BYTES);
+    const last = (flags & FLAG_LAST) !== 0;
+    if ((flags & ~FLAG_LAST) !== 0 || reserved !== 0) {
+      throw new FragmentError("fragment has reserved bits set");
+    }
+    let p = this.partial;
+    if (p === null) {
+      if (index !== 0) throw new FragmentError(`fragment index ${index} where 0 was expected`);
+      if (messageId !== this.lastMessageId + 1) {
+        throw new FragmentError(`fragment message id ${messageId} where ${this.lastMessageId + 1} was expected`);
+      }
+      if (totalLength > MAX_MESSAGE_BYTES) {
+        throw new FragmentError(`fragmented message too large (${totalLength} bytes, limit ${MAX_MESSAGE_BYTES})`);
+      }
+      if (totalLength <= NOISE_MAX_PLAINTEXT) {
+        throw new FragmentError(`fragmented message of ${totalLength} bytes must be sent whole`);
+      }
+      p = { messageId, totalLength, nextIndex: 0, buf: new Uint8Array(totalLength), filled: 0 };
+    } else {
+      if (messageId !== p.messageId) {
+        throw new FragmentError(`fragment of message ${messageId} inside message ${p.messageId}`);
+      }
+      if (index !== p.nextIndex) {
+        throw new FragmentError(`fragment index ${index} where ${p.nextIndex} was expected`);
+      }
+      if (totalLength !== p.totalLength) {
+        throw new FragmentError("fragment total length changed inside a message");
+      }
+    }
+    if (p.filled + data.length > p.totalLength) {
+      throw new FragmentError("fragment data runs past the message length");
+    }
+    const remaining = p.totalLength - p.filled;
+    if (last) {
+      if (data.length !== remaining || data.length === 0) {
+        throw new FragmentError("last fragment does not complete the message");
+      }
+    } else if (data.length !== FRAGMENT_DATA_BYTES) {
+      throw new FragmentError(`non-last fragment carries ${data.length} bytes, not ${FRAGMENT_DATA_BYTES}`);
+    } else if (data.length === remaining) {
+      throw new FragmentError("message complete without its last fragment");
+    }
+    p.buf.set(data, p.filled);
+    p.filled += data.length;
+    p.nextIndex++;
+    if (!last) {
+      this.partial = p;
+      return null;
+    }
+    this.partial = null;
+    this.lastMessageId = p.messageId;
+    if (p.buf[0] !== KIND_WHOLE) {
+      throw new FragmentError('reassembled message does not start with "{"');
+    }
+    return p.buf;
+  }
+};
+
 // src/network/noise_transport.ts
 var NOISE_PROTOCOL_NAME = "Noise_XX_25519_ChaChaPoly_SHA256";
 var SessionError = class extends Error {
@@ -5929,6 +6082,24 @@ var SessionError = class extends Error {
     if (options && options.cause !== void 0) {
       this.cause = options.cause;
     }
+  }
+};
+var IncompatibleVersionError = class extends SessionError {
+  constructor(options) {
+    super(
+      "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.",
+      options
+    );
+    this.name = "IncompatibleVersionError";
+  }
+};
+var HandshakeFailedError = class extends SessionError {
+  constructor(kind, options) {
+    super(
+      kind === "closed" ? "Could not connect to the other device (the connection was closed during setup)." : "Could not connect to the other device (it did not answer as expected).",
+      options
+    );
+    this.name = "HandshakeFailedError";
   }
 };
 var libraryPromise = null;
@@ -5947,8 +6118,25 @@ function loadNoiseLibrary() {
   return libraryPromise;
 }
 var EMPTY_AD = new Uint8Array(0);
+var NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/2");
 var TEXT_ENCODER = new TextEncoder();
 var TEXT_DECODER = new TextDecoder();
+var TAG_FAMILY_PREFIX = new TextEncoder().encode("tide-sync/");
+var VERSION_REFUSAL_MAGIC = new TextEncoder().encode("TIDE-REFUSED-VERSION ");
+var VERSION_REFUSAL_FRAME = new Uint8Array([
+  ...VERSION_REFUSAL_MAGIC,
+  ...NOISE_PROLOGUE
+]);
+var XX_MESSAGE2_BYTES = 96;
+var XX_MESSAGE1_EMPTY_BYTES = 32;
+function startsWithBytes(a, prefix) {
+  return a.length >= prefix.length && equalBytes(a.subarray(0, prefix.length), prefix);
+}
+function equalBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 function ed25519ToX25519PrivateKey(edPrivateKey) {
   if (edPrivateKey.length !== 32) {
     throw new SessionError(
@@ -6030,13 +6218,41 @@ async function runXxHandshake(lib, roleConstant, inbound, outbound, staticKeys, 
     return frame;
   };
   try {
-    hs.Initialize(EMPTY_AD, staticKeys.privateKey, null, null);
+    hs.Initialize(NOISE_PROLOGUE, staticKeys.privateKey, null, null);
     if (roleConstant === lib.constants.NOISE_ROLE_INITIATOR) {
-      send(hs.WriteMessage(null));
-      hs.ReadMessage(await recv());
+      send(hs.WriteMessage(NOISE_PROLOGUE));
+      let m2;
+      try {
+        m2 = await recv();
+      } catch (e) {
+        throw new HandshakeFailedError("closed", { cause: e });
+      }
+      if (startsWithBytes(m2, VERSION_REFUSAL_MAGIC)) throw new IncompatibleVersionError();
+      if (equalBytes(m2, SESSION_KILL_FRAME)) throw new HandshakeFailedError("closed");
+      try {
+        hs.ReadMessage(m2);
+      } catch (e) {
+        const macFailure = e instanceof Error && e.message === "NOISE_ERROR_MAC_FAILURE";
+        if (macFailure && m2.length === XX_MESSAGE2_BYTES) {
+          throw new IncompatibleVersionError({ cause: e });
+        }
+        throw new HandshakeFailedError("unexpected", { cause: e });
+      }
       send(hs.WriteMessage(null));
     } else {
-      hs.ReadMessage(await recv());
+      const first = await recv();
+      let tag;
+      try {
+        tag = hs.ReadMessage(first, true);
+      } catch (e) {
+        throw new HandshakeFailedError("unexpected", { cause: e });
+      }
+      const noTag = first.length === XX_MESSAGE1_EMPTY_BYTES && (tag === null || tag.length === 0);
+      const otherTag = tag !== null && startsWithBytes(tag, TAG_FAMILY_PREFIX) && !equalBytes(tag, NOISE_PROLOGUE);
+      if (noTag || otherTag) throw new IncompatibleVersionError();
+      if (tag === null || !equalBytes(tag, NOISE_PROLOGUE)) {
+        throw new HandshakeFailedError("unexpected");
+      }
       send(hs.WriteMessage(null));
       hs.ReadMessage(await recv(), true);
     }
@@ -6058,7 +6274,7 @@ async function runXxHandshake(lib, roleConstant, inbound, outbound, staticKeys, 
   }
 }
 var NoiseSessionTransport = class {
-  constructor(sendCipher, receiveCipher, transcriptHash, peerStaticKey, inbound, outbound, label, tap) {
+  constructor(sendCipher, receiveCipher, transcriptHash, peerStaticKey, inbound, outbound, label, tap, carrier) {
     this.sendCipher = sendCipher;
     this.receiveCipher = receiveCipher;
     this.transcriptHash = transcriptHash;
@@ -6067,6 +6283,7 @@ var NoiseSessionTransport = class {
     this.outbound = outbound;
     this.label = label;
     this.tap = tap;
+    this.carrier = carrier;
   }
   sendCipher;
   receiveCipher;
@@ -6076,32 +6293,78 @@ var NoiseSessionTransport = class {
   outbound;
   label;
   tap;
+  carrier;
   dead = false;
+  /** DC-08 Appendix C.2: per-direction fragment state of this session. */
+  fragmenter = new Fragmenter();
+  reassembler = new Reassembler();
+  framesReceived = 0;
   async send(msg) {
     this.assertAlive("send");
+    const carrierFailure = this.carrier?.carrierFailure();
+    if (carrierFailure !== void 0) {
+      this.markDead(carrierFailure);
+      throw new SessionError(`${this.label}: send failed, connection broken`, { cause: carrierFailure });
+    }
     const plaintext = TEXT_ENCODER.encode(JSON.stringify(msg));
-    let frame;
+    let payloads;
     try {
-      frame = this.sendCipher.EncryptWithAd(EMPTY_AD, plaintext);
+      payloads = this.fragmenter.split(plaintext);
+    } catch (err2) {
+      this.markDead(err2);
+      throw new SessionError(
+        `${this.label}: ${err2 instanceof Error ? err2.message : String(err2)}`,
+        { cause: err2 }
+      );
+    }
+    const frames = [];
+    try {
+      for (const p of payloads) frames.push(this.sendCipher.EncryptWithAd(EMPTY_AD, p));
     } catch (err2) {
       this.markDead(err2);
       throw new SessionError(`${this.label}: encrypt failed`, { cause: err2 });
     }
-    this.tap?.("session", frame);
-    this.outbound.push(frame);
+    for (const frame of frames) {
+      this.tap?.("session", frame);
+      this.outbound.push(frame);
+    }
   }
   async receive() {
     this.assertAlive("receive");
-    const frame = await this.inbound.receive();
-    if (frame === null) return null;
     let plaintextBytes;
-    try {
-      plaintextBytes = this.receiveCipher.DecryptWithAd(EMPTY_AD, frame);
-    } catch (err2) {
-      this.markDead(err2);
-      throw new SessionError(`${this.label}: decryption failed`, {
-        cause: err2
-      });
+    for (; ; ) {
+      const frame = await this.inbound.receive();
+      if (frame === null) {
+        if (this.reassembler.incomplete) {
+          this.markDead(new Error("closed mid-message"));
+          throw new SessionError(`${this.label}: peer closed in the middle of a message`);
+        }
+        return null;
+      }
+      this.framesReceived++;
+      let payload;
+      try {
+        payload = this.receiveCipher.DecryptWithAd(EMPTY_AD, frame);
+      } catch (err2) {
+        this.markDead(err2);
+        throw new SessionError(`${this.label}: decryption failed`, {
+          cause: err2
+        });
+      }
+      let complete;
+      try {
+        complete = this.reassembler.accept(payload);
+      } catch (err2) {
+        this.markDead(err2);
+        throw new SessionError(
+          `${this.label}: ${err2 instanceof Error ? err2.message : String(err2)}`,
+          { cause: err2 }
+        );
+      }
+      if (complete !== null) {
+        plaintextBytes = complete;
+        break;
+      }
     }
     let msg;
     try {
@@ -6117,6 +6380,14 @@ var NoiseSessionTransport = class {
       throw new SessionError(`${this.label}: decrypted frame is not a SyncMessage`);
     }
     return msg;
+  }
+  /**
+   * DC-08 Appendix C.3 idle bound: Noise frames (whole or fragment) taken
+   * from the carrier so far. The engine's idle wait treats a change as
+   * peer activity.
+   */
+  receivedFrames() {
+    return this.framesReceived;
   }
   handshakeHash() {
     return new Uint8Array(this.transcriptHash);
@@ -6154,7 +6425,24 @@ async function handshakeOverTransport(role, inner, identitySeed) {
   const inbound = new FrameQueue();
   const outQ = [];
   let waiting = null;
+  let inFlight = false;
+  let framesSent = 0;
+  let pumpEnd = null;
+  let drainWaiters = [];
+  const settleDrain = () => {
+    if (pumpEnd === null && (inFlight || outQ.length > 0)) return;
+    const ws = drainWaiters;
+    drainWaiters = [];
+    for (const w of ws) {
+      if (pumpEnd?.kind === "failed") w.reject(pumpEnd.error);
+      else w.resolve(pumpEnd === null ? { kind: "drained" } : pumpEnd);
+    }
+  };
   const pushOut = (frame) => {
+    if (pumpEnd !== null) {
+      if (pumpEnd.kind === "peer-closed") pumpEnd.unsent++;
+      return;
+    }
     if (waiting) {
       const w = waiting;
       waiting = null;
@@ -6168,14 +6456,33 @@ async function handshakeOverTransport(role, inner, identitySeed) {
       const frame = outQ.length > 0 ? outQ.shift() : await new Promise((resolve) => {
         waiting = resolve;
       });
-      await inner.send(frame);
+      inFlight = true;
+      try {
+        await inner.send(frame);
+      } catch (err2) {
+        outQ.unshift(frame);
+        throw err2;
+      } finally {
+        inFlight = false;
+      }
+      framesSent++;
+      settleDrain();
     }
   })();
   pump.catch((err2) => {
-    console.warn(
-      "[tide] sync outbound pump failed (carrier error, session fails closed):",
-      err2 instanceof Error ? err2.message : String(err2)
-    );
+    const unsent = outQ.length;
+    outQ.length = 0;
+    if (err2 instanceof CarrierClosedError) {
+      pumpEnd = { kind: "peer-closed", unsent };
+    } else {
+      pumpEnd = { kind: "failed", error: err2 };
+      console.warn(
+        "[tide] sync outbound pump failed (carrier error, session fails closed):",
+        err2 instanceof Error ? err2.message : String(err2)
+      );
+      inbound.push(SESSION_KILL_FRAME);
+    }
+    settleDrain();
   });
   void (async () => {
     try {
@@ -6216,7 +6523,13 @@ async function handshakeOverTransport(role, inner, identitySeed) {
     isDead: () => false,
     // cipher states throw once freed/exhausted
     outbound: fakeQueue,
-    inbound
+    inbound,
+    drain: () => new Promise((resolve, reject) => {
+      drainWaiters.push({ resolve, reject });
+      settleDrain();
+    }),
+    framesSent: () => framesSent,
+    carrierFailure: () => pumpEnd?.kind === "failed" ? pumpEnd.error : void 0
   };
 }
 var FramingError = class extends Error {
@@ -6225,14 +6538,1745 @@ var FramingError = class extends Error {
     this.name = "FramingError";
   }
 };
+var CarrierClosedError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "CarrierClosedError";
+  }
+};
 var SESSION_KILL_FRAME = new TextEncoder().encode(
   "__TIDE_CARRIER_FAILED__"
 );
+
+// src/sync/misbehavior.ts
+var DEFAULT_MISBEHAVIOR_CONFIG = {
+  windowMs: 10 * 60 * 1e3,
+  tier1Count: 500,
+  tier1Ratio: 0.5,
+  tier2Count: 5e3,
+  throttleBaseMs: 30 * 1e3,
+  throttleCapMs: 10 * 60 * 1e3
+};
+var LADDER_LABELS = {
+  0: "observe",
+  1: "warn",
+  2: "throttle",
+  3: "suspend"
+};
+function freshBook() {
+  return {
+    level: 0,
+    levelSinceMs: 0,
+    backoffUntilMs: 0,
+    backoffMs: 0,
+    droppedWhileThrottled: 0,
+    recommendUnpair: false,
+    events: []
+  };
+}
+var monotonicWallClock = () => performance.timeOrigin + performance.now();
+var PeerMisbehaviorTracker = class {
+  constructor(cfg = DEFAULT_MISBEHAVIOR_CONFIG, now = monotonicWallClock, onHardBlock) {
+    this.cfg = cfg;
+    this.now = now;
+    this.onHardBlock = onHardBlock;
+  }
+  cfg;
+  now;
+  onHardBlock;
+  books = /* @__PURE__ */ new Map();
+  // ------------------------------------------------------------------
+  // Intake gate (called by sync_engine BEFORE validation/parsing)
+  // ------------------------------------------------------------------
+  /** True while that producer's incoming records must be dropped at intake. */
+  isIntakeDropped(producer) {
+    const b = this.books.get(producer);
+    if (b === void 0) return false;
+    if (b.level === 3) return true;
+    return b.level === 2 && this.now() < b.backoffUntilMs;
+  }
+  /**
+   * Count one record dropped at intake while throttled (Level 2). One
+   * aggregated counter — never a per-packet quarantine row, skip entry, or
+   * UI entry (DC-16 §3 Level 2). Dropped arrivals still count toward the
+   * Tier-2 flood window: a peer already at throttle level that keeps
+   * sending is presumptively flooding, so a line-rate burst trips the hard
+   * block mid-burst even though nothing further is validated.
+   */
+  recordDropped(producer) {
+    const b = this.bookFor(producer);
+    b.droppedWhileThrottled++;
+    b.events.push({ t: this.now(), kind: "dropped" });
+    this.evaluate(producer, b, "dropped");
+    return b.droppedWhileThrottled;
+  }
+  // ------------------------------------------------------------------
+  // Outcome feed (called by sync_engine per applied-batch record)
+  // ------------------------------------------------------------------
+  /** A validation rejection reached the quarantine branch. */
+  recordInvalid(producer) {
+    const b = this.bookFor(producer);
+    b.events.push({ t: this.now(), kind: "invalid" });
+    this.evaluate(producer, b, "invalid");
+  }
+  /** A record was processed without a validation rejection. */
+  recordOk(producer) {
+    const b = this.bookFor(producer);
+    b.events.push({ t: this.now(), kind: "ok" });
+    this.evaluate(producer, b, "ok");
+  }
+  // ------------------------------------------------------------------
+  // §4.2 manual override — one click, no confirmation, no restart
+  // ------------------------------------------------------------------
+  resetPeer(producer) {
+    this.books.set(producer, freshBook());
+  }
+  /**
+   * DC-27 §4.3 / DC-16 §2.4: unpair removes the producer's Tier-1 state
+   * entirely (it is no longer listed; a later lookup starts at Level 0).
+   */
+  forget(producer) {
+    this.books.delete(producer);
+  }
+  getState(producer) {
+    return this.snapshot(producer, this.bookFor(producer));
+  }
+  /** All producers with any recorded bookkeeping (may include Level 0). */
+  knownPeers() {
+    return Array.from(this.books.keys()).sort();
+  }
+  // ------------------------------------------------------------------
+  // internals
+  // ------------------------------------------------------------------
+  bookFor(producer) {
+    let b = this.books.get(producer);
+    if (b === void 0) {
+      b = freshBook();
+      this.books.set(producer, b);
+    }
+    return b;
+  }
+  snapshot(producer, b) {
+    const w = this.windowCounts(b);
+    return {
+      device_id: producer,
+      level: b.level,
+      recommend_unpair: b.recommendUnpair,
+      window_invalid: w.invalid,
+      window_total: w.total,
+      window_ratio: w.total === 0 ? 0 : w.invalid / w.total,
+      dropped_while_throttled: b.droppedWhileThrottled,
+      level_since_ms: b.levelSinceMs,
+      backoff_until_ms: b.backoffUntilMs
+    };
+  }
+  /** Prune to the window and count. Tier-2 flood count = invalid + dropped. */
+  windowCounts(b) {
+    const cutoff = this.now() - this.cfg.windowMs;
+    b.events = b.events.filter((e) => e.t > cutoff);
+    let invalid = 0;
+    let dropped = 0;
+    for (const e of b.events) {
+      if (e.kind === "invalid") invalid++;
+      else if (e.kind === "dropped") dropped++;
+    }
+    return { invalid, dropped, total: b.events.length };
+  }
+  /**
+   * Arrival-time evaluation (DC-16 §2.4: bursts trip mid-burst — this runs
+   * on EVERY recorded event, never on a timer).
+   */
+  evaluate(producer, b, trigger) {
+    const now = this.now();
+    const w = this.windowCounts(b);
+    if (w.invalid + w.dropped > this.cfg.tier2Count) {
+      this.onHardBlock?.(producer);
+      return;
+    }
+    if (w.invalid === 0 && w.dropped === 0 && b.level > 0) {
+      b.level = 0;
+      b.levelSinceMs = 0;
+      b.backoffUntilMs = 0;
+      b.backoffMs = 0;
+      b.recommendUnpair = false;
+      return;
+    }
+    const ratio = w.total === 0 ? 0 : w.invalid / w.total;
+    if (trigger === "invalid" && w.invalid > this.cfg.tier1Count && ratio > this.cfg.tier1Ratio) {
+      if (b.level < 3) {
+        b.level = b.level + 1;
+        b.levelSinceMs = now;
+        if (b.level === 2) {
+          b.backoffMs = this.cfg.throttleBaseMs;
+          b.backoffUntilMs = now + b.backoffMs;
+        }
+      }
+    }
+    if (b.level === 3 && now - b.levelSinceMs >= this.cfg.windowMs) {
+      b.recommendUnpair = true;
+    }
+  }
+};
+
+// src/sync/batch_split.ts
+var BATCH_TARGET_BYTES = 1048576;
+var BATCH_MAX_RECORDS = 256;
+var EMPTY_BATCH_BYTES = Buffer.byteLength(
+  JSON.stringify({ v: 1, type: "CHANGES_BATCH", changes: [] }),
+  "utf8"
+);
+function splitChangesByBytes(records, targetBytes = BATCH_TARGET_BYTES, maxRecords = BATCH_MAX_RECORDS) {
+  const out = [];
+  let cur = [];
+  let curBytes = EMPTY_BATCH_BYTES;
+  for (const r of records) {
+    const rb = Buffer.byteLength(JSON.stringify(r), "utf8");
+    const added = rb + (cur.length > 0 ? 1 : 0);
+    if (cur.length > 0 && (cur.length >= maxRecords || curBytes + added > targetBytes)) {
+      out.push(cur);
+      cur = [];
+      curBytes = EMPTY_BATCH_BYTES;
+      curBytes += rb;
+    } else {
+      curBytes += added;
+    }
+    cur.push(r);
+  }
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
+
+// src/sync/full_state.ts
+function localVersionClock(db, entityId) {
+  const row = db.prepare(
+    "SELECT version FROM entity_versions WHERE entity_id = ?"
+  ).get(entityId);
+  if (row) return JSON.parse(row.version);
+  const rows = db.prepare(
+    "SELECT causality_clock FROM changes WHERE entity_id = ?"
+  ).all(entityId);
+  let v = {};
+  for (const r of rows) {
+    v = merge(v, JSON.parse(r.causality_clock));
+  }
+  return v;
+}
+function latestProducer(db, entityId) {
+  const row = db.prepare(
+    "SELECT latest_producer, latest_seq FROM entity_versions WHERE entity_id = ?"
+  ).get(entityId);
+  if (row) return { device_id: row.latest_producer, local_seq: row.latest_seq };
+  const change = db.prepare(
+    `SELECT device_id, local_seq FROM changes WHERE entity_id = ?
+       ORDER BY hlc_timestamp DESC, local_seq DESC LIMIT 1`
+  ).get(entityId);
+  return change;
+}
+function recordSnapshotEntityVersion(db, entityId, entityType, clock, producer, seq) {
+  const before = localVersionClock(db, entityId);
+  const merged = merge(before, clock);
+  const prev = db.prepare(
+    "SELECT latest_producer, latest_seq FROM entity_versions WHERE entity_id = ?"
+  ).get(entityId);
+  let out = prev ?? { latest_producer: producer, latest_seq: seq };
+  if (prev === void 0 || (clock[producer] ?? 0) > (before[prev.latest_producer] ?? 0)) {
+    out = { latest_producer: producer, latest_seq: seq };
+  }
+  db.prepare(`
+    INSERT INTO entity_versions (entity_id, entity_type, version, latest_producer, latest_seq, latest_hlc, updated_hlc)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(entity_id) DO UPDATE SET
+      entity_type = excluded.entity_type,
+      version = excluded.version,
+      latest_producer = excluded.latest_producer,
+      latest_seq = excluded.latest_seq,
+      updated_hlc = excluded.updated_hlc`).run(
+    entityId,
+    entityType,
+    JSON.stringify(merged),
+    out.latest_producer,
+    out.latest_seq,
+    0,
+    Date.now()
+  );
+}
+function clearEntityVersion(db, entityId) {
+  db.prepare("DELETE FROM entity_versions WHERE entity_id = ?").run(entityId);
+}
+function hasUnresolvedConflict(db, entityId) {
+  return db.prepare(
+    `SELECT 1 FROM conflicts
+         WHERE entity_id = ? AND status = 'unresolved' LIMIT 1`
+  ).get(entityId) !== void 0;
+}
+function localRowMatchesEntry(db, entry) {
+  const table = entry.entity_type === "event" ? "events" : entry.entity_type === "calendar" ? "calendars" : null;
+  if (table === null) return false;
+  const idColumn = entry.entity_type === "event" ? "event_id" : "calendar_id";
+  const row = db.prepare(
+    `SELECT * FROM ${table} WHERE ${idColumn} = ?`
+  ).get(entry.entity_id);
+  if (row === void 0) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(entry.data);
+  } catch {
+    return false;
+  }
+  if (entry.entity_type === "calendar") {
+    const a = row;
+    const b = parsed;
+    return a["title"] === b["title"] && a["color"] === b["color"];
+  }
+  return canonicalJson2(row) === canonicalJson2(parsed);
+}
+function canonicalJson2(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson2).join(",")}]`;
+  if (typeof value === "object" && value !== null) {
+    const entries = Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson2(v)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+function buildSnapshot(db, emit, batchSize = 256) {
+  const clockRows = db.prepare(
+    "SELECT peer_device_id, max_seq FROM device_clock"
+  ).all();
+  const snapshot_clock = {};
+  for (const r of clockRows) snapshot_clock[r.peer_device_id] = r.max_seq;
+  const applied_upto = readAppliedUpto(db);
+  const events = db.prepare(
+    "SELECT * FROM events ORDER BY event_id ASC"
+  ).all();
+  const calendars = db.prepare(
+    "SELECT * FROM calendars ORDER BY calendar_id ASC"
+  ).all();
+  const buffer = [];
+  const flush = () => {
+    if (buffer.length === 0) return;
+    emit({ snapshot_clock, applied_upto, entities: [...buffer], tombstones: [] });
+    buffer.length = 0;
+  };
+  for (const c of calendars) {
+    const entityId = String(c.calendar_id);
+    const version = localVersionClock(db, entityId);
+    const winner = latestProducer(db, entityId);
+    buffer.push({
+      entity_id: entityId,
+      entity_type: "calendar",
+      data: JSON.stringify(c),
+      producer_device_id: winner?.device_id ?? "_unversioned",
+      producer_seq: winner?.local_seq ?? 0,
+      causality_clock: version
+    });
+    if (buffer.length >= batchSize) flush();
+  }
+  for (const e of events) {
+    const entityId = e.event_id;
+    const version = localVersionClock(db, entityId);
+    const winner = latestProducer(db, entityId);
+    buffer.push({
+      entity_id: entityId,
+      entity_type: "event",
+      data: JSON.stringify(e),
+      producer_device_id: winner?.device_id ?? "_unversioned",
+      producer_seq: winner?.local_seq ?? 0,
+      causality_clock: version
+    });
+    if (buffer.length >= batchSize) flush();
+  }
+  const tombs = db.prepare("SELECT entity_id, entity_type, producer_device_id, seq, causality_clock, deleted_at_hlc FROM entities_tombstones").all();
+  if (tombs.length > 0) {
+    emit({
+      snapshot_clock,
+      applied_upto,
+      entities: [],
+      tombstones: tombs.map((t) => ({
+        ...t,
+        causality_clock: JSON.parse(t.causality_clock)
+      }))
+    });
+  }
+  flush();
+}
+function readAppliedUpto(db) {
+  const rows = db.prepare(
+    "SELECT producer_device_id AS d, applied_through AS a FROM applied_upto"
+  ).all();
+  const out = {};
+  for (const r of rows) out[r.d] = r.a;
+  return out;
+}
+function heldCutoffs(db) {
+  const hasTable = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revocation_records'"
+  ).get();
+  return hasTable === void 0 ? /* @__PURE__ */ new Map() : revokedCutoffs(db);
+}
+function refusesDeclaredFrontier(declared, cutoffs) {
+  if (cutoffs.size === 0) return false;
+  if (typeof declared !== "object" || declared === null || Array.isArray(declared)) {
+    return true;
+  }
+  for (const [producer, cutoff] of cutoffs) {
+    if (!Object.prototype.hasOwnProperty.call(declared, producer)) continue;
+    const v = declared[producer];
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return true;
+    if (v > cutoff) return true;
+  }
+  return false;
+}
+function declaredFrontier(declared, producer) {
+  if (declared === void 0) return 0;
+  if (!Object.prototype.hasOwnProperty.call(declared, producer)) return 0;
+  return declared[producer] ?? 0;
+}
+var COMMIT_PAGE = 256;
+var nextStreamId = 1;
+var SnapshotStream = class {
+  constructor(db) {
+    this.db = db;
+    db.exec(`
+      CREATE TEMP TABLE IF NOT EXISTS snapshot_stream_entities (
+        stream_id INTEGER NOT NULL, entity_id TEXT NOT NULL,
+        entity_type TEXT NOT NULL, data TEXT NOT NULL,
+        producer_device_id TEXT NOT NULL, producer_seq INTEGER NOT NULL,
+        causality_clock TEXT NOT NULL,
+        PRIMARY KEY (stream_id, entity_id));
+      CREATE TEMP TABLE IF NOT EXISTS snapshot_stream_tombstones (
+        stream_id INTEGER NOT NULL, entity_id TEXT NOT NULL,
+        entity_type TEXT NOT NULL, producer_device_id TEXT NOT NULL,
+        seq INTEGER NOT NULL, causality_clock TEXT NOT NULL,
+        deleted_at_hlc INTEGER NOT NULL,
+        PRIMARY KEY (stream_id, entity_id, producer_device_id, seq))`);
+  }
+  db;
+  id = nextStreamId++;
+  head;
+  /** Check and stage one message of the stream. */
+  add(snapshot2) {
+    if (refusesDeclaredFrontier(snapshot2.applied_upto, heldCutoffs(this.db))) {
+      this.discard();
+      return "declined";
+    }
+    const clockKey = canonicalJson2(snapshot2.snapshot_clock);
+    const declaredKey = snapshot2.applied_upto === void 0 ? "" : canonicalJson2(snapshot2.applied_upto);
+    if (this.head === void 0) {
+      this.head = {
+        clockKey,
+        declaredKey,
+        snapshot_clock: snapshot2.snapshot_clock,
+        applied_upto: snapshot2.applied_upto
+      };
+    } else if (this.head.clockKey !== clockKey || this.head.declaredKey !== declaredKey) {
+      this.discard();
+      return "malformed";
+    }
+    const putEntity = this.db.prepare(`
+      INSERT INTO temp.snapshot_stream_entities (stream_id, entity_id, entity_type,
+        data, producer_device_id, producer_seq, causality_clock)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(stream_id, entity_id) DO UPDATE SET
+        entity_type = excluded.entity_type, data = excluded.data,
+        producer_device_id = excluded.producer_device_id,
+        producer_seq = excluded.producer_seq,
+        causality_clock = excluded.causality_clock`);
+    const putTombstone = this.db.prepare(`
+      INSERT INTO temp.snapshot_stream_tombstones (stream_id, entity_id, entity_type,
+        producer_device_id, seq, causality_clock, deleted_at_hlc)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(stream_id, entity_id, producer_device_id, seq) DO NOTHING`);
+    this.db.transaction(() => {
+      for (const e of snapshot2.entities) {
+        putEntity.run(
+          this.id,
+          e.entity_id,
+          e.entity_type,
+          e.data,
+          e.producer_device_id,
+          e.producer_seq,
+          JSON.stringify(e.causality_clock)
+        );
+      }
+      for (const t of snapshot2.tombstones) {
+        putTombstone.run(
+          this.id,
+          t.entity_id,
+          t.entity_type,
+          t.producer_device_id,
+          t.seq,
+          JSON.stringify(t.causality_clock),
+          t.deleted_at_hlc
+        );
+      }
+    })();
+    return "staged";
+  }
+  /** Drop this stream's staged rows (never touches live tables). */
+  discard() {
+    this.db.prepare("DELETE FROM temp.snapshot_stream_entities WHERE stream_id = ?").run(this.id);
+    this.db.prepare("DELETE FROM temp.snapshot_stream_tombstones WHERE stream_id = ?").run(this.id);
+  }
+  /** Apply the whole staged stream as one unit (DC-09 §5.1), then discard it. */
+  commit(knowledge) {
+    try {
+      return this.commitStaged(knowledge);
+    } finally {
+      this.head = void 0;
+      this.discard();
+    }
+  }
+  /** Staged entity rows in pages (keyset on rowid; bounded memory). */
+  *stagedEntities() {
+    const page = this.db.prepare(`SELECT rowid, entity_id, entity_type, data, producer_device_id, producer_seq,
+         causality_clock FROM temp.snapshot_stream_entities
+       WHERE stream_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`);
+    let after = 0;
+    for (; ; ) {
+      const rows = page.all(this.id, after, COMMIT_PAGE);
+      if (rows.length === 0) return;
+      for (const r of rows) {
+        yield {
+          entity_id: r.entity_id,
+          entity_type: r.entity_type,
+          data: r.data,
+          producer_device_id: r.producer_device_id,
+          producer_seq: r.producer_seq,
+          causality_clock: JSON.parse(r.causality_clock)
+        };
+      }
+      after = rows[rows.length - 1].rowid;
+    }
+  }
+  commitStaged(knowledge) {
+    const db = this.db;
+    const result = {
+      appliedEntities: 0,
+      inheritedTombstones: 0,
+      survivedLocal: 0,
+      absenceTombstones: 0,
+      conflictPreserved: 0,
+      declined: false
+    };
+    const head = this.head;
+    if (head === void 0) return result;
+    const snapshotClock = head.snapshot_clock;
+    const insertTombstone = db.prepare(`
+      INSERT INTO entities_tombstones (entity_id, entity_type, producer_device_id, seq, causality_clock, deleted_at_hlc)
+      VALUES (@entity_id, @entity_type, @producer_device_id, @seq, @causality_clock, @deleted_at_hlc)
+      ON CONFLICT(entity_id, producer_device_id, seq) DO NOTHING`);
+    const deleteEvent = db.prepare("DELETE FROM events WHERE event_id = ?");
+    const advances = [];
+    const tx = db.transaction(() => {
+      const cutoffs = heldCutoffs(db);
+      db.exec(`
+        CREATE TEMP TABLE IF NOT EXISTS stage_entities (
+          entity_id TEXT PRIMARY KEY, entity_type TEXT, data TEXT)`);
+      for (const entry of this.stagedEntities()) {
+        const localVersion = localVersionClock(db, entry.entity_id);
+        if (!dominates(snapshotClock, localVersion)) {
+          result.survivedLocal++;
+          continue;
+        }
+        if (hasUnresolvedConflict(db, entry.entity_id)) {
+          result.conflictPreserved++;
+          continue;
+        }
+        if (localRowMatchesEntry(db, entry)) {
+          continue;
+        }
+        db.prepare(
+          `INSERT INTO temp.stage_entities (entity_id, entity_type, data) VALUES (?, ?, ?)
+           ON CONFLICT(entity_id) DO UPDATE SET data = excluded.data`
+        ).run(entry.entity_id, entry.entity_type, entry.data);
+        recordSnapshotEntityVersion(
+          db,
+          entry.entity_id,
+          entry.entity_type,
+          entry.causality_clock,
+          entry.producer_device_id,
+          entry.producer_seq
+        );
+        result.appliedEntities++;
+      }
+      const stagedPage = db.prepare(`SELECT rowid, data FROM temp.stage_entities
+         WHERE entity_type = ? AND rowid > ? ORDER BY rowid LIMIT ?`);
+      const eachStaged = (type, apply) => {
+        let after = 0;
+        for (; ; ) {
+          const rows = stagedPage.all(type, after, COMMIT_PAGE);
+          if (rows.length === 0) return;
+          for (const r of rows) apply(r.data);
+          after = rows[rows.length - 1].rowid;
+        }
+      };
+      const upsertEvent = db.prepare(`
+        INSERT INTO events (event_id, calendar_id, title, description, all_day,
+          start_date, end_date, start_wall, end_wall, tz_id, utc_start_ms,
+          utc_end_ms, created_hlc, updated_hlc)
+        VALUES (@event_id, @calendar_id, @title, @description, @all_day,
+          @start_date, @end_date, @start_wall, @end_wall, @tz_id, @utc_start_ms,
+          @utc_end_ms, @created_hlc, @updated_hlc)
+        ON CONFLICT(event_id) DO UPDATE SET
+          title=excluded.title, description=excluded.description,
+          all_day=excluded.all_day, start_date=excluded.start_date,
+          end_date=excluded.end_date, start_wall=excluded.start_wall,
+          end_wall=excluded.end_wall, tz_id=excluded.tz_id,
+          utc_start_ms=excluded.utc_start_ms, utc_end_ms=excluded.utc_end_ms,
+          updated_hlc=excluded.updated_hlc`);
+      const upsertCalendar = db.prepare(`
+        INSERT INTO calendars (calendar_id, title, color, created_hlc, updated_hlc)
+        VALUES (@calendar_id, @title, @color, @created_hlc, @updated_hlc)
+        ON CONFLICT(calendar_id) DO UPDATE SET
+          title=excluded.title, color=excluded.color,
+          updated_hlc=MAX(calendars.updated_hlc, excluded.updated_hlc)`);
+      eachStaged("calendar", (raw) => {
+        const data = JSON.parse(raw);
+        upsertCalendar.run({
+          calendar_id: data.calendar_id,
+          title: data.title ?? "",
+          color: data.color ?? null,
+          created_hlc: data.created_hlc ?? 0,
+          updated_hlc: data.updated_hlc ?? 0
+        });
+      });
+      eachStaged("event", (raw) => {
+        upsertEvent.run(JSON.parse(raw));
+      });
+      db.exec("DELETE FROM temp.stage_entities");
+      const absentEvents = db.prepare(
+        `SELECT event_id FROM events WHERE event_id NOT IN (
+             SELECT entity_id FROM temp.snapshot_stream_entities WHERE stream_id = ?)`
+      ).all(this.id);
+      for (const le of absentEvents) {
+        if (hasUnresolvedConflict(db, le.event_id)) {
+          result.conflictPreserved++;
+          continue;
+        }
+        const localVersion = localVersionClock(db, le.event_id);
+        if (!dominates(snapshotClock, localVersion)) continue;
+        if (Object.keys(localVersion).length === 0) continue;
+        const winner = latestProducer(db, le.event_id);
+        insertTombstone.run({
+          entity_id: le.event_id,
+          entity_type: "event",
+          producer_device_id: winner?.device_id ?? "_absence",
+          seq: winner?.local_seq ?? 0,
+          causality_clock: JSON.stringify(merge(localVersion, snapshotClock)),
+          deleted_at_hlc: Date.now()
+        });
+        deleteEvent.run(le.event_id);
+        clearEntityVersion(db, le.event_id);
+        result.absenceTombstones++;
+      }
+      const tombPage = db.prepare(`SELECT rowid, entity_id, entity_type, producer_device_id, seq, causality_clock,
+           deleted_at_hlc FROM temp.snapshot_stream_tombstones
+         WHERE stream_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`);
+      for (let after = 0; ; ) {
+        const rows = tombPage.all(this.id, after, COMMIT_PAGE);
+        if (rows.length === 0) break;
+        for (const { rowid: _rowid, ...t } of rows) {
+          insertTombstone.run(t);
+          result.inheritedTombstones++;
+        }
+        after = rows[rows.length - 1].rowid;
+      }
+      for (const [d, raw] of Object.entries(snapshotClock)) {
+        const cutoff = cutoffs.get(d);
+        const s = cutoff === void 0 ? raw : Math.min(raw, cutoff, declaredFrontier(head.applied_upto, d));
+        const current = db.prepare("SELECT applied_through FROM applied_upto WHERE producer_device_id = ?").get(d)?.applied_through ?? 0;
+        db.prepare(`
+          INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)
+          ON CONFLICT(producer_device_id) DO UPDATE SET applied_through = excluded.applied_through`).run(
+          d,
+          Math.max(current, s)
+        );
+        db.prepare(
+          "DELETE FROM pending_changes WHERE device_id = ? AND local_seq <= ?"
+        ).run(d, Math.max(current, s));
+        db.prepare(
+          "DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq <= ?"
+        ).run(d, Math.max(current, s));
+        advances.push([d, s]);
+      }
+      for (const [d, s] of Object.entries(snapshotClock)) {
+        db.prepare(`
+          INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, ?)
+          ON CONFLICT(peer_device_id) DO UPDATE SET max_seq = MAX(max_seq, excluded.max_seq)`).run(d, s);
+      }
+    });
+    tx();
+    for (const [d, s] of advances) advanceAppliedIfContiguous(knowledge, d, s);
+    return result;
+  }
+};
+function advanceAppliedIfContiguous(k, deviceId, target) {
+  const current = k.appliedUpto[deviceId] ?? 0;
+  if (target > current) {
+    k.appliedUpto[deviceId] = target;
+    const pend = k.pending.get(deviceId);
+    if (pend) {
+      for (const s of [...pend]) {
+        if (s <= target) pend.delete(s);
+      }
+      if (pend.size === 0) k.pending.delete(deviceId);
+    }
+    if (k.skipped?.has(deviceId)) {
+      const set = k.skipped.get(deviceId);
+      for (const s of [...set]) {
+        if (s <= target) set.delete(s);
+      }
+      if (set.size === 0) k.skipped.delete(deviceId);
+    }
+  }
+}
+
+// src/sync/full_state_triggers.ts
+var GAP_ROUND_LIMIT = 2;
+var DEFAULT_MAX_INCREMENTAL_BACKLOG = 1e3;
+var MIN_MAX_INCREMENTAL_BACKLOG = 100;
+var MAX_MAX_INCREMENTAL_BACKLOG = 1e5;
+function clampMaxIncrementalBacklog(value) {
+  return Math.min(
+    MAX_MAX_INCREMENTAL_BACKLOG,
+    Math.max(MIN_MAX_INCREMENTAL_BACKLOG, value)
+  );
+}
+function computeIncrementalCost(needed, info) {
+  let total = 0;
+  for (const r of needed) {
+    const cap = info?.maxLocalSeq?.[r.device_id];
+    const hi = cap === void 0 ? r.hi : Math.min(cap, r.hi);
+    if (hi < r.lo) continue;
+    const floor = info?.retainedLo?.[r.device_id];
+    const lo = floor === void 0 ? r.lo : Math.max(floor, r.lo);
+    if (hi < lo) continue;
+    total += hi - lo + 1;
+  }
+  return total;
+}
+var TriggerStateTracker = class {
+  streaks = /* @__PURE__ */ new Map();
+  lastGapRoundAt = /* @__PURE__ */ new Map();
+  now;
+  limit;
+  constructor(options = {}) {
+    this.now = options.now ?? Date.now;
+    this.limit = options.gapRoundLimit ?? GAP_ROUND_LIMIT;
+  }
+  key(peerId, direction) {
+    return `${direction}|${peerId}`;
+  }
+  /**
+   * Record one failed (unservable) round against peer/direction; returns the
+   * new consecutive-streak length (DC-09 §3.1 pseudocode: streak += 1).
+   */
+  recordGapRound(peerId, direction = "OUTGOING") {
+    const k = this.key(peerId, direction);
+    const streak = (this.streaks.get(k) ?? 0) + 1;
+    this.streaks.set(k, streak);
+    this.lastGapRoundAt.set(k, this.now());
+    return streak;
+  }
+  /**
+   * Reset the streak after a servable outcome (DC-09 §3.1: any round with a
+   * servable outcome resets; also used at session start).
+   */
+  resetStreak(peerId, direction = "OUTGOING") {
+    const k = this.key(peerId, direction);
+    this.streaks.set(k, 0);
+    this.lastGapRoundAt.set(k, this.now());
+  }
+  /** Current consecutive unservable-round streak for peer/direction. */
+  streak(peerId, direction = "OUTGOING") {
+    return this.streaks.get(this.key(peerId, direction)) ?? 0;
+  }
+  /** Timestamp of last recorded/reset round (diagnostics; injectable clock). */
+  lastActivityAt(peerId, direction = "OUTGOING") {
+    return this.lastGapRoundAt.get(this.key(peerId, direction));
+  }
+  /** DC-09 §3.1 Trigger A gate: streak >= GAP_ROUND_LIMIT. Non-consuming. */
+  shouldOfferTriggerA(peerId, direction = "OUTGOING") {
+    return this.streak(peerId, direction) >= this.limit;
+  }
+  /** Convenience passthrough to the module-level cost estimator. */
+  computeIncrementalCost(needed, info) {
+    return computeIncrementalCost(needed, info);
+  }
+  /**
+   * DC-09 §3.3 Trigger C gate: strictly greater-than (TR-3 boundary: exactly
+   * MAX_INCREMENTAL_BACKLOG stays incremental). maxBacklog is the
+   * user-adjustable setting value, clamped into [100, 100,000].
+   */
+  shouldOfferTriggerC(cost, maxBacklog = DEFAULT_MAX_INCREMENTAL_BACKLOG) {
+    return cost > clampMaxIncrementalBacklog(maxBacklog);
+  }
+};
+function offerSessionKey(localDeviceId, remoteDeviceId, direction) {
+  return `${localDeviceId}|${remoteDeviceId}|${direction}`;
+}
+var OfferDedup = class {
+  offered = /* @__PURE__ */ new Set();
+  shouldOffer(key, trigger) {
+    if (trigger === "USER_INITIATED") return true;
+    return !this.offered.has(key);
+  }
+  markOffered(key) {
+    this.offered.add(key);
+  }
+  hasOffered(key) {
+    return this.offered.has(key);
+  }
+  /** Session end clears dedup state (§3.5); next session re-evaluates. */
+  reset() {
+    this.offered.clear();
+  }
+};
+function resolveOfferRace(myDeviceId, peerDeviceId) {
+  return myDeviceId > peerDeviceId;
+}
+
+// src/sync/sync_engine.ts
+function sigToHex(sig) {
+  return Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+var SYNC_IDLE_TIMEOUT_MS = 15e3;
+var DRAIN_POST_ACK_POLLS = 10;
+var IDLE_TICK = /* @__PURE__ */ Symbol("pkg4-idle-timeout");
+var SyncIdleTimeoutError = class extends Error {
+  constructor(phase, idleMs) {
+    super(
+      `sync session timed out waiting for peer (no message for ${idleMs}ms in ${phase})`
+    );
+    this.phase = phase;
+    this.idleMs = idleMs;
+    this.name = "SyncIdleTimeoutError";
+  }
+  phase;
+  idleMs;
+};
+function sigFromHex(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+var PeerRevokedCutoff = class extends Error {
+  constructor() {
+    super("session ended: the peer was revoked during this session");
+    this.name = "PeerRevokedCutoff";
+  }
+};
+var SessionIncompleteError = class extends Error {
+  constructor(phase, stats) {
+    super(
+      phase === "pull" ? "The other device closed the connection before it sent all the changes." : "The other device closed the connection before the sync was finished."
+    );
+    this.phase = phase;
+    this.stats = stats;
+    this.name = "SessionIncompleteError";
+  }
+  phase;
+  stats;
+};
+var PeerClosedBeforeHelloError = class extends Error {
+  constructor() {
+    super("protocol violation: expected HELLO, got closed");
+    this.name = "PeerClosedBeforeHelloError";
+  }
+};
+var helloClockAnomalyCount = 0;
+var HELD_SESSIONS_BEFORE_NOTICE = 3;
+function createSyncEngine(deps) {
+  const knowledge = deps.knowledge ?? loadKnowledgeFromDb2(deps.db);
+  revalidateQuarantine(deps.db, deps.mutateEntity, knowledge);
+  reconcileQuarantineResolutions(deps.db);
+  pruneResolvedQuarantine(deps.db);
+  const holder = { knowledge };
+  const maxBatch = deps.maxBatchRecords ?? 256;
+  const idleTimeoutMs = deps.idleTimeoutMs ?? SYNC_IDLE_TIMEOUT_MS;
+  const triggers = deps.triggers ?? new TriggerStateTracker();
+  let sessionDedup = new OfferDedup();
+  const misbehavior = deps.misbehavior ?? new PeerMisbehaviorTracker(DEFAULT_MISBEHAVIOR_CONFIG, monotonicWallClock);
+  misbehavior.onHardBlock = (p) => hardBlockProducer(deps.db, p);
+  const isHardBlocked = makeHardBlockCheck(deps.db);
+  gcZombiePending();
+  function nextMessage(transport) {
+    let pending = null;
+    return () => {
+      if (pending === null) {
+        pending = transport.receive().then(
+          (msg) => {
+            pending = null;
+            return msg;
+          },
+          (err2) => {
+            pending = null;
+            throw err2;
+          }
+        );
+      }
+      return pending;
+    };
+  }
+  async function receiveIdleBounded(getNext, phase) {
+    const pending = getNext();
+    const frames = () => sessionTransport?.receivedFrames?.();
+    let seen = frames();
+    for (; ; ) {
+      let timer;
+      const idle = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(IDLE_TICK), idleTimeoutMs);
+      });
+      let msg;
+      try {
+        msg = await Promise.race([pending, idle]);
+      } catch (e) {
+        clearTimeout(timer);
+        throw e;
+      }
+      clearTimeout(timer);
+      if (msg !== IDLE_TICK) return msg;
+      const now = frames();
+      if (now !== void 0 && now !== seen) {
+        seen = now;
+        continue;
+      }
+      void pending.catch(() => {
+      });
+      throw new SyncIdleTimeoutError(phase, idleTimeoutMs);
+    }
+  }
+  function gcZombiePending() {
+    const res = deps.db.prepare(
+      `DELETE FROM pending_changes WHERE (device_id, local_seq) IN (
+           SELECT p.device_id, p.local_seq FROM pending_changes p
+           JOIN applied_upto a ON a.producer_device_id = p.device_id
+           WHERE p.local_seq <= a.applied_through)`
+    ).run();
+    if (res.changes === 0) return;
+    const fresh = loadKnowledgeFromDb2(deps.db);
+    holder.knowledge.pending = fresh.pending;
+  }
+  function getDeviceClockDb() {
+    const rows = deps.db.prepare("SELECT peer_device_id AS d, max_seq AS s FROM device_clock").all();
+    const clock = {};
+    for (const r of rows) clock[r.d] = r.s;
+    return clock;
+  }
+  function noteHelloClockAnomaly(peerClock, peerKey, stats) {
+    const advertised = peerClock[deps.selfDeviceId];
+    if (typeof advertised !== "number" || !Number.isFinite(advertised)) return;
+    const own = getDeviceClockDb()[deps.selfDeviceId] ?? 0;
+    if (advertised <= own) return;
+    helloClockAnomalyCount++;
+    stats.helloClockAnomaly = true;
+    console.warn(
+      `[tide][health] HELLO clock anomaly: peer session (${peerKey}) advertises device_clock[${deps.selfDeviceId}] = ${advertised} > our own ${own}. Impossible under honest operation (DC-02 \xA74.1) \u2014 indicates identity theft or a non-conformant same-id restore. Health cue only; no enforcement action taken (DC-16 v1).`
+    );
+  }
+  function mergeDeviceClock(db, clock) {
+    const upsert = db.prepare(`
+      INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, ?)
+      ON CONFLICT(peer_device_id) DO UPDATE SET
+        max_seq = MAX(max_seq, excluded.max_seq)`);
+    for (const [d, s] of Object.entries(clock)) upsert.run(d, s);
+  }
+  function seedSelfAppliedFrontier() {
+    const row = deps.db.prepare(
+      `SELECT MAX(s) AS m FROM (
+           SELECT MAX(local_seq) AS s FROM changes WHERE device_id = ?
+           UNION ALL
+           SELECT (SELECT max_seq FROM device_clock WHERE peer_device_id = ?)
+         )`
+    ).get(deps.selfDeviceId, deps.selfDeviceId);
+    const frontier = row?.m ?? 0;
+    if (!Number.isFinite(frontier) || frontier <= 0) return;
+    deps.db.prepare(
+      `INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)
+         ON CONFLICT(producer_device_id) DO UPDATE SET
+           applied_through = MAX(applied_through, excluded.applied_through)`
+    ).run(deps.selfDeviceId, frontier);
+    if ((holder.knowledge.appliedUpto[deps.selfDeviceId] ?? 0) < frontier) {
+      holder.knowledge.appliedUpto[deps.selfDeviceId] = frontier;
+    }
+  }
+  const sessionHeld = /* @__PURE__ */ new Map();
+  const heldKey = (r) => `${r.device_id}#${r.local_seq}`;
+  function noteHeldAtSessionEnd() {
+    gcHeldChanges(deps.db);
+    for (const record of sessionHeld.values()) {
+      const n = bumpHeldSessions(deps.db, record.device_id, record.local_seq);
+      if (n >= HELD_SESSIONS_BEFORE_NOTICE) {
+        recordWaitingNotice(
+          deps.db,
+          record,
+          missingPrerequisiteOrigin(deps.db, record) ?? record.device_id
+        );
+      }
+    }
+    sessionHeld.clear();
+  }
+  let sessionTransport;
+  async function runSession(transport) {
+    sessionHeld.clear();
+    sessionTransport = transport;
+    const stats = {
+      sent: 0,
+      receivedApplied: 0,
+      receivedBuffered: 0,
+      receivedDuplicate: 0,
+      receivedQuarantined: 0,
+      receivedDroppedIntake: 0
+    };
+    try {
+      return await runSessionInner(transport, stats);
+    } catch (err2) {
+      if (!(err2 instanceof PeerRevokedCutoff)) throw err2;
+      try {
+        transport.close?.();
+      } catch {
+      }
+      stats.peerRevoked = true;
+      return stats;
+    } finally {
+      dropSnapshotStream();
+      noteHeldAtSessionEnd();
+    }
+  }
+  async function runSessionInner(transport, stats) {
+    sessionDedup = new OfferDedup();
+    stashed.length = 0;
+    peerAckSeen = false;
+    snapshotStreamDeclined = false;
+    seedSelfAppliedFrontier();
+    gcZombiePending();
+    const hello = {
+      v: 1,
+      type: "HELLO",
+      device_clock: getDeviceClockDb()
+    };
+    await transport.send(hello);
+    stats.sent++;
+    const peerHello = await expectType(
+      () => receiveIdleBounded(nextMessage(transport), "HELLO"),
+      "HELLO"
+    );
+    advancePeerKnowledge(peerHello.device_clock);
+    const peerKey = deps.peerDeviceId ?? derivePeerKey(peerHello.device_clock);
+    triggers.resetStreak(peerKey);
+    noteHelloClockAnomaly(peerHello.device_clock, peerKey, stats);
+    await pushRevocationQueue(transport, stats);
+    let ranges = clampRevoked(
+      neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId)
+    );
+    let gapRetries = 0;
+    let pullIterations = 0;
+    while (ranges.length > 0 && gapRetries < 2 && pullIterations < 10) {
+      pullIterations++;
+      await transport.send({ v: 1, type: "CHANGES_REQUEST", ranges });
+      stats.sent++;
+      const batch = await expectBatchOrPeerRequest(nextMessage(transport), transport, stats);
+      if (batch === null) throw new SessionIncompleteError("pull", stats);
+      const notYetBefore = stats.receivedNotApplicableYet ?? 0;
+      applyBatch(batch.changes, stats);
+      const before = JSON.stringify(ranges);
+      ranges = clampRevoked(
+        batch.remaining_ranges ?? neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId)
+      );
+      if (JSON.stringify(ranges) === before && (stats.receivedNotApplicableYet ?? 0) > notYetBefore) {
+        break;
+      }
+      if (JSON.stringify(ranges) === before) {
+        gapRetries++;
+        triggers.recordGapRound(peerKey);
+      } else {
+        gapRetries = 0;
+        triggers.resetStreak(peerKey);
+      }
+    }
+    if (deps.snapshots === true && gapRetries > 0 && triggers.shouldOfferTriggerA(peerKey)) {
+      const key = offerSessionKey(deps.selfDeviceId, peerKey, "OUTGOING");
+      if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
+        sessionDedup.markOffered(key);
+        await emitFullStateOffer(transport, stats, false, "GAP_ROUNDS");
+        await driveFullStateOffer(nextMessage(transport), transport, stats, true);
+      }
+    }
+    const ack = {
+      v: 1,
+      type: "CHANGES_ACK",
+      applied_upto: snapshotAppliedUpto()
+    };
+    await transport.send(ack);
+    stats.sent++;
+    try {
+      await serveRequests(nextMessage(transport), transport, peerHello.device_clock, stats, 2, true);
+    } finally {
+      try {
+        transport.close?.();
+      } catch {
+      }
+    }
+    return stats;
+  }
+  async function serveRequests(nextMessage2, transport, peerClock, stats, quietTicks = 2, untilPeerAck = false) {
+    let quiet = 0;
+    while (quiet < quietTicks) {
+      const stashedMsg = drainStashed();
+      if (stashedMsg !== null) {
+        const ended2 = await handleBarrierMessage(
+          stashedMsg,
+          transport,
+          stats,
+          nextMessage2,
+          untilPeerAck
+        );
+        if (ended2) return;
+        quiet = 0;
+        continue;
+      }
+      const msg = untilPeerAck ? await receiveIdleBounded(() => nextMessage2(transport), "serve/barrier") : await receiveWithTimeout(() => nextMessage2(transport), 5);
+      if (msg === null) {
+        if (untilPeerAck) {
+          if (!peerAckSeen && clampRevoked(neededRanges(holder.knowledge, peerClock, deps.selfDeviceId)).length > 0) {
+            throw new SessionIncompleteError("ack", stats);
+          }
+          return;
+        }
+        quiet++;
+        continue;
+      }
+      quiet = 0;
+      const ended = await handleBarrierMessage(
+        msg,
+        transport,
+        stats,
+        nextMessage2,
+        untilPeerAck
+      );
+      if (ended) return;
+    }
+  }
+  async function handleBarrierMessage(msg, transport, stats, nextMessage2, barrierMode) {
+    switch (msg.type) {
+      case "CHANGES_REQUEST": {
+        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
+        return false;
+      }
+      case "CHANGES_BATCH":
+        applyBatch(msg.changes, stats);
+        return false;
+      case "FULL_STATE_OFFER":
+        await handleIncomingOffer(msg, () => nextMessage2(transport), transport, stats);
+        return false;
+      case "FULL_STATE_SNAPSHOT":
+        applyIncomingSnapshot(msg, stats);
+        return false;
+      case "CHANGES_ACK":
+        peerAckSeen = true;
+        mergeAckIntoLastKnownClock(msg.applied_upto);
+        if (barrierMode) {
+          await drainPostAck(nextMessage2, transport, stats);
+          return true;
+        }
+        return false;
+      case "HELLO":
+        advancePeerKnowledge(msg.device_clock);
+        return false;
+      case "REVOCATION_RECORDS":
+        await handleRevocationRecords(msg, transport, stats);
+        return false;
+      case "REVOCATIONS_ACK":
+        handleRevocationsAck(msg);
+        return false;
+      default:
+        return false;
+    }
+  }
+  async function drainPostAck(nextMessage2, transport, stats) {
+    for (let poll = 0; poll < DRAIN_POST_ACK_POLLS; poll++) {
+      const msg = await receiveWithTimeout(() => nextMessage2(transport), 5);
+      if (msg === null) return;
+      if (msg.type === "CHANGES_REQUEST") {
+        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
+      } else if (msg.type === "CHANGES_BATCH") {
+        applyBatch(msg.changes, stats);
+      } else if (msg.type === "CHANGES_ACK") {
+        peerAckSeen = true;
+        mergeAckIntoLastKnownClock(msg.applied_upto);
+      } else if (msg.type === "HELLO") {
+        advancePeerKnowledge(msg.device_clock);
+      } else if (msg.type === "REVOCATION_RECORDS") {
+        await handleRevocationRecords(msg, transport, stats);
+      } else if (msg.type === "REVOCATIONS_ACK") {
+        handleRevocationsAck(msg);
+      } else if (msg.type === "FULL_STATE_SNAPSHOT") {
+        applyIncomingSnapshot(msg, stats);
+      } else if (msg.type === "FULL_STATE_OFFER") {
+      }
+    }
+  }
+  async function expectBatchOrPeerRequest(nextMessage2, transport, stats) {
+    const msg = await receiveIdleBounded(nextMessage2, "pull/CHANGES_BATCH");
+    if (msg !== null && msg.type !== "CHANGES_BATCH") {
+      stashed.push(msg);
+      return expectBatch(nextMessage2, transport, stats);
+    }
+    if (msg === null) return null;
+    return msg;
+  }
+  let peerAckSeen = false;
+  const stashed = [];
+  let snapshotStreamDeclined = false;
+  let snapshotStream;
+  function dropSnapshotStream() {
+    snapshotStream?.discard();
+    snapshotStream = void 0;
+  }
+  function drainStashed() {
+    return stashed.shift() ?? null;
+  }
+  async function expectBatch(nextMessage2, transport, stats) {
+    for (; ; ) {
+      const msg = stashed.length > 0 ? drainStashed() : await receiveIdleBounded(nextMessage2, "pull/CHANGES_BATCH");
+      if (msg === null) return null;
+      if (msg.type === "CHANGES_BATCH" && msg.v === 1) return msg;
+      if (msg.type === "CHANGES_REQUEST") {
+        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, false);
+      } else if (msg.type === "HELLO") {
+        advancePeerKnowledge(msg.device_clock);
+      } else if (msg.type === "CHANGES_ACK") {
+        peerAckSeen = true;
+        mergeAckIntoLastKnownClock(msg.applied_upto);
+      } else if (msg.type === "FULL_STATE_OFFER") {
+        await handleIncomingOffer(msg, nextMessage2, transport, stats);
+      } else if (msg.type === "FULL_STATE_SNAPSHOT") {
+        applyIncomingSnapshot(msg, stats);
+      } else if (msg.type === "REVOCATION_RECORDS") {
+        await handleRevocationRecords(msg, transport, stats);
+      } else if (msg.type === "REVOCATIONS_ACK") {
+        handleRevocationsAck(msg);
+      }
+    }
+  }
+  function revocations() {
+    return deps.revocations;
+  }
+  async function pushRevocationQueue(transport, stats) {
+    const ch = revocations();
+    if (ch === void 0) return;
+    const peer = deps.peerDeviceId ?? "unknown";
+    const queued = ch.queueFor(peer);
+    if (queued.length === 0) return;
+    await transport.send({
+      v: 1,
+      type: "REVOCATION_RECORDS",
+      records: queued.map((s) => ({
+        record: s.record,
+        signature_hex: sigToHex(s.signature)
+      }))
+    });
+    stats.sent++;
+  }
+  async function handleRevocationRecords(msg, transport, stats) {
+    const ch = revocations();
+    if (ch === void 0) return;
+    const peer = deps.peerDeviceId ?? "unknown";
+    let namesPeer = false;
+    for (const wire of Array.isArray(msg.records) ? msg.records : []) {
+      if (wire === null || typeof wire !== "object" || typeof wire.signature_hex !== "string") {
+        continue;
+      }
+      const accepted = await ch.acceptInbound(
+        { record: wire.record, signature: sigFromHex(wire.signature_hex) },
+        peer
+      );
+      if (accepted && deps.peerDeviceId !== void 0 && wire.record?.revoked_device_id === deps.peerDeviceId) {
+        namesPeer = true;
+      }
+    }
+    if (namesPeer) throw new PeerRevokedCutoff();
+    await transport.send({
+      v: 1,
+      type: "REVOCATIONS_ACK",
+      accepted: ch.acceptedTriples()
+    });
+    stats.sent++;
+  }
+  function handleRevocationsAck(msg) {
+    const ch = revocations();
+    if (ch === void 0) return;
+    ch.recordAck(deps.peerDeviceId ?? "unknown", msg.accepted);
+  }
+  async function emitFullStateOffer(transport, stats, userInitiated = false, reason) {
+    await transport.send({
+      v: 1,
+      type: "FULL_STATE_OFFER",
+      snapshot_clock: getDeviceClockDb(),
+      applied_upto: readAppliedUpto(deps.db),
+      // DC-08 Appendix B
+      sender_device_id: deps.selfDeviceId,
+      ...userInitiated ? { user_initiated: true } : {},
+      ...reason ? { reason } : {}
+    });
+    stats.sent++;
+  }
+  async function streamFullStateSnapshot(transport, stats) {
+    assertPeerNotRevoked();
+    const chunks = [];
+    buildSnapshot(deps.db, (s) => chunks.push(s));
+    if (chunks.length === 0) {
+      chunks.push({
+        snapshot_clock: getDeviceClockDb(),
+        applied_upto: readAppliedUpto(deps.db),
+        entities: [],
+        tombstones: []
+      });
+    }
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkMsg = chunks[i];
+      await transport.send({
+        v: 1,
+        type: "FULL_STATE_SNAPSHOT",
+        snapshot_clock: chunkMsg.snapshot_clock,
+        applied_upto: chunkMsg.applied_upto,
+        // DC-08 Appendix B
+        entities: chunkMsg.entities,
+        tombstones: chunkMsg.tombstones,
+        final: i === chunks.length - 1
+      });
+      stats.sent++;
+    }
+  }
+  function applyIncomingSnapshot(msg, stats) {
+    assertPeerNotRevoked();
+    if (deps.snapshots !== true) {
+      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
+      console.warn("[tide][sync] full-state snapshot message dropped: snapshots are off in this version");
+      return;
+    }
+    if (snapshotStreamDeclined) {
+      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
+      if (msg.final) snapshotStreamDeclined = false;
+      return;
+    }
+    snapshotStream ??= new SnapshotStream(deps.db);
+    const outcome = snapshotStream.add({
+      snapshot_clock: msg.snapshot_clock,
+      applied_upto: msg.applied_upto,
+      entities: msg.entities,
+      tombstones: msg.tombstones ?? []
+    });
+    if (outcome !== "staged") {
+      snapshotStream = void 0;
+      if (outcome === "declined") {
+        stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
+      }
+      snapshotStreamDeclined = msg.final !== true;
+      return;
+    }
+    if (msg.final !== true) return;
+    const stream = snapshotStream;
+    snapshotStream = void 0;
+    const result = stream.commit(holder.knowledge);
+    stats.receivedApplied += result.appliedEntities;
+    stats.snapshotDeletions = (stats.snapshotDeletions ?? 0) + result.absenceTombstones + result.inheritedTombstones;
+  }
+  async function acceptOffer(offer, getNext, transport, stats) {
+    if (refusesDeclaredFrontier(offer.applied_upto, heldCutoffs(deps.db))) {
+      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
+      return;
+    }
+    await transport.send({
+      v: 1,
+      type: "FULL_STATE_ACCEPT",
+      offer_snapshot_clock_digest: JSON.stringify(offer.snapshot_clock)
+    });
+    stats.sent++;
+    await receiveAndApplySnapshots(getNext, stats);
+  }
+  async function receiveAndApplySnapshots(getNext, stats) {
+    for (let poll = 0; poll < 20; poll++) {
+      const msg = await receiveWithTimeout(getNext, 5);
+      if (msg === null) return;
+      if (msg.type === "FULL_STATE_SNAPSHOT") {
+        applyIncomingSnapshot(msg, stats);
+        if (msg.final) return;
+        continue;
+      }
+      stashed.push(msg);
+    }
+  }
+  async function driveFullStateOffer(getNext, transport, stats, ourOfferGapTriggered = false) {
+    for (let poll = 0; poll < 10; poll++) {
+      const msg = await receiveWithTimeout(getNext, 5);
+      if (msg === null) return;
+      if (msg.type === "FULL_STATE_ACCEPT") {
+        await streamFullStateSnapshot(transport, stats);
+        return;
+      }
+      if (msg.type === "FULL_STATE_OFFER") {
+        if (ourOfferGapTriggered) {
+          await acceptOffer(msg, getNext, transport, stats);
+          return;
+        }
+        if (resolveOfferRace(deps.selfDeviceId, msg.sender_device_id ?? "")) {
+          continue;
+        }
+        await acceptOffer(msg, getNext, transport, stats);
+        return;
+      }
+      stashed.push(msg);
+    }
+  }
+  async function handleIncomingOffer(offer, getNext, transport, stats) {
+    if (deps.snapshots !== true) {
+      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
+      return;
+    }
+    if (offer.reason === "GAP_ROUNDS") {
+      const key = offerSessionKey(deps.selfDeviceId, offer.sender_device_id ?? "", "OUTGOING");
+      if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
+        sessionDedup.markOffered(key);
+        await emitFullStateOffer(transport, stats);
+        await driveFullStateOffer(getNext, transport, stats);
+        return;
+      }
+    }
+    const sender = offer.sender_device_id;
+    if (sender !== void 0 && resolveOfferRace(deps.selfDeviceId, sender)) {
+      sessionDedup.markOffered(
+        offerSessionKey(deps.selfDeviceId, sender, "OUTGOING")
+      );
+      await emitFullStateOffer(transport, stats);
+      await driveFullStateOffer(getNext, transport, stats);
+      return;
+    }
+    await acceptOffer(offer, getNext, transport, stats);
+  }
+  async function sendChangesBatches(transport, changes, stats, countSent) {
+    const batches = changes.length === 0 ? [[]] : splitChangesByBytes(changes, BATCH_TARGET_BYTES, maxBatch);
+    for (const slice of batches) {
+      await transport.send({ v: 1, type: "CHANGES_BATCH", changes: slice });
+      if (countSent) stats.sent++;
+    }
+  }
+  async function receiveWithTimeout(nextMessage2, maxPolls) {
+    for (let i = 0; i < maxPolls; i++) {
+      const msg = await Promise.race([
+        nextMessage2(),
+        new Promise(
+          (resolve) => setTimeout(() => resolve("timeout"), 2)
+        )
+      ]);
+      if (msg !== "timeout") return msg;
+    }
+    return null;
+  }
+  function currentCutoffs() {
+    return deps.revocations?.revokedCutoffs?.() ?? /* @__PURE__ */ new Map();
+  }
+  function clampRevoked(ranges) {
+    const cutoffs = currentCutoffs();
+    if (cutoffs.size === 0) return ranges;
+    const out = [];
+    for (const r of ranges) {
+      const c = cutoffs.get(r.device_id);
+      if (c === void 0) {
+        out.push(r);
+        continue;
+      }
+      const hi = Math.min(r.hi, c);
+      if (r.lo <= hi) out.push({ device_id: r.device_id, lo: r.lo, hi });
+    }
+    return out;
+  }
+  function assertPeerNotRevoked(cutoffs = currentCutoffs()) {
+    if (deps.peerDeviceId !== void 0 && cutoffs.has(deps.peerDeviceId)) {
+      throw new PeerRevokedCutoff();
+    }
+  }
+  function applyBatch(changes, stats) {
+    const cutoffs = currentCutoffs();
+    assertPeerNotRevoked(cutoffs);
+    for (const raw of changes) {
+      const rawDevice = raw?.device_id;
+      const producer = typeof rawDevice === "string" && rawDevice.length > 0 ? rawDevice : deps.peerDeviceId ?? "unknown";
+      if (isHardBlocked(producer)) continue;
+      const revokedCutoff = cutoffs.get(producer);
+      if (revokedCutoff !== void 0) {
+        const seq = raw?.local_seq;
+        if (typeof seq === "number" && Number.isInteger(seq) && seq > revokedCutoff) {
+          stats.receivedRejectedRevoked = (stats.receivedRejectedRevoked ?? 0) + 1;
+          continue;
+        }
+      }
+      if (misbehavior.isIntakeDropped(producer)) {
+        misbehavior.recordDropped(producer);
+        stats.receivedDroppedIntake++;
+        continue;
+      }
+      const rawProducer = raw?.device_id;
+      const rawSeq = raw?.local_seq;
+      if (typeof rawProducer === "string" && rawProducer.length > 0 && typeof rawSeq === "number" && Number.isInteger(rawSeq) && rawSeq > 0 && isSeqSkipped(deps.db, rawProducer, rawSeq)) {
+        const cc = raw.causality_clock;
+        if (typeof cc === "object" && cc !== null && !Array.isArray(cc) && Object.values(cc).every(
+          (v) => typeof v === "number" && Number.isInteger(v) && v >= 0
+        )) {
+          mergeDeviceClock(deps.db, cc);
+        }
+        stats.receivedDuplicate++;
+        misbehavior.recordOk(producer);
+        continue;
+      }
+      let record;
+      try {
+        record = validateChangeRecord(raw);
+      } catch (e) {
+        quarantineRecord(deps.db, {
+          reason: INVALID_RECORD_REASON_PREFIX + (e instanceof Error ? e.message.slice(0, 120) : String(e).slice(0, 120)),
+          senderDeviceId: deps.selfDeviceId,
+          rawRecord: raw
+        });
+        const skippedProducer = raw?.device_id;
+        const seq = raw?.local_seq;
+        if (typeof skippedProducer === "string" && skippedProducer.length > 0 && typeof seq === "number" && Number.isInteger(seq) && seq > 0) {
+          markSeqSkipped(deps.db, skippedProducer, seq);
+          if (!holder.knowledge.skipped) holder.knowledge.skipped = /* @__PURE__ */ new Map();
+          let set = holder.knowledge.skipped.get(skippedProducer);
+          if (!set) {
+            set = /* @__PURE__ */ new Set();
+            holder.knowledge.skipped.set(skippedProducer, set);
+          }
+          set.add(seq);
+        }
+        stats.receivedQuarantined++;
+        misbehavior.recordInvalid(producer);
+        appendInvalidTally(deps.db, producer);
+        continue;
+      }
+      const outcome = applyRemoteChangeDetailed(
+        deps.db,
+        record,
+        holder.knowledge,
+        deps.mutateEntity
+      );
+      if (outcome === "applied" || outcome === "target_gone" || outcome === "quarantined") {
+        sessionHeld.delete(heldKey(record));
+      }
+      if (outcome === "applied") stats.receivedApplied++;
+      else if (outcome === "buffered") stats.receivedBuffered++;
+      else if (outcome === "quarantined") {
+        stats.receivedQuarantined++;
+        console.warn(
+          `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id}) quarantined: a change it depends on was quarantined here`
+        );
+      } else if (outcome === "target_gone") {
+        stats.receivedTargetGone = (stats.receivedTargetGone ?? 0) + 1;
+        console.warn(
+          `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id} ${record.field_path}) counted as done: its target no longer exists here`
+        );
+      } else if (outcome === "duplicate_different_content") {
+        stats.receivedDuplicate++;
+        stats.receivedDuplicateDifferentContent = (stats.receivedDuplicateDifferentContent ?? 0) + 1;
+        console.warn(
+          `[tide][sync] WARNING: change ${record.device_id}#${record.local_seq} arrived again with DIFFERENT content than the stored copy; stored copy kept, incoming copy recorded in the quarantine list`
+        );
+      } else if (outcome === "not_applicable") {
+        stats.receivedNotApplicableYet = (stats.receivedNotApplicableYet ?? 0) + 1;
+        sessionHeld.set(heldKey(record), record);
+        console.warn(
+          `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id} ${record.field_path}) not applicable yet: a change it depends on has not arrived; read position held`
+        );
+      } else stats.receivedDuplicate++;
+      misbehavior.recordOk(producer);
+    }
+  }
+  function fetchRanges(ranges) {
+    assertPeerNotRevoked();
+    const out = [];
+    const stmt = deps.db.prepare(`
+      SELECT change_id, device_id, local_seq, entity_id, entity_type,
+             field_path, operation, payload, hlc_timestamp, causality_clock,
+             schema_version
+      FROM changes WHERE device_id = ? AND local_seq >= ? AND local_seq <= ?
+      ORDER BY local_seq`);
+    for (const r of ranges) {
+      const rows = stmt.all(r.device_id, r.lo, r.hi);
+      for (const row of rows) {
+        out.push({
+          ...row,
+          payload: JSON.parse(row.payload),
+          causality_clock: JSON.parse(row.causality_clock)
+        });
+      }
+    }
+    return out;
+  }
+  function advancePeerKnowledge(peerClock) {
+    advanceByMerge(holder.knowledge.peerAdvertised ?? (holder.knowledge.peerAdvertised = {}), peerClock);
+  }
+  function mergeAckIntoLastKnownClock(applied) {
+    advanceByMerge(
+      holder.knowledge.peerAdvertised ?? (holder.knowledge.peerAdvertised = {}),
+      applied
+    );
+  }
+  function snapshotAppliedUpto() {
+    const rows = deps.db.prepare("SELECT producer_device_id AS d, applied_through AS a FROM applied_upto").all();
+    const out = {};
+    for (const r of rows) out[r.d] = r.a;
+    return out;
+  }
+  return { runSession };
+}
+async function expectType(nextMessage, type) {
+  const msg = await nextMessage();
+  if (msg === null && type === "HELLO") throw new PeerClosedBeforeHelloError();
+  if (msg === null || msg.type !== type || msg.v !== 1) {
+    throw new Error(`protocol violation: expected ${type}, got ${msg?.type ?? "closed"}`);
+  }
+  return msg;
+}
+function loadKnowledgeFromDb2(db) {
+  const k = emptyKnowledge();
+  k.skipped = /* @__PURE__ */ new Map();
+  const upto = db.prepare(
+    "SELECT producer_device_id AS d, applied_through AS a FROM applied_upto"
+  ).all();
+  for (const r of upto) k.appliedUpto[r.d] = r.a;
+  const pend = db.prepare("SELECT device_id AS d, local_seq AS s FROM pending_changes").all();
+  for (const r of pend) {
+    let set = k.pending.get(r.d);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      k.pending.set(r.d, set);
+    }
+    set.add(r.s);
+  }
+  const skipped = db.prepare(
+    "SELECT producer_device_id AS d, local_seq AS s FROM skipped_seqs"
+  ).all();
+  for (const r of skipped) {
+    let set = k.skipped.get(r.d);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      k.skipped.set(r.d, set);
+    }
+    set.add(r.s);
+  }
+  return k;
+}
+function revalidateOneQuarantineRaw(db, rawRecord, mutate, knowledge, reason) {
+  let record;
+  try {
+    record = validateChangeRecord(JSON.parse(rawRecord));
+  } catch {
+    return { outcome: "invalid" };
+  }
+  if (reason === DEPENDS_ON_QUARANTINED_REASON && appliedFrontierOf(db, record.device_id) >= record.local_seq) {
+    const r = reapplyQuarantinedInPlace(db, record, mutate);
+    if (r === "applied") return { outcome: "applied" };
+    if (r === "duplicate") return { outcome: "duplicate" };
+    return { outcome: "failed" };
+  }
+  try {
+    let outcome;
+    db.transaction(() => {
+      db.prepare(
+        "DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq = ?"
+      ).run(record.device_id, record.local_seq);
+      const k = knowledge ?? loadKnowledgeFromDb2(db);
+      const res = applyRemoteChangeDetailed(db, record, k, mutate);
+      outcome = res;
+    })();
+    if (outcome === "applied" || outcome === "target_gone") {
+      return { outcome: "applied" };
+    }
+    if (outcome === "buffered") return { outcome: "buffered" };
+    if (outcome === "not_applicable" || outcome === "quarantined") {
+      if (reason !== WAITING_ON_CHANGE_REASON) {
+        markSeqSkipped(db, record.device_id, record.local_seq);
+      }
+      return { outcome: "failed" };
+    }
+    return { outcome: "duplicate" };
+  } catch {
+    markSeqSkipped(db, record.device_id, record.local_seq);
+    return { outcome: "failed" };
+  }
+}
+function retryQuarantineRecord(db, quarantineId, mutate) {
+  const row = db.prepare(
+    "SELECT raw_record, resolved_at_hlc, quarantine_reason FROM quarantine WHERE quarantine_id = ?"
+  ).get(quarantineId);
+  if (!row) return { outcome: "not_found", resolved: false };
+  if (row.resolved_at_hlc !== null) {
+    return { outcome: "already_resolved", resolved: false };
+  }
+  if (row.quarantine_reason === DUPLICATE_DIFFERENT_CONTENT_REASON) {
+    return { outcome: "failed", resolved: false };
+  }
+  const res = revalidateOneQuarantineRaw(
+    db,
+    row.raw_record,
+    mutate,
+    void 0,
+    row.quarantine_reason
+  );
+  if (res.outcome === "invalid" || res.outcome === "failed") {
+    return { outcome: res.outcome, resolved: false };
+  }
+  const resolved = markQuarantineResolved(db, quarantineId, "retried_by_user");
+  return { outcome: res.outcome, resolved };
+}
+var INVALID_RECORD_REASON_PREFIX = "invalid_change_record:";
+function revalidateQuarantine(db, mutate, knowledge) {
+  const rows = db.prepare(
+    `SELECT raw_record, quarantine_reason FROM quarantine
+       WHERE resolved_at_hlc IS NULL
+         AND (quarantine_reason = ? OR substr(quarantine_reason, 1, ?) = ?)
+       ORDER BY quarantine_id`
+  ).all(
+    DEPENDS_ON_QUARANTINED_REASON,
+    INVALID_RECORD_REASON_PREFIX.length,
+    INVALID_RECORD_REASON_PREFIX
+  );
+  const result = {
+    examined: 0,
+    revalidated: 0,
+    stillInvalid: 0
+  };
+  for (const row of rows) {
+    result.examined++;
+    const res = revalidateOneQuarantineRaw(
+      db,
+      row.raw_record,
+      mutate,
+      knowledge,
+      row.quarantine_reason
+    );
+    if (res.outcome === "applied") result.revalidated++;
+    else if (res.outcome === "invalid" || res.outcome === "failed") {
+      result.stillInvalid++;
+    }
+  }
+  return result;
+}
+function derivePeerKey(clock) {
+  const producers = Object.keys(clock).sort();
+  return producers.length > 0 ? producers.join(",") : "unknown";
+}
 
 // src/network/sync_runtime.ts
 var KEY_FILE = "device_identity.key";
 var SYNC_DEFAULT_PORT = 47471;
 var MAX_FRAME = 4 * 1024 * 1024;
+var PRE_AUTH_MAX_FRAME = 4 * 1024;
+var HANDSHAKE_FRAMES_INITIATOR = 1;
+var HANDSHAKE_FRAMES_RESPONDER = 2;
 function loadOrCreateIdentity(dataDir) {
   const path = join(dataDir, KEY_FILE);
   if (existsSync2(path)) {
@@ -6242,7 +8286,7 @@ function loadOrCreateIdentity(dataDir) {
   writeFileSync2(path, Buffer.from(id.privateKey), { mode: 384 });
   return id;
 }
-function socketFraming(sock) {
+function socketFraming(sock, preAuthFrames) {
   let buffer = Buffer.alloc(0);
   const queue = [];
   let notify = null;
@@ -6260,17 +8304,22 @@ function socketFraming(sock) {
     if (err2) failed = true;
     wake();
   };
+  let framesIn = 0;
+  let intakeStopped = false;
   sock.on("data", (chunk) => {
+    if (intakeStopped) return;
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length >= 4 && !closed) {
       const len = buffer.readUInt32BE(0);
-      if (len > MAX_FRAME) {
+      const limit = framesIn < preAuthFrames ? PRE_AUTH_MAX_FRAME : MAX_FRAME;
+      if (len > limit) {
         failed = true;
         sock.destroy();
         return;
       }
       if (buffer.length < 4 + len) break;
       queue.push(Buffer.from(buffer.subarray(4, 4 + len)));
+      framesIn++;
       buffer = Buffer.from(buffer.subarray(4 + len));
     }
     wake();
@@ -6278,41 +8327,32 @@ function socketFraming(sock) {
   sock.on("close", () => fail2());
   sock.on("error", () => fail2(true));
   sock.on("end", () => fail2());
-  let pendingWrites = 0;
+  const closedError = () => failed ? new FramingError("sync carrier failed (RST/socket error/oversize frame)") : new CarrierClosedError("sync connection already closed");
   return {
-    /** Resolves when the frame is handed to the kernel AND flushed. */
+    stopIntake() {
+      intakeStopped = true;
+      queue.length = 0;
+      buffer = Buffer.alloc(0);
+    },
+    /**
+     * Resolves when the frame has been handed to the kernel (the write
+     * callback). DC-08 Appendix C.6: rejects with CarrierClosedError when
+     * the connection was closed cleanly before the write, FramingError when
+     * the carrier failed. Header and frame go out in ONE write, so a peer
+     * FIN can never land between them.
+     */
     async send(frame) {
-      if (closed || sock.destroyed) throw new Error("socket closed");
+      if (failed || closed || sock.destroyed || sock.writableEnded) throw closedError();
       const head = Buffer.alloc(4);
       head.writeUInt32BE(frame.length, 0);
-      pendingWrites++;
-      await new Promise((resolve, reject) => {
-        sock.write(head, (e1) => {
-          if (e1) {
-            pendingWrites--;
-            reject(e1);
-            return;
-          }
-          sock.write(Buffer.from(frame), (e2) => {
-            pendingWrites--;
-            if (e2) reject(e2);
-            else resolve();
-          });
+      try {
+        await new Promise((resolve, reject) => {
+          sock.write(Buffer.concat([head, frame]), (e) => e ? reject(e) : resolve());
         });
-      });
-      await new Promise((resolve) => {
-        if (pendingWrites > 0 || sock.writableLength > 0) {
-          const check = () => {
-            if (sock.writableLength === 0 || sock.destroyed) resolve();
-            else sock.once("drain", check);
-          };
-          check();
-        } else resolve();
-      });
-    },
-    /** True while frames are still being flushed to the kernel. */
-    get flushing() {
-      return pendingWrites > 0 || sock.writableLength > 0;
+      } catch {
+        await new Promise((r) => setImmediate(r));
+        throw closedError();
+      }
     },
     async receive() {
       if (queue.length > 0) return new Uint8Array(queue.shift());
@@ -6327,29 +8367,94 @@ function socketFraming(sock) {
     }
   };
 }
+var SyncDrainStalledError = class extends Error {
+  constructor(idleMs) {
+    super(`sync connection stalled while sending the last messages (no progress for ${idleMs}ms)`);
+    this.name = "SyncDrainStalledError";
+  }
+};
+async function drainQueued(raw, idleMs) {
+  const drained = raw.drain();
+  let seen = raw.framesSent();
+  for (; ; ) {
+    let timer;
+    const tick = new Promise((r) => {
+      timer = setTimeout(() => r("tick"), idleMs);
+    });
+    try {
+      const r = await Promise.race([drained, tick]);
+      if (r !== "tick") return;
+    } finally {
+      clearTimeout(timer);
+    }
+    const now = raw.framesSent();
+    if (now === seen) {
+      void drained.catch(() => {
+      });
+      throw new SyncDrainStalledError(idleMs);
+    }
+    seen = now;
+  }
+}
+function resetSocket(sock) {
+  try {
+    sock.resetAndDestroy();
+  } catch {
+    sock.destroy();
+  }
+}
+function refusalSender(sock) {
+  return new Promise((resolve, reject) => {
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(VERSION_REFUSAL_FRAME.length, 0);
+    sock.write(Buffer.concat([head, Buffer.from(VERSION_REFUSAL_FRAME)]), (e) => {
+      if (e) reject(e);
+      else {
+        sock.end();
+        resolve();
+      }
+    });
+  });
+}
+function closers(sock, raw, stopIntake) {
+  let finishing;
+  const finish = () => {
+    finishing ??= drainQueued(raw, SYNC_IDLE_TIMEOUT_MS).then(() => {
+      sock.end();
+      stopIntake();
+    });
+    return finishing;
+  };
+  return {
+    finish,
+    done: () => {
+      finish().catch((err2) => {
+        console.warn(
+          "[tide] sync connection could not deliver its last messages; resetting:",
+          err2 instanceof Error ? err2.message : String(err2)
+        );
+        resetSocket(sock);
+      });
+    },
+    refuse: () => {
+      stopIntake();
+      sock.once("finish", () => sock.destroy());
+      finish().catch(() => resetSocket(sock));
+    },
+    destroy: () => sock.destroy(),
+    reset: () => resetSocket(sock)
+  };
+}
 function serveSync(identitySeed, port, onSession) {
   const server = createServer((sock) => {
     void (async () => {
       try {
-        const inner = socketFraming(sock);
+        const inner = socketFraming(sock, HANDSHAKE_FRAMES_RESPONDER);
         const raw = await handshakeOverTransport(
           "responder",
           inner,
           identitySeed
         );
-        const framing = inner;
-        const doneOnce = /* @__PURE__ */ (() => {
-          let called = false;
-          return () => {
-            if (called) return;
-            called = true;
-            const finish = () => {
-              sock.end();
-            };
-            if (framing.flushing) setTimeout(finish, 50);
-            else finish();
-          };
-        })();
         onSession({
           raw,
           transport: new NoiseSessionTransport(
@@ -6359,13 +8464,25 @@ function serveSync(identitySeed, port, onSession) {
             raw.remoteStaticKey(),
             raw.inbound,
             raw.outbound,
-            "responder"
+            "responder",
+            void 0,
+            raw
           ),
           json: makeJsonChannel(raw),
-          done: doneOnce,
-          destroy: () => sock.destroy()
+          ...closers(sock, raw, inner.stopIntake)
         });
-      } catch {
+      } catch (err2) {
+        if (err2 instanceof IncompatibleVersionError && !sock.destroyed) {
+          console.error(
+            "[tide] refused a connection: the other device runs an incompatible version of Tide"
+          );
+          const stop = () => {
+            sock.destroy();
+          };
+          sock.once("finish", stop);
+          void refusalSender(sock).catch(stop);
+          return;
+        }
         sock.destroy();
       }
     })();
@@ -6384,8 +8501,18 @@ async function connectSync(identitySeed, host, port) {
     const s = connect({ host, port }, () => resolve(s));
     s.once("error", reject);
   });
-  const inner = socketFraming(sock);
-  const raw = await handshakeOverTransport("initiator", inner, identitySeed);
+  const inner = socketFraming(sock, HANDSHAKE_FRAMES_INITIATOR);
+  let raw;
+  try {
+    raw = await handshakeOverTransport("initiator", inner, identitySeed);
+  } catch (err2) {
+    if (err2 instanceof IncompatibleVersionError) {
+      console.error(
+        `[tide] could not sync with ${host}:${port}: the other device runs an incompatible version of Tide`
+      );
+    }
+    throw err2;
+  }
   return {
     raw,
     transport: new NoiseSessionTransport(
@@ -6395,15 +8522,12 @@ async function connectSync(identitySeed, host, port) {
       raw.remoteStaticKey(),
       raw.inbound,
       raw.outbound,
-      "initiator"
+      "initiator",
+      void 0,
+      raw
     ),
     json: makeJsonChannel(raw),
-    done: () => {
-      const framing = inner;
-      if (framing.flushing) setTimeout(() => sock.end(), 50);
-      else sock.end();
-    },
-    destroy: () => sock.destroy()
+    ...closers(sock, raw, inner.stopIntake)
   };
 }
 function jdbg(m) {
@@ -8269,7 +10393,8 @@ function refused(reason) {
 function isConnRefusedOrClosed(err2) {
   const code = err2?.code;
   if (code === "ECONNREFUSED" || code === "ECONNRESET") return true;
-  return err2 instanceof Error && err2.message === "peer closed during handshake";
+  if (err2 instanceof Error && err2.message === "peer closed during handshake") return true;
+  return err2 instanceof HandshakeFailedError && err2.message.includes("connection was closed");
 }
 async function acceptPairingPayload(opts) {
   const ownName = ownNameForPayload(opts.name);
@@ -8344,1694 +10469,6 @@ async function acceptPairingPayload(opts) {
     secret.fill(0);
     conn.done();
   }
-}
-
-// src/sync/misbehavior.ts
-var DEFAULT_MISBEHAVIOR_CONFIG = {
-  windowMs: 10 * 60 * 1e3,
-  tier1Count: 500,
-  tier1Ratio: 0.5,
-  tier2Count: 5e3,
-  throttleBaseMs: 30 * 1e3,
-  throttleCapMs: 10 * 60 * 1e3
-};
-var LADDER_LABELS = {
-  0: "observe",
-  1: "warn",
-  2: "throttle",
-  3: "suspend"
-};
-function freshBook() {
-  return {
-    level: 0,
-    levelSinceMs: 0,
-    backoffUntilMs: 0,
-    backoffMs: 0,
-    droppedWhileThrottled: 0,
-    recommendUnpair: false,
-    events: []
-  };
-}
-var monotonicWallClock = () => performance.timeOrigin + performance.now();
-var PeerMisbehaviorTracker = class {
-  constructor(cfg = DEFAULT_MISBEHAVIOR_CONFIG, now = monotonicWallClock, onHardBlock) {
-    this.cfg = cfg;
-    this.now = now;
-    this.onHardBlock = onHardBlock;
-  }
-  cfg;
-  now;
-  onHardBlock;
-  books = /* @__PURE__ */ new Map();
-  // ------------------------------------------------------------------
-  // Intake gate (called by sync_engine BEFORE validation/parsing)
-  // ------------------------------------------------------------------
-  /** True while that producer's incoming records must be dropped at intake. */
-  isIntakeDropped(producer) {
-    const b = this.books.get(producer);
-    if (b === void 0) return false;
-    if (b.level === 3) return true;
-    return b.level === 2 && this.now() < b.backoffUntilMs;
-  }
-  /**
-   * Count one record dropped at intake while throttled (Level 2). One
-   * aggregated counter — never a per-packet quarantine row, skip entry, or
-   * UI entry (DC-16 §3 Level 2). Dropped arrivals still count toward the
-   * Tier-2 flood window: a peer already at throttle level that keeps
-   * sending is presumptively flooding, so a line-rate burst trips the hard
-   * block mid-burst even though nothing further is validated.
-   */
-  recordDropped(producer) {
-    const b = this.bookFor(producer);
-    b.droppedWhileThrottled++;
-    b.events.push({ t: this.now(), kind: "dropped" });
-    this.evaluate(producer, b, "dropped");
-    return b.droppedWhileThrottled;
-  }
-  // ------------------------------------------------------------------
-  // Outcome feed (called by sync_engine per applied-batch record)
-  // ------------------------------------------------------------------
-  /** A validation rejection reached the quarantine branch. */
-  recordInvalid(producer) {
-    const b = this.bookFor(producer);
-    b.events.push({ t: this.now(), kind: "invalid" });
-    this.evaluate(producer, b, "invalid");
-  }
-  /** A record was processed without a validation rejection. */
-  recordOk(producer) {
-    const b = this.bookFor(producer);
-    b.events.push({ t: this.now(), kind: "ok" });
-    this.evaluate(producer, b, "ok");
-  }
-  // ------------------------------------------------------------------
-  // §4.2 manual override — one click, no confirmation, no restart
-  // ------------------------------------------------------------------
-  resetPeer(producer) {
-    this.books.set(producer, freshBook());
-  }
-  /**
-   * DC-27 §4.3 / DC-16 §2.4: unpair removes the producer's Tier-1 state
-   * entirely (it is no longer listed; a later lookup starts at Level 0).
-   */
-  forget(producer) {
-    this.books.delete(producer);
-  }
-  getState(producer) {
-    return this.snapshot(producer, this.bookFor(producer));
-  }
-  /** All producers with any recorded bookkeeping (may include Level 0). */
-  knownPeers() {
-    return Array.from(this.books.keys()).sort();
-  }
-  // ------------------------------------------------------------------
-  // internals
-  // ------------------------------------------------------------------
-  bookFor(producer) {
-    let b = this.books.get(producer);
-    if (b === void 0) {
-      b = freshBook();
-      this.books.set(producer, b);
-    }
-    return b;
-  }
-  snapshot(producer, b) {
-    const w = this.windowCounts(b);
-    return {
-      device_id: producer,
-      level: b.level,
-      recommend_unpair: b.recommendUnpair,
-      window_invalid: w.invalid,
-      window_total: w.total,
-      window_ratio: w.total === 0 ? 0 : w.invalid / w.total,
-      dropped_while_throttled: b.droppedWhileThrottled,
-      level_since_ms: b.levelSinceMs,
-      backoff_until_ms: b.backoffUntilMs
-    };
-  }
-  /** Prune to the window and count. Tier-2 flood count = invalid + dropped. */
-  windowCounts(b) {
-    const cutoff = this.now() - this.cfg.windowMs;
-    b.events = b.events.filter((e) => e.t > cutoff);
-    let invalid = 0;
-    let dropped = 0;
-    for (const e of b.events) {
-      if (e.kind === "invalid") invalid++;
-      else if (e.kind === "dropped") dropped++;
-    }
-    return { invalid, dropped, total: b.events.length };
-  }
-  /**
-   * Arrival-time evaluation (DC-16 §2.4: bursts trip mid-burst — this runs
-   * on EVERY recorded event, never on a timer).
-   */
-  evaluate(producer, b, trigger) {
-    const now = this.now();
-    const w = this.windowCounts(b);
-    if (w.invalid + w.dropped > this.cfg.tier2Count) {
-      this.onHardBlock?.(producer);
-      return;
-    }
-    if (w.invalid === 0 && w.dropped === 0 && b.level > 0) {
-      b.level = 0;
-      b.levelSinceMs = 0;
-      b.backoffUntilMs = 0;
-      b.backoffMs = 0;
-      b.recommendUnpair = false;
-      return;
-    }
-    const ratio = w.total === 0 ? 0 : w.invalid / w.total;
-    if (trigger === "invalid" && w.invalid > this.cfg.tier1Count && ratio > this.cfg.tier1Ratio) {
-      if (b.level < 3) {
-        b.level = b.level + 1;
-        b.levelSinceMs = now;
-        if (b.level === 2) {
-          b.backoffMs = this.cfg.throttleBaseMs;
-          b.backoffUntilMs = now + b.backoffMs;
-        }
-      }
-    }
-    if (b.level === 3 && now - b.levelSinceMs >= this.cfg.windowMs) {
-      b.recommendUnpair = true;
-    }
-  }
-};
-
-// src/sync/full_state.ts
-function localVersionClock(db, entityId) {
-  const row = db.prepare(
-    "SELECT version FROM entity_versions WHERE entity_id = ?"
-  ).get(entityId);
-  if (row) return JSON.parse(row.version);
-  const rows = db.prepare(
-    "SELECT causality_clock FROM changes WHERE entity_id = ?"
-  ).all(entityId);
-  let v = {};
-  for (const r of rows) {
-    v = merge(v, JSON.parse(r.causality_clock));
-  }
-  return v;
-}
-function latestProducer(db, entityId) {
-  const row = db.prepare(
-    "SELECT latest_producer, latest_seq FROM entity_versions WHERE entity_id = ?"
-  ).get(entityId);
-  if (row) return { device_id: row.latest_producer, local_seq: row.latest_seq };
-  const change = db.prepare(
-    `SELECT device_id, local_seq FROM changes WHERE entity_id = ?
-       ORDER BY hlc_timestamp DESC, local_seq DESC LIMIT 1`
-  ).get(entityId);
-  return change;
-}
-function recordSnapshotEntityVersion(db, entityId, entityType, clock, producer, seq) {
-  const before = localVersionClock(db, entityId);
-  const merged = merge(before, clock);
-  const prev = db.prepare(
-    "SELECT latest_producer, latest_seq FROM entity_versions WHERE entity_id = ?"
-  ).get(entityId);
-  let out = prev ?? { latest_producer: producer, latest_seq: seq };
-  if (prev === void 0 || (clock[producer] ?? 0) > (before[prev.latest_producer] ?? 0)) {
-    out = { latest_producer: producer, latest_seq: seq };
-  }
-  db.prepare(`
-    INSERT INTO entity_versions (entity_id, entity_type, version, latest_producer, latest_seq, latest_hlc, updated_hlc)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(entity_id) DO UPDATE SET
-      entity_type = excluded.entity_type,
-      version = excluded.version,
-      latest_producer = excluded.latest_producer,
-      latest_seq = excluded.latest_seq,
-      updated_hlc = excluded.updated_hlc`).run(
-    entityId,
-    entityType,
-    JSON.stringify(merged),
-    out.latest_producer,
-    out.latest_seq,
-    0,
-    Date.now()
-  );
-}
-function clearEntityVersion(db, entityId) {
-  db.prepare("DELETE FROM entity_versions WHERE entity_id = ?").run(entityId);
-}
-function hasUnresolvedConflict(db, entityId) {
-  return db.prepare(
-    `SELECT 1 FROM conflicts
-         WHERE entity_id = ? AND status = 'unresolved' LIMIT 1`
-  ).get(entityId) !== void 0;
-}
-function localRowMatchesEntry(db, entry) {
-  const table = entry.entity_type === "event" ? "events" : entry.entity_type === "calendar" ? "calendars" : null;
-  if (table === null) return false;
-  const idColumn = entry.entity_type === "event" ? "event_id" : "calendar_id";
-  const row = db.prepare(
-    `SELECT * FROM ${table} WHERE ${idColumn} = ?`
-  ).get(entry.entity_id);
-  if (row === void 0) return false;
-  let parsed;
-  try {
-    parsed = JSON.parse(entry.data);
-  } catch {
-    return false;
-  }
-  if (entry.entity_type === "calendar") {
-    const a = row;
-    const b = parsed;
-    return a["title"] === b["title"] && a["color"] === b["color"];
-  }
-  return canonicalJson2(row) === canonicalJson2(parsed);
-}
-function canonicalJson2(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson2).join(",")}]`;
-  if (typeof value === "object" && value !== null) {
-    const entries = Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson2(v)}`);
-    return `{${entries.join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-function buildSnapshot(db, emit, batchSize = 256) {
-  const clockRows = db.prepare(
-    "SELECT peer_device_id, max_seq FROM device_clock"
-  ).all();
-  const snapshot_clock = {};
-  for (const r of clockRows) snapshot_clock[r.peer_device_id] = r.max_seq;
-  const applied_upto = readAppliedUpto(db);
-  const events = db.prepare(
-    "SELECT * FROM events ORDER BY event_id ASC"
-  ).all();
-  const calendars = db.prepare(
-    "SELECT * FROM calendars ORDER BY calendar_id ASC"
-  ).all();
-  const buffer = [];
-  const flush = () => {
-    if (buffer.length === 0) return;
-    emit({ snapshot_clock, applied_upto, entities: [...buffer], tombstones: [] });
-    buffer.length = 0;
-  };
-  for (const c of calendars) {
-    const entityId = String(c.calendar_id);
-    const version = localVersionClock(db, entityId);
-    const winner = latestProducer(db, entityId);
-    buffer.push({
-      entity_id: entityId,
-      entity_type: "calendar",
-      data: JSON.stringify(c),
-      producer_device_id: winner?.device_id ?? "_unversioned",
-      producer_seq: winner?.local_seq ?? 0,
-      causality_clock: version
-    });
-    if (buffer.length >= batchSize) flush();
-  }
-  for (const e of events) {
-    const entityId = e.event_id;
-    const version = localVersionClock(db, entityId);
-    const winner = latestProducer(db, entityId);
-    buffer.push({
-      entity_id: entityId,
-      entity_type: "event",
-      data: JSON.stringify(e),
-      producer_device_id: winner?.device_id ?? "_unversioned",
-      producer_seq: winner?.local_seq ?? 0,
-      causality_clock: version
-    });
-    if (buffer.length >= batchSize) flush();
-  }
-  const tombs = db.prepare("SELECT entity_id, entity_type, producer_device_id, seq, causality_clock, deleted_at_hlc FROM entities_tombstones").all();
-  if (tombs.length > 0) {
-    emit({
-      snapshot_clock,
-      applied_upto,
-      entities: [],
-      tombstones: tombs.map((t) => ({
-        ...t,
-        causality_clock: JSON.parse(t.causality_clock)
-      }))
-    });
-  }
-  flush();
-}
-function readAppliedUpto(db) {
-  const rows = db.prepare(
-    "SELECT producer_device_id AS d, applied_through AS a FROM applied_upto"
-  ).all();
-  const out = {};
-  for (const r of rows) out[r.d] = r.a;
-  return out;
-}
-function heldCutoffs(db) {
-  const hasTable = db.prepare(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revocation_records'"
-  ).get();
-  return hasTable === void 0 ? /* @__PURE__ */ new Map() : revokedCutoffs(db);
-}
-function refusesDeclaredFrontier(declared, cutoffs) {
-  if (cutoffs.size === 0) return false;
-  if (typeof declared !== "object" || declared === null || Array.isArray(declared)) {
-    return true;
-  }
-  for (const [producer, cutoff] of cutoffs) {
-    if (!Object.prototype.hasOwnProperty.call(declared, producer)) continue;
-    const v = declared[producer];
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return true;
-    if (v > cutoff) return true;
-  }
-  return false;
-}
-function declaredFrontier(declared, producer) {
-  if (declared === void 0) return 0;
-  if (!Object.prototype.hasOwnProperty.call(declared, producer)) return 0;
-  return declared[producer] ?? 0;
-}
-var COMMIT_PAGE = 256;
-var nextStreamId = 1;
-var SnapshotStream = class {
-  constructor(db) {
-    this.db = db;
-    db.exec(`
-      CREATE TEMP TABLE IF NOT EXISTS snapshot_stream_entities (
-        stream_id INTEGER NOT NULL, entity_id TEXT NOT NULL,
-        entity_type TEXT NOT NULL, data TEXT NOT NULL,
-        producer_device_id TEXT NOT NULL, producer_seq INTEGER NOT NULL,
-        causality_clock TEXT NOT NULL,
-        PRIMARY KEY (stream_id, entity_id));
-      CREATE TEMP TABLE IF NOT EXISTS snapshot_stream_tombstones (
-        stream_id INTEGER NOT NULL, entity_id TEXT NOT NULL,
-        entity_type TEXT NOT NULL, producer_device_id TEXT NOT NULL,
-        seq INTEGER NOT NULL, causality_clock TEXT NOT NULL,
-        deleted_at_hlc INTEGER NOT NULL,
-        PRIMARY KEY (stream_id, entity_id, producer_device_id, seq))`);
-  }
-  db;
-  id = nextStreamId++;
-  head;
-  /** Check and stage one message of the stream. */
-  add(snapshot2) {
-    if (refusesDeclaredFrontier(snapshot2.applied_upto, heldCutoffs(this.db))) {
-      this.discard();
-      return "declined";
-    }
-    const clockKey = canonicalJson2(snapshot2.snapshot_clock);
-    const declaredKey = snapshot2.applied_upto === void 0 ? "" : canonicalJson2(snapshot2.applied_upto);
-    if (this.head === void 0) {
-      this.head = {
-        clockKey,
-        declaredKey,
-        snapshot_clock: snapshot2.snapshot_clock,
-        applied_upto: snapshot2.applied_upto
-      };
-    } else if (this.head.clockKey !== clockKey || this.head.declaredKey !== declaredKey) {
-      this.discard();
-      return "malformed";
-    }
-    const putEntity = this.db.prepare(`
-      INSERT INTO temp.snapshot_stream_entities (stream_id, entity_id, entity_type,
-        data, producer_device_id, producer_seq, causality_clock)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(stream_id, entity_id) DO UPDATE SET
-        entity_type = excluded.entity_type, data = excluded.data,
-        producer_device_id = excluded.producer_device_id,
-        producer_seq = excluded.producer_seq,
-        causality_clock = excluded.causality_clock`);
-    const putTombstone = this.db.prepare(`
-      INSERT INTO temp.snapshot_stream_tombstones (stream_id, entity_id, entity_type,
-        producer_device_id, seq, causality_clock, deleted_at_hlc)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(stream_id, entity_id, producer_device_id, seq) DO NOTHING`);
-    this.db.transaction(() => {
-      for (const e of snapshot2.entities) {
-        putEntity.run(
-          this.id,
-          e.entity_id,
-          e.entity_type,
-          e.data,
-          e.producer_device_id,
-          e.producer_seq,
-          JSON.stringify(e.causality_clock)
-        );
-      }
-      for (const t of snapshot2.tombstones) {
-        putTombstone.run(
-          this.id,
-          t.entity_id,
-          t.entity_type,
-          t.producer_device_id,
-          t.seq,
-          JSON.stringify(t.causality_clock),
-          t.deleted_at_hlc
-        );
-      }
-    })();
-    return "staged";
-  }
-  /** Drop this stream's staged rows (never touches live tables). */
-  discard() {
-    this.db.prepare("DELETE FROM temp.snapshot_stream_entities WHERE stream_id = ?").run(this.id);
-    this.db.prepare("DELETE FROM temp.snapshot_stream_tombstones WHERE stream_id = ?").run(this.id);
-  }
-  /** Apply the whole staged stream as one unit (DC-09 §5.1), then discard it. */
-  commit(knowledge) {
-    try {
-      return this.commitStaged(knowledge);
-    } finally {
-      this.head = void 0;
-      this.discard();
-    }
-  }
-  /** Staged entity rows in pages (keyset on rowid; bounded memory). */
-  *stagedEntities() {
-    const page = this.db.prepare(`SELECT rowid, entity_id, entity_type, data, producer_device_id, producer_seq,
-         causality_clock FROM temp.snapshot_stream_entities
-       WHERE stream_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`);
-    let after = 0;
-    for (; ; ) {
-      const rows = page.all(this.id, after, COMMIT_PAGE);
-      if (rows.length === 0) return;
-      for (const r of rows) {
-        yield {
-          entity_id: r.entity_id,
-          entity_type: r.entity_type,
-          data: r.data,
-          producer_device_id: r.producer_device_id,
-          producer_seq: r.producer_seq,
-          causality_clock: JSON.parse(r.causality_clock)
-        };
-      }
-      after = rows[rows.length - 1].rowid;
-    }
-  }
-  commitStaged(knowledge) {
-    const db = this.db;
-    const result = {
-      appliedEntities: 0,
-      inheritedTombstones: 0,
-      survivedLocal: 0,
-      absenceTombstones: 0,
-      conflictPreserved: 0,
-      declined: false
-    };
-    const head = this.head;
-    if (head === void 0) return result;
-    const snapshotClock = head.snapshot_clock;
-    const insertTombstone = db.prepare(`
-      INSERT INTO entities_tombstones (entity_id, entity_type, producer_device_id, seq, causality_clock, deleted_at_hlc)
-      VALUES (@entity_id, @entity_type, @producer_device_id, @seq, @causality_clock, @deleted_at_hlc)
-      ON CONFLICT(entity_id, producer_device_id, seq) DO NOTHING`);
-    const deleteEvent = db.prepare("DELETE FROM events WHERE event_id = ?");
-    const advances = [];
-    const tx = db.transaction(() => {
-      const cutoffs = heldCutoffs(db);
-      db.exec(`
-        CREATE TEMP TABLE IF NOT EXISTS stage_entities (
-          entity_id TEXT PRIMARY KEY, entity_type TEXT, data TEXT)`);
-      for (const entry of this.stagedEntities()) {
-        const localVersion = localVersionClock(db, entry.entity_id);
-        if (!dominates(snapshotClock, localVersion)) {
-          result.survivedLocal++;
-          continue;
-        }
-        if (hasUnresolvedConflict(db, entry.entity_id)) {
-          result.conflictPreserved++;
-          continue;
-        }
-        if (localRowMatchesEntry(db, entry)) {
-          continue;
-        }
-        db.prepare(
-          `INSERT INTO temp.stage_entities (entity_id, entity_type, data) VALUES (?, ?, ?)
-           ON CONFLICT(entity_id) DO UPDATE SET data = excluded.data`
-        ).run(entry.entity_id, entry.entity_type, entry.data);
-        recordSnapshotEntityVersion(
-          db,
-          entry.entity_id,
-          entry.entity_type,
-          entry.causality_clock,
-          entry.producer_device_id,
-          entry.producer_seq
-        );
-        result.appliedEntities++;
-      }
-      const stagedPage = db.prepare(`SELECT rowid, data FROM temp.stage_entities
-         WHERE entity_type = ? AND rowid > ? ORDER BY rowid LIMIT ?`);
-      const eachStaged = (type, apply) => {
-        let after = 0;
-        for (; ; ) {
-          const rows = stagedPage.all(type, after, COMMIT_PAGE);
-          if (rows.length === 0) return;
-          for (const r of rows) apply(r.data);
-          after = rows[rows.length - 1].rowid;
-        }
-      };
-      const upsertEvent = db.prepare(`
-        INSERT INTO events (event_id, calendar_id, title, description, all_day,
-          start_date, end_date, start_wall, end_wall, tz_id, utc_start_ms,
-          utc_end_ms, created_hlc, updated_hlc)
-        VALUES (@event_id, @calendar_id, @title, @description, @all_day,
-          @start_date, @end_date, @start_wall, @end_wall, @tz_id, @utc_start_ms,
-          @utc_end_ms, @created_hlc, @updated_hlc)
-        ON CONFLICT(event_id) DO UPDATE SET
-          title=excluded.title, description=excluded.description,
-          all_day=excluded.all_day, start_date=excluded.start_date,
-          end_date=excluded.end_date, start_wall=excluded.start_wall,
-          end_wall=excluded.end_wall, tz_id=excluded.tz_id,
-          utc_start_ms=excluded.utc_start_ms, utc_end_ms=excluded.utc_end_ms,
-          updated_hlc=excluded.updated_hlc`);
-      const upsertCalendar = db.prepare(`
-        INSERT INTO calendars (calendar_id, title, color, created_hlc, updated_hlc)
-        VALUES (@calendar_id, @title, @color, @created_hlc, @updated_hlc)
-        ON CONFLICT(calendar_id) DO UPDATE SET
-          title=excluded.title, color=excluded.color,
-          updated_hlc=MAX(calendars.updated_hlc, excluded.updated_hlc)`);
-      eachStaged("calendar", (raw) => {
-        const data = JSON.parse(raw);
-        upsertCalendar.run({
-          calendar_id: data.calendar_id,
-          title: data.title ?? "",
-          color: data.color ?? null,
-          created_hlc: data.created_hlc ?? 0,
-          updated_hlc: data.updated_hlc ?? 0
-        });
-      });
-      eachStaged("event", (raw) => {
-        upsertEvent.run(JSON.parse(raw));
-      });
-      db.exec("DELETE FROM temp.stage_entities");
-      const absentEvents = db.prepare(
-        `SELECT event_id FROM events WHERE event_id NOT IN (
-             SELECT entity_id FROM temp.snapshot_stream_entities WHERE stream_id = ?)`
-      ).all(this.id);
-      for (const le of absentEvents) {
-        if (hasUnresolvedConflict(db, le.event_id)) {
-          result.conflictPreserved++;
-          continue;
-        }
-        const localVersion = localVersionClock(db, le.event_id);
-        if (!dominates(snapshotClock, localVersion)) continue;
-        if (Object.keys(localVersion).length === 0) continue;
-        const winner = latestProducer(db, le.event_id);
-        insertTombstone.run({
-          entity_id: le.event_id,
-          entity_type: "event",
-          producer_device_id: winner?.device_id ?? "_absence",
-          seq: winner?.local_seq ?? 0,
-          causality_clock: JSON.stringify(merge(localVersion, snapshotClock)),
-          deleted_at_hlc: Date.now()
-        });
-        deleteEvent.run(le.event_id);
-        clearEntityVersion(db, le.event_id);
-        result.absenceTombstones++;
-      }
-      const tombPage = db.prepare(`SELECT rowid, entity_id, entity_type, producer_device_id, seq, causality_clock,
-           deleted_at_hlc FROM temp.snapshot_stream_tombstones
-         WHERE stream_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`);
-      for (let after = 0; ; ) {
-        const rows = tombPage.all(this.id, after, COMMIT_PAGE);
-        if (rows.length === 0) break;
-        for (const { rowid: _rowid, ...t } of rows) {
-          insertTombstone.run(t);
-          result.inheritedTombstones++;
-        }
-        after = rows[rows.length - 1].rowid;
-      }
-      for (const [d, raw] of Object.entries(snapshotClock)) {
-        const cutoff = cutoffs.get(d);
-        const s = cutoff === void 0 ? raw : Math.min(raw, cutoff, declaredFrontier(head.applied_upto, d));
-        const current = db.prepare("SELECT applied_through FROM applied_upto WHERE producer_device_id = ?").get(d)?.applied_through ?? 0;
-        db.prepare(`
-          INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)
-          ON CONFLICT(producer_device_id) DO UPDATE SET applied_through = excluded.applied_through`).run(
-          d,
-          Math.max(current, s)
-        );
-        db.prepare(
-          "DELETE FROM pending_changes WHERE device_id = ? AND local_seq <= ?"
-        ).run(d, Math.max(current, s));
-        db.prepare(
-          "DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq <= ?"
-        ).run(d, Math.max(current, s));
-        advances.push([d, s]);
-      }
-      for (const [d, s] of Object.entries(snapshotClock)) {
-        db.prepare(`
-          INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, ?)
-          ON CONFLICT(peer_device_id) DO UPDATE SET max_seq = MAX(max_seq, excluded.max_seq)`).run(d, s);
-      }
-    });
-    tx();
-    for (const [d, s] of advances) advanceAppliedIfContiguous(knowledge, d, s);
-    return result;
-  }
-};
-function advanceAppliedIfContiguous(k, deviceId, target) {
-  const current = k.appliedUpto[deviceId] ?? 0;
-  if (target > current) {
-    k.appliedUpto[deviceId] = target;
-    const pend = k.pending.get(deviceId);
-    if (pend) {
-      for (const s of [...pend]) {
-        if (s <= target) pend.delete(s);
-      }
-      if (pend.size === 0) k.pending.delete(deviceId);
-    }
-    if (k.skipped?.has(deviceId)) {
-      const set = k.skipped.get(deviceId);
-      for (const s of [...set]) {
-        if (s <= target) set.delete(s);
-      }
-      if (set.size === 0) k.skipped.delete(deviceId);
-    }
-  }
-}
-
-// src/sync/full_state_triggers.ts
-var GAP_ROUND_LIMIT = 2;
-var DEFAULT_MAX_INCREMENTAL_BACKLOG = 1e3;
-var MIN_MAX_INCREMENTAL_BACKLOG = 100;
-var MAX_MAX_INCREMENTAL_BACKLOG = 1e5;
-function clampMaxIncrementalBacklog(value) {
-  return Math.min(
-    MAX_MAX_INCREMENTAL_BACKLOG,
-    Math.max(MIN_MAX_INCREMENTAL_BACKLOG, value)
-  );
-}
-function computeIncrementalCost(needed, info) {
-  let total = 0;
-  for (const r of needed) {
-    const cap = info?.maxLocalSeq?.[r.device_id];
-    const hi = cap === void 0 ? r.hi : Math.min(cap, r.hi);
-    if (hi < r.lo) continue;
-    const floor = info?.retainedLo?.[r.device_id];
-    const lo = floor === void 0 ? r.lo : Math.max(floor, r.lo);
-    if (hi < lo) continue;
-    total += hi - lo + 1;
-  }
-  return total;
-}
-var TriggerStateTracker = class {
-  streaks = /* @__PURE__ */ new Map();
-  lastGapRoundAt = /* @__PURE__ */ new Map();
-  now;
-  limit;
-  constructor(options = {}) {
-    this.now = options.now ?? Date.now;
-    this.limit = options.gapRoundLimit ?? GAP_ROUND_LIMIT;
-  }
-  key(peerId, direction) {
-    return `${direction}|${peerId}`;
-  }
-  /**
-   * Record one failed (unservable) round against peer/direction; returns the
-   * new consecutive-streak length (DC-09 §3.1 pseudocode: streak += 1).
-   */
-  recordGapRound(peerId, direction = "OUTGOING") {
-    const k = this.key(peerId, direction);
-    const streak = (this.streaks.get(k) ?? 0) + 1;
-    this.streaks.set(k, streak);
-    this.lastGapRoundAt.set(k, this.now());
-    return streak;
-  }
-  /**
-   * Reset the streak after a servable outcome (DC-09 §3.1: any round with a
-   * servable outcome resets; also used at session start).
-   */
-  resetStreak(peerId, direction = "OUTGOING") {
-    const k = this.key(peerId, direction);
-    this.streaks.set(k, 0);
-    this.lastGapRoundAt.set(k, this.now());
-  }
-  /** Current consecutive unservable-round streak for peer/direction. */
-  streak(peerId, direction = "OUTGOING") {
-    return this.streaks.get(this.key(peerId, direction)) ?? 0;
-  }
-  /** Timestamp of last recorded/reset round (diagnostics; injectable clock). */
-  lastActivityAt(peerId, direction = "OUTGOING") {
-    return this.lastGapRoundAt.get(this.key(peerId, direction));
-  }
-  /** DC-09 §3.1 Trigger A gate: streak >= GAP_ROUND_LIMIT. Non-consuming. */
-  shouldOfferTriggerA(peerId, direction = "OUTGOING") {
-    return this.streak(peerId, direction) >= this.limit;
-  }
-  /** Convenience passthrough to the module-level cost estimator. */
-  computeIncrementalCost(needed, info) {
-    return computeIncrementalCost(needed, info);
-  }
-  /**
-   * DC-09 §3.3 Trigger C gate: strictly greater-than (TR-3 boundary: exactly
-   * MAX_INCREMENTAL_BACKLOG stays incremental). maxBacklog is the
-   * user-adjustable setting value, clamped into [100, 100,000].
-   */
-  shouldOfferTriggerC(cost, maxBacklog = DEFAULT_MAX_INCREMENTAL_BACKLOG) {
-    return cost > clampMaxIncrementalBacklog(maxBacklog);
-  }
-};
-function offerSessionKey(localDeviceId, remoteDeviceId, direction) {
-  return `${localDeviceId}|${remoteDeviceId}|${direction}`;
-}
-var OfferDedup = class {
-  offered = /* @__PURE__ */ new Set();
-  shouldOffer(key, trigger) {
-    if (trigger === "USER_INITIATED") return true;
-    return !this.offered.has(key);
-  }
-  markOffered(key) {
-    this.offered.add(key);
-  }
-  hasOffered(key) {
-    return this.offered.has(key);
-  }
-  /** Session end clears dedup state (§3.5); next session re-evaluates. */
-  reset() {
-    this.offered.clear();
-  }
-};
-function resolveOfferRace(myDeviceId, peerDeviceId) {
-  return myDeviceId > peerDeviceId;
-}
-
-// src/sync/sync_engine.ts
-function sigToHex(sig) {
-  return Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-var SYNC_IDLE_TIMEOUT_MS = 15e3;
-var DRAIN_POST_ACK_POLLS = 10;
-var IDLE_TICK = /* @__PURE__ */ Symbol("pkg4-idle-timeout");
-var SyncIdleTimeoutError = class extends Error {
-  constructor(phase, idleMs) {
-    super(
-      `sync session timed out waiting for peer (no message for ${idleMs}ms in ${phase})`
-    );
-    this.phase = phase;
-    this.idleMs = idleMs;
-    this.name = "SyncIdleTimeoutError";
-  }
-  phase;
-  idleMs;
-};
-function sigFromHex(hex) {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
-var PeerRevokedCutoff = class extends Error {
-  constructor() {
-    super("session ended: the peer was revoked during this session");
-    this.name = "PeerRevokedCutoff";
-  }
-};
-var PeerClosedBeforeHelloError = class extends Error {
-  constructor() {
-    super("protocol violation: expected HELLO, got closed");
-    this.name = "PeerClosedBeforeHelloError";
-  }
-};
-var helloClockAnomalyCount = 0;
-var HELD_SESSIONS_BEFORE_NOTICE = 3;
-function createSyncEngine(deps) {
-  const knowledge = deps.knowledge ?? loadKnowledgeFromDb2(deps.db);
-  revalidateQuarantine(deps.db, deps.mutateEntity, knowledge);
-  reconcileQuarantineResolutions(deps.db);
-  pruneResolvedQuarantine(deps.db);
-  const holder = { knowledge };
-  const maxBatch = deps.maxBatchRecords ?? 256;
-  const idleTimeoutMs = deps.idleTimeoutMs ?? SYNC_IDLE_TIMEOUT_MS;
-  const triggers = deps.triggers ?? new TriggerStateTracker();
-  let sessionDedup = new OfferDedup();
-  const misbehavior = deps.misbehavior ?? new PeerMisbehaviorTracker(DEFAULT_MISBEHAVIOR_CONFIG, monotonicWallClock);
-  misbehavior.onHardBlock = (p) => hardBlockProducer(deps.db, p);
-  const isHardBlocked = makeHardBlockCheck(deps.db);
-  gcZombiePending();
-  function nextMessage(transport) {
-    let pending = null;
-    return () => {
-      if (pending === null) {
-        pending = transport.receive().then(
-          (msg) => {
-            pending = null;
-            return msg;
-          },
-          (err2) => {
-            pending = null;
-            throw err2;
-          }
-        );
-      }
-      return pending;
-    };
-  }
-  async function receiveIdleBounded(getNext, phase) {
-    const pending = getNext();
-    let timer;
-    const idle = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(IDLE_TICK), idleTimeoutMs);
-    });
-    let msg;
-    try {
-      msg = await Promise.race([pending, idle]);
-    } catch (e) {
-      clearTimeout(timer);
-      throw e;
-    }
-    clearTimeout(timer);
-    if (msg === IDLE_TICK) {
-      void pending.catch(() => {
-      });
-      throw new SyncIdleTimeoutError(phase, idleTimeoutMs);
-    }
-    return msg;
-  }
-  function gcZombiePending() {
-    const res = deps.db.prepare(
-      `DELETE FROM pending_changes WHERE (device_id, local_seq) IN (
-           SELECT p.device_id, p.local_seq FROM pending_changes p
-           JOIN applied_upto a ON a.producer_device_id = p.device_id
-           WHERE p.local_seq <= a.applied_through)`
-    ).run();
-    if (res.changes === 0) return;
-    const fresh = loadKnowledgeFromDb2(deps.db);
-    holder.knowledge.pending = fresh.pending;
-  }
-  function getDeviceClockDb() {
-    const rows = deps.db.prepare("SELECT peer_device_id AS d, max_seq AS s FROM device_clock").all();
-    const clock = {};
-    for (const r of rows) clock[r.d] = r.s;
-    return clock;
-  }
-  function noteHelloClockAnomaly(peerClock, peerKey, stats) {
-    const advertised = peerClock[deps.selfDeviceId];
-    if (typeof advertised !== "number" || !Number.isFinite(advertised)) return;
-    const own = getDeviceClockDb()[deps.selfDeviceId] ?? 0;
-    if (advertised <= own) return;
-    helloClockAnomalyCount++;
-    stats.helloClockAnomaly = true;
-    console.warn(
-      `[tide][health] HELLO clock anomaly: peer session (${peerKey}) advertises device_clock[${deps.selfDeviceId}] = ${advertised} > our own ${own}. Impossible under honest operation (DC-02 \xA74.1) \u2014 indicates identity theft or a non-conformant same-id restore. Health cue only; no enforcement action taken (DC-16 v1).`
-    );
-  }
-  function mergeDeviceClock(db, clock) {
-    const upsert = db.prepare(`
-      INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, ?)
-      ON CONFLICT(peer_device_id) DO UPDATE SET
-        max_seq = MAX(max_seq, excluded.max_seq)`);
-    for (const [d, s] of Object.entries(clock)) upsert.run(d, s);
-  }
-  function seedSelfAppliedFrontier() {
-    const row = deps.db.prepare(
-      `SELECT MAX(s) AS m FROM (
-           SELECT MAX(local_seq) AS s FROM changes WHERE device_id = ?
-           UNION ALL
-           SELECT (SELECT max_seq FROM device_clock WHERE peer_device_id = ?)
-         )`
-    ).get(deps.selfDeviceId, deps.selfDeviceId);
-    const frontier = row?.m ?? 0;
-    if (!Number.isFinite(frontier) || frontier <= 0) return;
-    deps.db.prepare(
-      `INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)
-         ON CONFLICT(producer_device_id) DO UPDATE SET
-           applied_through = MAX(applied_through, excluded.applied_through)`
-    ).run(deps.selfDeviceId, frontier);
-    if ((holder.knowledge.appliedUpto[deps.selfDeviceId] ?? 0) < frontier) {
-      holder.knowledge.appliedUpto[deps.selfDeviceId] = frontier;
-    }
-  }
-  const sessionHeld = /* @__PURE__ */ new Map();
-  const heldKey = (r) => `${r.device_id}#${r.local_seq}`;
-  function noteHeldAtSessionEnd() {
-    gcHeldChanges(deps.db);
-    for (const record of sessionHeld.values()) {
-      const n = bumpHeldSessions(deps.db, record.device_id, record.local_seq);
-      if (n >= HELD_SESSIONS_BEFORE_NOTICE) {
-        recordWaitingNotice(
-          deps.db,
-          record,
-          missingPrerequisiteOrigin(deps.db, record) ?? record.device_id
-        );
-      }
-    }
-    sessionHeld.clear();
-  }
-  async function runSession(transport) {
-    sessionHeld.clear();
-    const stats = {
-      sent: 0,
-      receivedApplied: 0,
-      receivedBuffered: 0,
-      receivedDuplicate: 0,
-      receivedQuarantined: 0,
-      receivedDroppedIntake: 0
-    };
-    try {
-      return await runSessionInner(transport, stats);
-    } catch (err2) {
-      if (!(err2 instanceof PeerRevokedCutoff)) throw err2;
-      try {
-        transport.close?.();
-      } catch {
-      }
-      stats.peerRevoked = true;
-      return stats;
-    } finally {
-      dropSnapshotStream();
-      noteHeldAtSessionEnd();
-    }
-  }
-  async function runSessionInner(transport, stats) {
-    sessionDedup = new OfferDedup();
-    stashed.length = 0;
-    snapshotStreamDeclined = false;
-    seedSelfAppliedFrontier();
-    gcZombiePending();
-    const hello = {
-      v: 1,
-      type: "HELLO",
-      device_clock: getDeviceClockDb()
-    };
-    await transport.send(hello);
-    stats.sent++;
-    const peerHello = await expectType(
-      () => receiveIdleBounded(nextMessage(transport), "HELLO"),
-      "HELLO"
-    );
-    advancePeerKnowledge(peerHello.device_clock);
-    const peerKey = deps.peerDeviceId ?? derivePeerKey(peerHello.device_clock);
-    triggers.resetStreak(peerKey);
-    noteHelloClockAnomaly(peerHello.device_clock, peerKey, stats);
-    await pushRevocationQueue(transport, stats);
-    let ranges = clampRevoked(
-      neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId)
-    );
-    let gapRetries = 0;
-    let pullIterations = 0;
-    while (ranges.length > 0 && gapRetries < 2 && pullIterations < 10) {
-      pullIterations++;
-      await transport.send({ v: 1, type: "CHANGES_REQUEST", ranges });
-      stats.sent++;
-      const batch = await expectBatchOrPeerRequest(nextMessage(transport), transport, stats);
-      if (batch === null) break;
-      const notYetBefore = stats.receivedNotApplicableYet ?? 0;
-      applyBatch(batch.changes, stats);
-      const before = JSON.stringify(ranges);
-      ranges = clampRevoked(
-        batch.remaining_ranges ?? neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId)
-      );
-      if (JSON.stringify(ranges) === before && (stats.receivedNotApplicableYet ?? 0) > notYetBefore) {
-        break;
-      }
-      if (JSON.stringify(ranges) === before) {
-        gapRetries++;
-        triggers.recordGapRound(peerKey);
-      } else {
-        gapRetries = 0;
-        triggers.resetStreak(peerKey);
-      }
-    }
-    if (deps.snapshots === true && gapRetries > 0 && triggers.shouldOfferTriggerA(peerKey)) {
-      const key = offerSessionKey(deps.selfDeviceId, peerKey, "OUTGOING");
-      if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
-        sessionDedup.markOffered(key);
-        await emitFullStateOffer(transport, stats, false, "GAP_ROUNDS");
-        await driveFullStateOffer(nextMessage(transport), transport, stats, true);
-      }
-    }
-    const ack = {
-      v: 1,
-      type: "CHANGES_ACK",
-      applied_upto: snapshotAppliedUpto()
-    };
-    await transport.send(ack);
-    stats.sent++;
-    try {
-      await serveRequests(nextMessage(transport), transport, peerHello.device_clock, stats, 2, true);
-    } finally {
-      try {
-        transport.close?.();
-      } catch {
-      }
-    }
-    return stats;
-  }
-  async function serveRequests(nextMessage2, transport, peerClock, stats, quietTicks = 2, untilPeerAck = false) {
-    let quiet = 0;
-    while (quiet < quietTicks) {
-      const stashedMsg = drainStashed();
-      if (stashedMsg !== null) {
-        const ended2 = await handleBarrierMessage(
-          stashedMsg,
-          transport,
-          stats,
-          nextMessage2,
-          untilPeerAck
-        );
-        if (ended2) return;
-        quiet = 0;
-        continue;
-      }
-      const msg = untilPeerAck ? await receiveIdleBounded(() => nextMessage2(transport), "serve/barrier") : await receiveWithTimeout(() => nextMessage2(transport), 5);
-      if (msg === null) {
-        if (untilPeerAck) return;
-        quiet++;
-        continue;
-      }
-      quiet = 0;
-      const ended = await handleBarrierMessage(
-        msg,
-        transport,
-        stats,
-        nextMessage2,
-        untilPeerAck
-      );
-      if (ended) return;
-    }
-  }
-  async function handleBarrierMessage(msg, transport, stats, nextMessage2, barrierMode) {
-    switch (msg.type) {
-      case "CHANGES_REQUEST": {
-        const changes = fetchRanges(msg.ranges);
-        for (let i = 0; i < changes.length; i += maxBatch) {
-          const slice = changes.slice(i, i + maxBatch);
-          await transport.send({
-            v: 1,
-            type: "CHANGES_BATCH",
-            changes: slice
-          });
-          stats.sent++;
-        }
-        if (changes.length === 0) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: [] });
-          stats.sent++;
-        }
-        return false;
-      }
-      case "CHANGES_BATCH":
-        applyBatch(msg.changes, stats);
-        return false;
-      case "FULL_STATE_OFFER":
-        await handleIncomingOffer(msg, () => nextMessage2(transport), transport, stats);
-        return false;
-      case "FULL_STATE_SNAPSHOT":
-        applyIncomingSnapshot(msg, stats);
-        return false;
-      case "CHANGES_ACK":
-        mergeAckIntoLastKnownClock(msg.applied_upto);
-        if (barrierMode) {
-          await drainPostAck(nextMessage2, transport, stats);
-          return true;
-        }
-        return false;
-      case "HELLO":
-        advancePeerKnowledge(msg.device_clock);
-        return false;
-      case "REVOCATION_RECORDS":
-        await handleRevocationRecords(msg, transport, stats);
-        return false;
-      case "REVOCATIONS_ACK":
-        handleRevocationsAck(msg);
-        return false;
-      default:
-        return false;
-    }
-  }
-  async function drainPostAck(nextMessage2, transport, stats) {
-    for (let poll = 0; poll < DRAIN_POST_ACK_POLLS; poll++) {
-      const msg = await receiveWithTimeout(() => nextMessage2(transport), 5);
-      if (msg === null) return;
-      if (msg.type === "CHANGES_REQUEST") {
-        const changes = fetchRanges(msg.ranges);
-        for (let i = 0; i < changes.length; i += maxBatch) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: changes.slice(i, i + maxBatch) });
-          stats.sent++;
-        }
-        if (changes.length === 0) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: [] });
-          stats.sent++;
-        }
-      } else if (msg.type === "CHANGES_BATCH") {
-        applyBatch(msg.changes, stats);
-      } else if (msg.type === "CHANGES_ACK") {
-        mergeAckIntoLastKnownClock(msg.applied_upto);
-      } else if (msg.type === "HELLO") {
-        advancePeerKnowledge(msg.device_clock);
-      } else if (msg.type === "REVOCATION_RECORDS") {
-        await handleRevocationRecords(msg, transport, stats);
-      } else if (msg.type === "REVOCATIONS_ACK") {
-        handleRevocationsAck(msg);
-      } else if (msg.type === "FULL_STATE_SNAPSHOT") {
-        applyIncomingSnapshot(msg, stats);
-      } else if (msg.type === "FULL_STATE_OFFER") {
-      }
-    }
-  }
-  async function expectBatchOrPeerRequest(nextMessage2, transport, stats) {
-    const msg = await receiveIdleBounded(nextMessage2, "pull/CHANGES_BATCH");
-    if (msg !== null && msg.type !== "CHANGES_BATCH") {
-      stashed.push(msg);
-      return expectBatch(nextMessage2, transport, stats);
-    }
-    if (msg === null) return null;
-    return msg;
-  }
-  const stashed = [];
-  let snapshotStreamDeclined = false;
-  let snapshotStream;
-  function dropSnapshotStream() {
-    snapshotStream?.discard();
-    snapshotStream = void 0;
-  }
-  function drainStashed() {
-    return stashed.shift() ?? null;
-  }
-  async function expectBatch(nextMessage2, transport, stats) {
-    for (; ; ) {
-      const msg = stashed.length > 0 ? drainStashed() : await receiveIdleBounded(nextMessage2, "pull/CHANGES_BATCH");
-      if (msg === null) return null;
-      if (msg.type === "CHANGES_BATCH" && msg.v === 1) return msg;
-      if (msg.type === "CHANGES_REQUEST") {
-        const changes = fetchRanges(msg.ranges);
-        for (const sliceStart of chunk(changes, maxBatch)) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: sliceStart });
-        }
-        if (changes.length === 0) {
-          await transport.send({ v: 1, type: "CHANGES_BATCH", changes: [] });
-        }
-      } else if (msg.type === "HELLO") {
-        advancePeerKnowledge(msg.device_clock);
-      } else if (msg.type === "CHANGES_ACK") {
-        mergeAckIntoLastKnownClock(msg.applied_upto);
-      } else if (msg.type === "FULL_STATE_OFFER") {
-        await handleIncomingOffer(msg, nextMessage2, transport, stats);
-      } else if (msg.type === "FULL_STATE_SNAPSHOT") {
-        applyIncomingSnapshot(msg, stats);
-      } else if (msg.type === "REVOCATION_RECORDS") {
-        await handleRevocationRecords(msg, transport, stats);
-      } else if (msg.type === "REVOCATIONS_ACK") {
-        handleRevocationsAck(msg);
-      }
-    }
-  }
-  function revocations() {
-    return deps.revocations;
-  }
-  async function pushRevocationQueue(transport, stats) {
-    const ch = revocations();
-    if (ch === void 0) return;
-    const peer = deps.peerDeviceId ?? "unknown";
-    const queued = ch.queueFor(peer);
-    if (queued.length === 0) return;
-    await transport.send({
-      v: 1,
-      type: "REVOCATION_RECORDS",
-      records: queued.map((s) => ({
-        record: s.record,
-        signature_hex: sigToHex(s.signature)
-      }))
-    });
-    stats.sent++;
-  }
-  async function handleRevocationRecords(msg, transport, stats) {
-    const ch = revocations();
-    if (ch === void 0) return;
-    const peer = deps.peerDeviceId ?? "unknown";
-    let namesPeer = false;
-    for (const wire of Array.isArray(msg.records) ? msg.records : []) {
-      if (wire === null || typeof wire !== "object" || typeof wire.signature_hex !== "string") {
-        continue;
-      }
-      const accepted = await ch.acceptInbound(
-        { record: wire.record, signature: sigFromHex(wire.signature_hex) },
-        peer
-      );
-      if (accepted && deps.peerDeviceId !== void 0 && wire.record?.revoked_device_id === deps.peerDeviceId) {
-        namesPeer = true;
-      }
-    }
-    if (namesPeer) throw new PeerRevokedCutoff();
-    await transport.send({
-      v: 1,
-      type: "REVOCATIONS_ACK",
-      accepted: ch.acceptedTriples()
-    });
-    stats.sent++;
-  }
-  function handleRevocationsAck(msg) {
-    const ch = revocations();
-    if (ch === void 0) return;
-    ch.recordAck(deps.peerDeviceId ?? "unknown", msg.accepted);
-  }
-  async function emitFullStateOffer(transport, stats, userInitiated = false, reason) {
-    await transport.send({
-      v: 1,
-      type: "FULL_STATE_OFFER",
-      snapshot_clock: getDeviceClockDb(),
-      applied_upto: readAppliedUpto(deps.db),
-      // DC-08 Appendix B
-      sender_device_id: deps.selfDeviceId,
-      ...userInitiated ? { user_initiated: true } : {},
-      ...reason ? { reason } : {}
-    });
-    stats.sent++;
-  }
-  async function streamFullStateSnapshot(transport, stats) {
-    assertPeerNotRevoked();
-    const chunks = [];
-    buildSnapshot(deps.db, (s) => chunks.push(s));
-    if (chunks.length === 0) {
-      chunks.push({
-        snapshot_clock: getDeviceClockDb(),
-        applied_upto: readAppliedUpto(deps.db),
-        entities: [],
-        tombstones: []
-      });
-    }
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkMsg = chunks[i];
-      await transport.send({
-        v: 1,
-        type: "FULL_STATE_SNAPSHOT",
-        snapshot_clock: chunkMsg.snapshot_clock,
-        applied_upto: chunkMsg.applied_upto,
-        // DC-08 Appendix B
-        entities: chunkMsg.entities,
-        tombstones: chunkMsg.tombstones,
-        final: i === chunks.length - 1
-      });
-      stats.sent++;
-    }
-  }
-  function applyIncomingSnapshot(msg, stats) {
-    assertPeerNotRevoked();
-    if (deps.snapshots !== true) {
-      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      console.warn("[tide][sync] full-state snapshot message dropped: snapshots are off in this version");
-      return;
-    }
-    if (snapshotStreamDeclined) {
-      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      if (msg.final) snapshotStreamDeclined = false;
-      return;
-    }
-    snapshotStream ??= new SnapshotStream(deps.db);
-    const outcome = snapshotStream.add({
-      snapshot_clock: msg.snapshot_clock,
-      applied_upto: msg.applied_upto,
-      entities: msg.entities,
-      tombstones: msg.tombstones ?? []
-    });
-    if (outcome !== "staged") {
-      snapshotStream = void 0;
-      if (outcome === "declined") {
-        stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      }
-      snapshotStreamDeclined = msg.final !== true;
-      return;
-    }
-    if (msg.final !== true) return;
-    const stream = snapshotStream;
-    snapshotStream = void 0;
-    const result = stream.commit(holder.knowledge);
-    stats.receivedApplied += result.appliedEntities;
-    stats.snapshotDeletions = (stats.snapshotDeletions ?? 0) + result.absenceTombstones + result.inheritedTombstones;
-  }
-  async function acceptOffer(offer, getNext, transport, stats) {
-    if (refusesDeclaredFrontier(offer.applied_upto, heldCutoffs(deps.db))) {
-      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      return;
-    }
-    await transport.send({
-      v: 1,
-      type: "FULL_STATE_ACCEPT",
-      offer_snapshot_clock_digest: JSON.stringify(offer.snapshot_clock)
-    });
-    stats.sent++;
-    await receiveAndApplySnapshots(getNext, stats);
-  }
-  async function receiveAndApplySnapshots(getNext, stats) {
-    for (let poll = 0; poll < 20; poll++) {
-      const msg = await receiveWithTimeout(getNext, 5);
-      if (msg === null) return;
-      if (msg.type === "FULL_STATE_SNAPSHOT") {
-        applyIncomingSnapshot(msg, stats);
-        if (msg.final) return;
-        continue;
-      }
-      stashed.push(msg);
-    }
-  }
-  async function driveFullStateOffer(getNext, transport, stats, ourOfferGapTriggered = false) {
-    for (let poll = 0; poll < 10; poll++) {
-      const msg = await receiveWithTimeout(getNext, 5);
-      if (msg === null) return;
-      if (msg.type === "FULL_STATE_ACCEPT") {
-        await streamFullStateSnapshot(transport, stats);
-        return;
-      }
-      if (msg.type === "FULL_STATE_OFFER") {
-        if (ourOfferGapTriggered) {
-          await acceptOffer(msg, getNext, transport, stats);
-          return;
-        }
-        if (resolveOfferRace(deps.selfDeviceId, msg.sender_device_id ?? "")) {
-          continue;
-        }
-        await acceptOffer(msg, getNext, transport, stats);
-        return;
-      }
-      stashed.push(msg);
-    }
-  }
-  async function handleIncomingOffer(offer, getNext, transport, stats) {
-    if (deps.snapshots !== true) {
-      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      return;
-    }
-    if (offer.reason === "GAP_ROUNDS") {
-      const key = offerSessionKey(deps.selfDeviceId, offer.sender_device_id ?? "", "OUTGOING");
-      if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
-        sessionDedup.markOffered(key);
-        await emitFullStateOffer(transport, stats);
-        await driveFullStateOffer(getNext, transport, stats);
-        return;
-      }
-    }
-    const sender = offer.sender_device_id;
-    if (sender !== void 0 && resolveOfferRace(deps.selfDeviceId, sender)) {
-      sessionDedup.markOffered(
-        offerSessionKey(deps.selfDeviceId, sender, "OUTGOING")
-      );
-      await emitFullStateOffer(transport, stats);
-      await driveFullStateOffer(getNext, transport, stats);
-      return;
-    }
-    await acceptOffer(offer, getNext, transport, stats);
-  }
-  function chunk(arr, size) {
-    const out = [];
-    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-    return out;
-  }
-  async function receiveWithTimeout(nextMessage2, maxPolls) {
-    for (let i = 0; i < maxPolls; i++) {
-      const msg = await Promise.race([
-        nextMessage2(),
-        new Promise(
-          (resolve) => setTimeout(() => resolve("timeout"), 2)
-        )
-      ]);
-      if (msg !== "timeout") return msg;
-    }
-    return null;
-  }
-  function currentCutoffs() {
-    return deps.revocations?.revokedCutoffs?.() ?? /* @__PURE__ */ new Map();
-  }
-  function clampRevoked(ranges) {
-    const cutoffs = currentCutoffs();
-    if (cutoffs.size === 0) return ranges;
-    const out = [];
-    for (const r of ranges) {
-      const c = cutoffs.get(r.device_id);
-      if (c === void 0) {
-        out.push(r);
-        continue;
-      }
-      const hi = Math.min(r.hi, c);
-      if (r.lo <= hi) out.push({ device_id: r.device_id, lo: r.lo, hi });
-    }
-    return out;
-  }
-  function assertPeerNotRevoked(cutoffs = currentCutoffs()) {
-    if (deps.peerDeviceId !== void 0 && cutoffs.has(deps.peerDeviceId)) {
-      throw new PeerRevokedCutoff();
-    }
-  }
-  function applyBatch(changes, stats) {
-    const cutoffs = currentCutoffs();
-    assertPeerNotRevoked(cutoffs);
-    for (const raw of changes) {
-      const rawDevice = raw?.device_id;
-      const producer = typeof rawDevice === "string" && rawDevice.length > 0 ? rawDevice : deps.peerDeviceId ?? "unknown";
-      if (isHardBlocked(producer)) continue;
-      const revokedCutoff = cutoffs.get(producer);
-      if (revokedCutoff !== void 0) {
-        const seq = raw?.local_seq;
-        if (typeof seq === "number" && Number.isInteger(seq) && seq > revokedCutoff) {
-          stats.receivedRejectedRevoked = (stats.receivedRejectedRevoked ?? 0) + 1;
-          continue;
-        }
-      }
-      if (misbehavior.isIntakeDropped(producer)) {
-        misbehavior.recordDropped(producer);
-        stats.receivedDroppedIntake++;
-        continue;
-      }
-      const rawProducer = raw?.device_id;
-      const rawSeq = raw?.local_seq;
-      if (typeof rawProducer === "string" && rawProducer.length > 0 && typeof rawSeq === "number" && Number.isInteger(rawSeq) && rawSeq > 0 && isSeqSkipped(deps.db, rawProducer, rawSeq)) {
-        const cc = raw.causality_clock;
-        if (typeof cc === "object" && cc !== null && !Array.isArray(cc) && Object.values(cc).every(
-          (v) => typeof v === "number" && Number.isInteger(v) && v >= 0
-        )) {
-          mergeDeviceClock(deps.db, cc);
-        }
-        stats.receivedDuplicate++;
-        misbehavior.recordOk(producer);
-        continue;
-      }
-      let record;
-      try {
-        record = validateChangeRecord(raw);
-      } catch (e) {
-        quarantineRecord(deps.db, {
-          reason: INVALID_RECORD_REASON_PREFIX + (e instanceof Error ? e.message.slice(0, 120) : String(e).slice(0, 120)),
-          senderDeviceId: deps.selfDeviceId,
-          rawRecord: raw
-        });
-        const skippedProducer = raw?.device_id;
-        const seq = raw?.local_seq;
-        if (typeof skippedProducer === "string" && skippedProducer.length > 0 && typeof seq === "number" && Number.isInteger(seq) && seq > 0) {
-          markSeqSkipped(deps.db, skippedProducer, seq);
-          if (!holder.knowledge.skipped) holder.knowledge.skipped = /* @__PURE__ */ new Map();
-          let set = holder.knowledge.skipped.get(skippedProducer);
-          if (!set) {
-            set = /* @__PURE__ */ new Set();
-            holder.knowledge.skipped.set(skippedProducer, set);
-          }
-          set.add(seq);
-        }
-        stats.receivedQuarantined++;
-        misbehavior.recordInvalid(producer);
-        appendInvalidTally(deps.db, producer);
-        continue;
-      }
-      const outcome = applyRemoteChangeDetailed(
-        deps.db,
-        record,
-        holder.knowledge,
-        deps.mutateEntity
-      );
-      if (outcome === "applied" || outcome === "target_gone" || outcome === "quarantined") {
-        sessionHeld.delete(heldKey(record));
-      }
-      if (outcome === "applied") stats.receivedApplied++;
-      else if (outcome === "buffered") stats.receivedBuffered++;
-      else if (outcome === "quarantined") {
-        stats.receivedQuarantined++;
-        console.warn(
-          `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id}) quarantined: a change it depends on was quarantined here`
-        );
-      } else if (outcome === "target_gone") {
-        stats.receivedTargetGone = (stats.receivedTargetGone ?? 0) + 1;
-        console.warn(
-          `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id} ${record.field_path}) counted as done: its target no longer exists here`
-        );
-      } else if (outcome === "duplicate_different_content") {
-        stats.receivedDuplicate++;
-        stats.receivedDuplicateDifferentContent = (stats.receivedDuplicateDifferentContent ?? 0) + 1;
-        console.warn(
-          `[tide][sync] WARNING: change ${record.device_id}#${record.local_seq} arrived again with DIFFERENT content than the stored copy; stored copy kept, incoming copy recorded in the quarantine list`
-        );
-      } else if (outcome === "not_applicable") {
-        stats.receivedNotApplicableYet = (stats.receivedNotApplicableYet ?? 0) + 1;
-        sessionHeld.set(heldKey(record), record);
-        console.warn(
-          `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id} ${record.field_path}) not applicable yet: a change it depends on has not arrived; read position held`
-        );
-      } else stats.receivedDuplicate++;
-      misbehavior.recordOk(producer);
-    }
-  }
-  function fetchRanges(ranges) {
-    assertPeerNotRevoked();
-    const out = [];
-    const stmt = deps.db.prepare(`
-      SELECT change_id, device_id, local_seq, entity_id, entity_type,
-             field_path, operation, payload, hlc_timestamp, causality_clock,
-             schema_version
-      FROM changes WHERE device_id = ? AND local_seq >= ? AND local_seq <= ?
-      ORDER BY local_seq`);
-    for (const r of ranges) {
-      const rows = stmt.all(r.device_id, r.lo, r.hi);
-      for (const row of rows) {
-        out.push({
-          ...row,
-          payload: JSON.parse(row.payload),
-          causality_clock: JSON.parse(row.causality_clock)
-        });
-      }
-    }
-    return out;
-  }
-  function advancePeerKnowledge(peerClock) {
-    advanceByMerge(holder.knowledge.peerAdvertised ?? (holder.knowledge.peerAdvertised = {}), peerClock);
-  }
-  function mergeAckIntoLastKnownClock(applied) {
-    advanceByMerge(
-      holder.knowledge.peerAdvertised ?? (holder.knowledge.peerAdvertised = {}),
-      applied
-    );
-  }
-  function snapshotAppliedUpto() {
-    const rows = deps.db.prepare("SELECT producer_device_id AS d, applied_through AS a FROM applied_upto").all();
-    const out = {};
-    for (const r of rows) out[r.d] = r.a;
-    return out;
-  }
-  return { runSession };
-}
-async function expectType(nextMessage, type) {
-  const msg = await nextMessage();
-  if (msg === null && type === "HELLO") throw new PeerClosedBeforeHelloError();
-  if (msg === null || msg.type !== type || msg.v !== 1) {
-    throw new Error(`protocol violation: expected ${type}, got ${msg?.type ?? "closed"}`);
-  }
-  return msg;
-}
-function loadKnowledgeFromDb2(db) {
-  const k = emptyKnowledge();
-  k.skipped = /* @__PURE__ */ new Map();
-  const upto = db.prepare(
-    "SELECT producer_device_id AS d, applied_through AS a FROM applied_upto"
-  ).all();
-  for (const r of upto) k.appliedUpto[r.d] = r.a;
-  const pend = db.prepare("SELECT device_id AS d, local_seq AS s FROM pending_changes").all();
-  for (const r of pend) {
-    let set = k.pending.get(r.d);
-    if (!set) {
-      set = /* @__PURE__ */ new Set();
-      k.pending.set(r.d, set);
-    }
-    set.add(r.s);
-  }
-  const skipped = db.prepare(
-    "SELECT producer_device_id AS d, local_seq AS s FROM skipped_seqs"
-  ).all();
-  for (const r of skipped) {
-    let set = k.skipped.get(r.d);
-    if (!set) {
-      set = /* @__PURE__ */ new Set();
-      k.skipped.set(r.d, set);
-    }
-    set.add(r.s);
-  }
-  return k;
-}
-function revalidateOneQuarantineRaw(db, rawRecord, mutate, knowledge, reason) {
-  let record;
-  try {
-    record = validateChangeRecord(JSON.parse(rawRecord));
-  } catch {
-    return { outcome: "invalid" };
-  }
-  if (reason === DEPENDS_ON_QUARANTINED_REASON && appliedFrontierOf(db, record.device_id) >= record.local_seq) {
-    const r = reapplyQuarantinedInPlace(db, record, mutate);
-    if (r === "applied") return { outcome: "applied" };
-    if (r === "duplicate") return { outcome: "duplicate" };
-    return { outcome: "failed" };
-  }
-  try {
-    let outcome;
-    db.transaction(() => {
-      db.prepare(
-        "DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq = ?"
-      ).run(record.device_id, record.local_seq);
-      const k = knowledge ?? loadKnowledgeFromDb2(db);
-      const res = applyRemoteChangeDetailed(db, record, k, mutate);
-      outcome = res;
-    })();
-    if (outcome === "applied" || outcome === "target_gone") {
-      return { outcome: "applied" };
-    }
-    if (outcome === "buffered") return { outcome: "buffered" };
-    if (outcome === "not_applicable" || outcome === "quarantined") {
-      if (reason !== WAITING_ON_CHANGE_REASON) {
-        markSeqSkipped(db, record.device_id, record.local_seq);
-      }
-      return { outcome: "failed" };
-    }
-    return { outcome: "duplicate" };
-  } catch {
-    markSeqSkipped(db, record.device_id, record.local_seq);
-    return { outcome: "failed" };
-  }
-}
-function retryQuarantineRecord(db, quarantineId, mutate) {
-  const row = db.prepare(
-    "SELECT raw_record, resolved_at_hlc, quarantine_reason FROM quarantine WHERE quarantine_id = ?"
-  ).get(quarantineId);
-  if (!row) return { outcome: "not_found", resolved: false };
-  if (row.resolved_at_hlc !== null) {
-    return { outcome: "already_resolved", resolved: false };
-  }
-  if (row.quarantine_reason === DUPLICATE_DIFFERENT_CONTENT_REASON) {
-    return { outcome: "failed", resolved: false };
-  }
-  const res = revalidateOneQuarantineRaw(
-    db,
-    row.raw_record,
-    mutate,
-    void 0,
-    row.quarantine_reason
-  );
-  if (res.outcome === "invalid" || res.outcome === "failed") {
-    return { outcome: res.outcome, resolved: false };
-  }
-  const resolved = markQuarantineResolved(db, quarantineId, "retried_by_user");
-  return { outcome: res.outcome, resolved };
-}
-var INVALID_RECORD_REASON_PREFIX = "invalid_change_record:";
-function revalidateQuarantine(db, mutate, knowledge) {
-  const rows = db.prepare(
-    `SELECT raw_record, quarantine_reason FROM quarantine
-       WHERE resolved_at_hlc IS NULL
-         AND (quarantine_reason = ? OR substr(quarantine_reason, 1, ?) = ?)
-       ORDER BY quarantine_id`
-  ).all(
-    DEPENDS_ON_QUARANTINED_REASON,
-    INVALID_RECORD_REASON_PREFIX.length,
-    INVALID_RECORD_REASON_PREFIX
-  );
-  const result = {
-    examined: 0,
-    revalidated: 0,
-    stillInvalid: 0
-  };
-  for (const row of rows) {
-    result.examined++;
-    const res = revalidateOneQuarantineRaw(
-      db,
-      row.raw_record,
-      mutate,
-      knowledge,
-      row.quarantine_reason
-    );
-    if (res.outcome === "applied") result.revalidated++;
-    else if (res.outcome === "invalid" || res.outcome === "failed") {
-      result.stillInvalid++;
-    }
-  }
-  return result;
-}
-function derivePeerKey(clock) {
-  const producers = Object.keys(clock).sort();
-  return producers.length > 0 ? producers.join(",") : "unknown";
 }
 
 // src/persistence/bridges/reminder_apply.ts
@@ -11834,6 +12271,19 @@ var SyncManager = class {
    */
   async runEngineSession(session, expectedDeviceId, inbound = false) {
     const remoteKeyBuf = Buffer.from(session.raw.remoteStaticKey());
+    let resetOnFailure = false;
+    let closed = false;
+    const closeOnFailure = (err2) => {
+      if (closed) return;
+      closed = true;
+      if (resetOnFailure && !(err2 instanceof PeerClosedBeforeHelloError)) {
+        session.reset();
+      } else if (!resetOnFailure) {
+        session.refuse();
+      } else {
+        session.done();
+      }
+    };
     try {
       const trustedRemoteId = this.gateRemoteKey(remoteKeyBuf);
       if (expectedDeviceId !== void 0) {
@@ -11850,6 +12300,7 @@ var SyncManager = class {
           );
         }
       }
+      resetOnFailure = true;
       const revocations = makeDbRevocationChannel(this.core.db, {
         selfDeviceId: this.identity.deviceId,
         selfPublicKey: this.identity.publicKey,
@@ -11870,34 +12321,41 @@ var SyncManager = class {
       let stats;
       this.trackSession(trustedRemoteId, session);
       try {
-        stats = await engine.runSession(session.transport);
-        this.refusedBy.delete(trustedRemoteId);
-      } catch (err2) {
-        if (err2 instanceof PeerClosedBeforeHelloError && !inbound) {
-          this.refusedBy.add(trustedRemoteId);
+        try {
+          stats = await engine.runSession(session.transport);
+          this.refusedBy.delete(trustedRemoteId);
+        } catch (err2) {
+          if (err2 instanceof PeerClosedBeforeHelloError && !inbound) {
+            this.refusedBy.add(trustedRemoteId);
+          }
+          throw err2;
         }
-        throw err2;
+        if (session.dialEndpoint !== void 0 && !stats.peerRevoked) {
+          recordPeerEndpoint(
+            this.core.db,
+            trustedRemoteId,
+            session.dialEndpoint.host,
+            session.dialEndpoint.port,
+            Date.now()
+          );
+        }
+        notifyDataChanged(stats, this.onDataChanged);
+        closed = true;
+        try {
+          await session.finish();
+        } catch (err2) {
+          session.reset();
+          throw err2;
+        }
       } finally {
         this.untrackSession(trustedRemoteId, session);
-        session.done();
       }
-      const remoteDeviceId = trustedRemoteId;
-      if (session.dialEndpoint !== void 0 && !stats.peerRevoked) {
-        recordPeerEndpoint(
-          this.core.db,
-          remoteDeviceId,
-          session.dialEndpoint.host,
-          session.dialEndpoint.port,
-          Date.now()
-        );
-      }
-      notifyDataChanged(stats, this.onDataChanged);
       return {
         ...stats,
-        remote_device_id: remoteDeviceId
+        remote_device_id: trustedRemoteId
       };
     } catch (err2) {
-      session.done();
+      closeOnFailure(err2);
       throw err2;
     }
   }
@@ -12447,10 +12905,15 @@ async function dialCandidates(sync, deviceId, candidates) {
         timeoutMsg
       );
     } catch (err2) {
+      const timedOut = err2 instanceof Error && err2.message === timeoutMsg;
       attempts.push({
         host,
         port,
-        outcome: err2 instanceof Error && err2.message === timeoutMsg ? "connect_timeout" : "connect_failed"
+        outcome: timedOut ? "connect_timeout" : "connect_failed",
+        // TD-064 port: the plain-wording reason of a failed connect/handshake
+        // (generic failure or "incompatible version", DC-08 App. C.8) must
+        // reach the user; TD-111's attempt list had dropped it.
+        ...!timedOut && err2 instanceof Error ? { detail: err2.message } : {}
       });
       continue;
     }

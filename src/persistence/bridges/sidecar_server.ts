@@ -433,6 +433,25 @@ export class SyncManager {
     remote_device_id: string;
   }> {
     const remoteKeyBuf = Buffer.from(session.raw.remoteStaticKey());
+    // DC-08 Appendix C.6: once the deliberate-refusal checks below have
+    // passed, a failure ends the connection with a reset (the peer reports
+    // FAILED); refusals keep the clean FIN. Any thrown value counts as a
+    // failure, including `throw undefined`.
+    let resetOnFailure = false;
+    let closed = false;
+    const closeOnFailure = (err: unknown): void => {
+      if (closed) return; // the first close decides (FIN or reset)
+      closed = true;
+      if (resetOnFailure && !(err instanceof PeerClosedBeforeHelloError)) {
+        session.reset();
+      } else if (!resetOnFailure) {
+        // A refusal (trust gate, identity checks): FIN, stop reading, and
+        // close the socket fully once the FIN has left (TD-068).
+        session.refuse();
+      } else {
+        session.done();
+      }
+    };
     try {
       // DC-05 §3.3 / DC-27 §4.5 gate, on EVERY path (inbound, Sync now,
       // scheduler): resolve the handshake key over ALL peers rows (trusted
@@ -466,6 +485,7 @@ export class SyncManager {
           );
         }
       }
+      resetOnFailure = true;
       const revocations = makeDbRevocationChannel(this.core.db, {
         selfDeviceId: this.identity.deviceId,
         selfPublicKey: this.identity.publicKey,
@@ -486,52 +506,63 @@ export class SyncManager {
       let stats;
       this.trackSession(trustedRemoteId, session);
       try {
-        stats = await engine.runSession(session.transport);
-        this.refusedBy.delete(trustedRemoteId);
-      } catch (err) {
-        // DC-27 V8/P6: closed after a completed handshake, before HELLO.
-        // Only a session WE dialed means "they refused us"; an inbound
-        // dialer that hangs up early refused nothing.
-        if (err instanceof PeerClosedBeforeHelloError && !inbound) {
-          this.refusedBy.add(trustedRemoteId);
+        try {
+          stats = await engine.runSession(session.transport);
+          this.refusedBy.delete(trustedRemoteId);
+        } catch (err) {
+          // DC-27 V8/P6: closed after a completed handshake, before HELLO.
+          // Only a session WE dialed means "they refused us"; an inbound
+          // dialer that hangs up early refused nothing.
+          if (err instanceof PeerClosedBeforeHelloError && !inbound) {
+            this.refusedBy.add(trustedRemoteId);
+          }
+          throw err;
         }
-        throw err;
+        // Appendix C.6 (TD-064 review 5a): local bookkeeping runs BEFORE the
+        // connection closes, so a local error here still resets and both
+        // peers report the session as failed (after the FIN the peer has
+        // already counted it as a success).
+        //
+        // DC-21 D6: record the endpoint only AFTER a successful authenticated
+        // session with a KNOWN expected peer (scheduler path). Inbound sessions
+        // (no expectedDeviceId) resolve identity from the trust store by key.
+        if (session.dialEndpoint !== undefined && !stats.peerRevoked) {
+          recordPeerEndpoint(
+            this.core.db,
+            trustedRemoteId,
+            session.dialEndpoint.host,
+            session.dialEndpoint.port,
+            Date.now(),
+          );
+        }
+        // DC-26 §3.1: one notice per session that changed local data. All
+        // three session paths (inbound, scheduler, Sync now) end here, and
+        // every apply transaction has committed by now. A conflict outcome
+        // counts as applied (applyRemoteChange), so new conflicts notify too.
+        notifyDataChanged(stats, this.onDataChanged);
+        // Appendix C.6 (TD-064 review blocker): FIN only after every queued
+        // frame has left. A failed drain is a failed session: reset.
+        closed = true;
+        try {
+          await session.finish();
+        } catch (err) {
+          session.reset();
+          throw err;
+        }
       } finally {
-        this.untrackSession(trustedRemoteId, session);
         // Pkg4 (QA M-3/BND-08): the socket must never dangle on a failed
-        // session — a timed-out/stalled peer previously left this side's
-        // connection open forever (session.done() was only reached on the
-        // success path). done() is idempotent-safe on a dead socket (end()
-        // on a destroyed socket is a no-op).
-        session.done();
+        // session; the outer catch closes it (reset or FIN) on every throw.
+        this.untrackSession(trustedRemoteId, session);
       }
-      // DC-21 D6: record the endpoint only AFTER a successful authenticated
-      // session with a KNOWN expected peer (scheduler path). Inbound sessions
-      // (no expectedDeviceId) resolve identity from the trust store by key.
-      const remoteDeviceId = trustedRemoteId;
-      if (session.dialEndpoint !== undefined && !stats.peerRevoked) {
-        recordPeerEndpoint(
-          this.core.db,
-          remoteDeviceId,
-          session.dialEndpoint.host,
-          session.dialEndpoint.port,
-          Date.now(),
-        );
-      }
-      // DC-26 §3.1: one notice per session that changed local data. All
-      // three session paths (inbound, scheduler, Sync now) end here, and
-      // every apply transaction has committed by now. A conflict outcome
-      // counts as applied (applyRemoteChange), so new conflicts notify too.
-      notifyDataChanged(stats, this.onDataChanged);
       return {
         ...stats,
-        remote_device_id: remoteDeviceId,
+        remote_device_id: trustedRemoteId,
       };
     } catch (err) {
       // pkg10 F3: session.done() is idempotent-safe — always run it when the
       // pre-exchange identity check or anything else throws before the
       // inner finally was reached. Re-throw to preserve the loud failure.
-      session.done();
+      closeOnFailure(err);
       throw err;
     }
   }
@@ -1321,13 +1352,15 @@ export async function dialCandidates(
         timeoutMsg,
       );
     } catch (err) {
+      const timedOut = err instanceof Error && err.message === timeoutMsg;
       attempts.push({
         host,
         port,
-        outcome:
-          err instanceof Error && err.message === timeoutMsg
-            ? "connect_timeout"
-            : "connect_failed",
+        outcome: timedOut ? "connect_timeout" : "connect_failed",
+        // TD-064 port: the plain-wording reason of a failed connect/handshake
+        // (generic failure or "incompatible version", DC-08 App. C.8) must
+        // reach the user; TD-111's attempt list had dropped it.
+        ...(!timedOut && err instanceof Error ? { detail: err.message } : {}),
       });
       continue;
     }

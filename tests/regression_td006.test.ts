@@ -2,6 +2,7 @@
 // minimal Paired Devices surface. Deterministic: injectable clocks in the
 // tracker, fixed ids/seqs, no sleeps (transport polls resolve on queue
 // emptiness like tests/regression_td001.test.ts).
+import { runScripted } from "./session_helpers.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { EndpointCache } from "../src/network/endpoint_bridge.ts";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -154,7 +155,7 @@ async function pullSession(
     async send() {},
     receive: () => poll(inbox),
   };
-  return makeEngine(database, tracker).runSession(transport);
+  return runScripted(makeEngine(database, tracker), transport);
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +427,7 @@ describe("TD-006 engine integration", () => {
       },
       receive: () => poll(inbox),
     };
-    await makeEngine(db, tracker).runSession(transport);
+    await runScripted(makeEngine(db, tracker), transport);
     expect(
       sent.some((m) => m.type === "CHANGES_BATCH"),
     ).toBe(true);

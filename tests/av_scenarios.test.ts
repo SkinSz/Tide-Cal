@@ -6,6 +6,7 @@
 // checkpoint, which WAL semantics make equivalent to crash-recovery — the
 // QA-2 campaign established this equivalence on the real sidecar).
 // Ports: none (in-process carriers). No production edits.
+import { runScripted } from "./session_helpers.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -303,7 +304,7 @@ describe("S2: DC-16 flood/throttle (injected short windows)", () => {
       changes: invalidPayloads as never,
     };
     const t = fakeTransport([helloFrom(a.identity.deviceId), floodBatch, "EOF"]);
-    const stats = await b.engine.runSession(t);
+    const stats = await runScripted(b.engine, t);
     record("S2a-flood", {
       total,
       receivedQuarantined: stats.receivedQuarantined,
@@ -324,7 +325,7 @@ describe("S2: DC-16 flood/throttle (injected short windows)", () => {
     // clock reset means the idle timer only starts after the batch arrives.
     const batch = batchOf(a);
     const t = fakeTransport([helloFrom(a.identity.deviceId), batch, "EOF"]);
-    const stats = await b.engine.runSession(t);
+    const stats = await runScripted(b.engine, t);
     expect(stats.receivedApplied).toBeGreaterThanOrEqual(1);
   }, 15000);
 });
@@ -361,7 +362,7 @@ describe("S3: combined-fault compositions", () => {
       ],
     };
     const t1 = fakeTransport([helloFrom(a.identity.deviceId), hostile, "EOF"]);
-    await b.engine.runSession(t1);
+    await runScripted(b.engine, t1);
     expect(quarantineCount(b.db)).toBeGreaterThanOrEqual(1);
 
     // Concurrent conflicting edit on A while B holds the quarantine row.

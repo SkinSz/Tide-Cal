@@ -2164,6 +2164,20 @@ mod dc28_device_name_config_tests {
         );
     }
 
+    /// TD-064 / completion rule T9: the per-device results of a manual Sync now
+    /// (including the "No address known ..." entries, which are log-only today)
+    /// reach the window as an event, so the UI can show one line per device.
+    /// Source-level seam test; the content of the lines is tested in
+    /// tests/td064_sync_lines.test.ts.
+    #[test]
+    fn td064_manual_sync_results_reach_the_window() {
+        let src = include_str!("lib.rs");
+        assert!(
+            src.contains("\"tide://sync-results\""),
+            "manual Sync now must emit its per-device results as the event tide://sync-results"
+        );
+    }
+
     /// TD-111: manual sync_now goes through the call without a shell timer.
     #[test]
     fn td111_manual_sync_now_uses_the_unbounded_call() {
