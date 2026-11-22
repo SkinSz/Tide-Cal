@@ -62,7 +62,6 @@ export interface LastSync {
   peer: string;
 }
 
-export const BATCH_RECORDS = 256; // records per batch for ~800-byte events (observed on the parked code)
 
 const DESC = "x".repeat(600);
 export async function addEvents(a: RealSidecar, n: number, tag = "E"): Promise<void> {
@@ -168,7 +167,7 @@ export async function trySync(dialer: RealSidecar, peer: RealSidecar, port?: num
 
 export class Route {
   port = 0;
-  private mode: { kind: "pass" } | { kind: "cut"; n: number } | { kind: "hold" } = { kind: "pass" };
+  private mode: { kind: "pass" } | { kind: "cut"; n: number } | { kind: "cutBeforeEnd" } | { kind: "resetAfterEnd" } | { kind: "hold" } = { kind: "pass" };
   private onHeld: () => void = () => {};
   private releaseFns: Array<() => void> = [];
   held: Promise<void> = Promise.resolve();
@@ -188,6 +187,23 @@ export class Route {
   }
 
   /**
+   * Forward everything of an answer except its CHANGES_END: once a batch frame (> 8 KiB) has passed,
+   * the first small frame (< 600 bytes, the CHANGES_END; a batch's last fragment is larger in the
+   * tests that use this) is not forwarded; B gets a clean FIN and A is dropped.
+   */
+  /**
+   * Forward the whole answer INCLUDING its CHANGES_END, then (after the answer falls silent) reset B's
+   * connection (RST, not FIN): the pull is decided on B when the connection fails.
+   */
+  resetAfterEnd(): void {
+    this.mode = { kind: "resetAfterEnd" };
+  }
+
+  cutBeforeEnd(): void {
+    this.mode = { kind: "cutBeforeEnd" };
+  }
+
+  /**
    * For the NEXT connection: hold everything the dialer sends once the listener's HELLO (its second
    * frame: handshake message 2, then HELLO) has passed, until release(). The test uses the pause to
    * change the listener's stored history AFTER it announced what it can serve.
@@ -204,6 +220,8 @@ export class Route {
     let buf = Buffer.alloc(0);
     let ends = 0;
     let frames = 0;
+    let sawBig = false;
+    let quiet: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     let hold = false;
     let released = false;
@@ -224,9 +242,32 @@ export class Route {
       while (buf.length >= 4) {
         const l = buf.readUInt32BE(0);
         if (buf.length < 4 + l) break;
+        if (mode.kind === "cutBeforeEnd") {
+          if (l > 8192) sawBig = true;
+          else if (sawBig && l < 600) {
+            done = true;
+            b.end();
+            a.destroy();
+            return;
+          }
+        }
         b.write(buf.subarray(0, 4 + l));
         buf = buf.subarray(4 + l);
         frames++;
+        if (mode.kind === "resetAfterEnd") {
+          // The answer is over when the peer falls silent (its CHANGES_END was the last frame): 250 ms
+          // without a frame after the batches reset B's connection (RST). Frame sizes cannot tell the
+          // END from the last fragment of a batch; silence can.
+          if (l > 8192) sawBig = true;
+          if (sawBig) {
+            if (quiet !== undefined) clearTimeout(quiet);
+            quiet = setTimeout(() => {
+              done = true;
+              b.resetAndDestroy();
+              a.destroy();
+            }, 250);
+          }
+        }
         if (mode.kind === "cut" && l > 8192 && l < 65535 && ++ends === mode.n) {
           done = true;
           b.end();
@@ -281,3 +322,24 @@ export function tamper(d: RealSidecar, fn: (db: Database.Database) => void): voi
 export function cleanup(dirs: string[]): void {
   for (const x of dirs) rmSync(x, { recursive: true, force: true });
 }
+
+/** The stored changes a device produced itself, in sequence order (as the sender reads them for an answer). */
+export function readOwnChanges(d: RealSidecar, origin: string): unknown[] {
+  const db = new Database(join(d.dir, "tide.db"), { readonly: true });
+  try {
+    const rows = db
+      .prepare(
+        `SELECT change_id, device_id, local_seq, entity_id, entity_type, field_path, operation, payload,
+                hlc_timestamp, causality_clock, schema_version
+         FROM changes WHERE device_id = ? ORDER BY local_seq`,
+      )
+      .all(origin) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({ ...r, payload: JSON.parse(r.payload as string), causality_clock: JSON.parse(r.causality_clock as string) }));
+  } finally {
+    db.close();
+  }
+}
+
+/** Words that must never reach the window (no internal jargon in user-visible text). */
+export const JARGON =
+  /sidecar|protocol|HELLO|responder|initiator|decryption|servable|request.?id|DC-\d|§|\d+\.\d+\.\d+\.\d+:\d+|connect_failed|session_failed|connect_timeout|identity_mismatch|Noise|ECONN|ENETUNREACH|no address synced|violation|EPIPE|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|stalled|\d+ ?ms\b|closed in the middle of a message|SQLITE_|CHANGES_|timed out/i;

@@ -16,10 +16,12 @@ This file is the single register of known defects, risks and accepted limitation
 Rule: no finding may live only in a branch or worktree. Before a branch or worktree is frozen or abandoned, its findings are moved into this register.
 Rule: a claim about catch-up, transport or sync between devices counts as PROVEN only when a test on real instances over the real transport (built sidecars, TCP + Noise) shows it. A result from in-process tests alone is recorded as in-process only, not as PROVEN.
 Rule: `npm run harness:three-device` (real built sidecars, three devices, real TCP + Noise) is a permanent gate. It runs and must pass before every review; its command and exit status go into the review input and the commit summary.
+Rule: never decide ownership or order of results (which session a result belongs to, which result is newer) by comparing wall-clock times.
 
 Status vocabulary used in the overview (each entry's own Status line below keeps its original wording and history):
 - FIXED: done.
 - OPEN: known, not fixed.
+- PARTLY FIXED: part is done and proven, the rest stays open (its Status line lists what is still open).
 - CONFLICT ENGINE: open; belongs to the conflict-engine work.
 - NEEDS DECISION: blocked on a design or contract decision.
 - DORMANT WHILE SNAPSHOTS ARE OFF: only reachable if full-state snapshots are switched on again; they are off since commit 02563c5.
@@ -95,11 +97,11 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-061 | DC-27 A.2 and DC-28 4.5 wording predates DC-05 Appendix B | OPEN | - |
 | TD-062 | A listener-port test writes to /tmp whatever TMPDIR says | OPEN | - |
 | TD-063 | The full-state offer exchange never completes over real TCP | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052 |
-| TD-064 | A sync batch above the Noise message limit fails silently | OPEN | TD-065 |
-| TD-065 | One CHANGES_REQUEST is answered with every batch, but the puller applies one | OPEN | TD-064 |
+| TD-064 | A sync batch above the Noise message limit fails silently | FIXED | TD-065 |
+| TD-065 | One CHANGES_REQUEST is answered with every batch, but the puller applies one | FIXED | TD-064 |
 | TD-066 | Ed25519 verification accepts universal signatures for small-order public keys | OPEN | - |
 | TD-067 | Changes by an author never paired with arrive relayed through a paired device | NEEDS DECISION | - |
-| TD-068 | The inbound frame queue is unbounded before and after authentication | OPEN | TD-060 |
+| TD-068 | The inbound frame queue is unbounded before and after authentication | PARTLY FIXED | TD-060 |
 | TD-069 | No per-record or per-producer size limit for applied change records | OPEN | - |
 | TD-070 | Concurrent edits to series, occurrence overrides and calendars are not detected as conflicts (devices differ without warning) | CONFLICT ENGINE | TD-085, TD-088 |
 | TD-071 | The unpairing cutoff can differ between devices | OPEN | TD-089 |
@@ -135,9 +137,9 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-101 | Change-log truncation was found unwired and is kept off | CLOSED BY DECISION | TD-046 |
 | TD-102 | Conflict contents depend on the order in which changes arrive | CONFLICT ENGINE | TD-088, TD-094 |
 | TD-103 | The value shown under an open conflict differs between devices | CLOSED BY DECISION | TD-102 |
-| TD-104 | A running build does not show which source commit it was built from | OPEN | TD-082 |
+| TD-104 | A running build does not show which source commit it was built from | FIXED | TD-082 |
 | TD-105 | Some sync and connection errors reach the user in technical wording | OPEN | TD-064 |
-| TD-106 | A sync can still report success while changes are missing (unmerged TD-064 fix) | OPEN | TD-064, TD-065 |
+| TD-106 | A sync can still report success while changes are missing (unmerged TD-064 fix) | FIXED | TD-064, TD-065 |
 | TD-107 | Any endpoint can trigger or read the protocol version signal (unmerged TD-064 fix) | OPEN | TD-064 |
 | TD-108 | Sync connections stay half-open after a normal end until the peer closes | OPEN | TD-068 |
 | TD-109 | Tests leave temporary folders behind and use a hard-coded /tmp path | OPEN | - |
@@ -148,20 +150,25 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-114 | Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded | OPEN | TD-082 |
 | TD-115 | After a peer restarts, an older network answer can win over the newer one for up to 2 minutes | OPEN | TD-111 |
 | TD-116 | A connection attempt that hits its time limit is not cancelled; its socket stays open | OPEN | TD-111 |
+| TD-117 | The last-sync line per device is kept in memory only; after a restart it reads "No sync yet" | OPEN | TD-064 |
+| TD-118 | A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device | NEEDS DECISION | TD-064 |
+| TD-119 | A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording | OPEN | TD-064 |
+| TD-120 | Small batch after TD-064: each Sync now gets the result of its own sync; Sync now and the device line agree; two wording nits | OPEN | TD-064, TD-117 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 35 |
-| OPEN | 52 |
+| FIXED | 39 |
+| OPEN | 50 |
+| PARTLY FIXED | 1 |
 | CONFLICT ENGINE | 11 |
-| NEEDS DECISION | 2 |
+| NEEDS DECISION | 3 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 6 |
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 6 |
 | MERGED | 1 |
-| **Total** | **115** |
+| **Total** | **119** |
 
 ---
 
@@ -785,20 +792,15 @@ Count per status:
 - **ID:** TD-064
 - **Title:** One Noise transport message carries at most 65,519 bytes of plaintext (65,535 minus the 16-byte tag), and the transport sends each sync message as exactly one Noise message with no fragmentation (`send()` in src/network/noise_transport.ts: one `EncryptWithAd` call). The engine sizes CHANGES_BATCH (`serveRequests` / `handleBarrierMessage`, src/sync/sync_engine.ts) by record count only (`maxBatchRecords`, 256), never by bytes. With ordinary event descriptions a 256-record batch is about 200-275 KB, so the serving peer's send throws "encrypt failed" and its session dies. `runEngineSession` (src/persistence/bridges/sidecar_server.ts) then closes with `session.done()`, a normal FIN, so the other peer sees a clean end and its `sync_now` returns success with `receivedApplied: 0`. The failure is visible only in the serving side's log (`[tide] inbound sync session failed: responder: encrypt failed`). The limit is bytes, not record count: between 90 and 100 ordinary events, or a few thousand tiny ones. A newly paired device, or any device with a larger backlog (ICS import, long offline period), never receives it. There is also no length bound on text fields, so a single record with an 80 KB description is itself over the limit.
 - **Priority:** 8/10 — HIGH (sync silently stops for any backlog above about 90-100 ordinary events, and one side reports success)
-- **Status:** OPEN. PROVEN on commit 5cf5e24, two built sidecars over real TCP with Noise_XX, a fresh device pulling with `sync_now` from a device holding N events:
-  - A backlog of 80 ordinary events: all 80 arrive. A backlog of 200: the receiver holds 0 of 200; three consecutive pulls report applied 0 with no error; the serving side logs "encrypt failed" and the pulling side logs "socket closed". A backlog of 3,001: the receiver holds 0 of 3,001. Neither process exits.
-  - The limit is bytes (one Noise message, 65,519 bytes of plaintext): between 90 and 100 ordinary events, or a few thousand tiny events (4-character titles, empty descriptions).
-  - An earlier statement that a newly paired device catches up 3,001 changes by normal pulls held only in-process (it bypasses the one-message limit); over the real transport it fails. This is part of this item.
-  - A fix exists as a separate unmerged change: message fragmentation in the transport, byte-sized batches (1 MiB target, 256-record cap kept), a reset instead of a normal close when a session fails, and a handshake prologue version tag so that mismatched builds refuse each other (it changes the wire format; specified in DC-08 Appendix C and DC-05 §4). With it applied, backlogs of 200 and 3,001 arrive in full. It does not touch the full-state snapshot code and does not depend on TD-052 while snapshots stay off; if snapshots are switched on again, TD-052 must be fixed first, because fragmentation would let snapshot messages commit.
-  - Open follow-ups of that fix: a single record over its 8 MiB cap fails every session that tries to send it and blocks the batches queued behind it (a text-field length limit closes this); there is no backpressure on the outbound and inbound frame queues.
+- **Status:** FIXED (2026-11-22, branch fix/td064-batch; tests-first commit 5c136ea). Messages above one Noise message travel as fragments (DC-08 Appendix C.2/C.3); batches are byte-sized (1 MiB target, 256-record cap); a failing session ends with a reset on both sides; a sync is complete only under the approved completion rule (DC-08 Appendix D, TD-106). The sync outcome is visible: one line per device in the paired-devices view, a log line per session, and the per-device results of a manual Sync now in the Devices & Sync log, including "No address known for device X yet. Searching the network; try again in a moment.". PROVEN over the real transport by tests/td064_real_transport.test.ts (500 and 3,001 events), tests/td064_completion_rule.test.ts (T1-T8) and the three-device harness scenario large_backlog; the lines by tests/td064_sync_lines.test.ts (shaping and shell seam; the visual check of the paired-devices view and the manual Sync now log is the owner's). Known limit: the "last sync" line is kept in memory (it shows "No sync yet" after a restart). Earlier status: OPEN, PROVEN on commit 5cf5e24.
+  - Open follow-ups of the fix: a single record over its 8 MiB cap fails every session that tries to send it and blocks the batches queued behind it (a text-field length limit closes this); there is no backpressure on the outbound and inbound frame queues.
   - FULL_STATE_SNAPSHOT messages (256 entities per message) have the same shape, but snapshots are off by default (engine option `snapshots`, not enabled by the sidecar).
-  - Requirement for the fix (scope, 2026-11-22): the visible sync outcome (one line per device, per the approved completion rule) also covers manual Sync now, including the text "No address known for device X yet. Searching the network; try again in a moment." Today manual sync results reach only the app log (since TD-111).
 
 ## TD-065 — One CHANGES_REQUEST is answered with every batch, but the puller applies only one per request
 - **ID:** TD-065
 - **Title:** The serving side answers one CHANGES_REQUEST with ALL batches for the requested ranges and no `remaining_ranges` (`handleBarrierMessage`, src/sync/sync_engine.ts), while the pulling side takes ONE CHANGES_BATCH per request (pull loop in `runSessionInner`, up to 10 iterations), recomputes its needed ranges and requests the rest again. The other batches of that answer are applied later by the barrier loop or counted as duplicates, so a large backlog is sent several times in one session. This deviates from DC-08 §3.3 (receiver-driven continuation with `remaining_ranges`). It only becomes visible once batches larger than one Noise message can be sent (see TD-064); on current code such a backlog fails before any batch is delivered.
 - **Priority:** 4/10 — MEDIUM (convergence is not affected; traffic and apply work are multiplied for large backlogs)
-- **Status:** OPEN. OBSERVED (in-process, 60-record batches, 1,202 events, one session): converged 1,202/1,202, but 165 batches carried 9,330 records for 1,203 unique records (about 7.8x). With 1 MiB / 256-record batches the reproduction shows 15 batches from the serving side and 2,252 duplicates for 1,203 applied on the pulling side. Not measured over the real transport. Candidate fix: one batch per request with `remaining_ranges`, and a pull bound that counts only rounds without progress.
+- **Status:** FIXED (2026-11-22, branch fix/td064-batch). The serving side answers each CHANGES_REQUEST with zero or more batches and exactly one CHANGES_END; the receiver reads the whole answer before it sends another request and asks again only after progress (DC-08 Appendix D, M1/M2). PROVEN over the real transport: a clean sync of 3,001 events delivers every record once (received duplicates 0; before: 15,489) in tests/td064_completion_rule.test.ts T4. Earlier status: OPEN, OBSERVED in-process.
 
 ## TD-066 — Ed25519 verification accepts universal signatures for small-order public keys
 - **ID:** TD-066
@@ -816,7 +818,7 @@ Count per status:
 - **ID:** TD-068
 - **Title:** The socket framing in src/network/sync_runtime.ts pushes every complete inbound frame onto an in-memory queue (`queue.push(...)`) with no limit on the number of frames or total bytes and no read pause; only a single frame is capped (`MAX_FRAME`, 4 MiB). The listener binds all interfaces and the queue is filled from the first byte, i.e. before the Noise handshake has authenticated the peer. Any host that can reach the port can make the process hold memory faster than the session reads it, without having paired. Found while designing signed change records (deferred); it is a defect of the current code.
 - **Priority:** 5/10 — MEDIUM (denial of service by memory growth from an unauthenticated host on the local network; no data exposure; DC-05 §8 treats pure DoS as out of scope, but the intake should be bounded)
-- **Status:** OPEN (OBSERVED 2026-11-17 by source reading). Intended fix: before the handshake completes at most 4 frames / 64 KiB queued per connection and at most 16 unauthenticated connections; after authentication at most 2 frames / 8 MiB per connection with the socket paused when full, and a cap of 16 concurrent authenticated sessions. Related: TD-060 (no handshake deadline).
+- **Status:** FIXED ONLY IN PART (2026-11-22, branch fix/td064-batch). Done: before authentication a frame header above 4 KiB closes the connection without buffering it; a refused session stops taking data and its socket is closed once the refusal has been sent (DC-05 §4, DC-08 Appendix C.8); PROVEN by tests/td068_preauth_flood.test.ts and tests/td068_refusal_close.test.ts over real sidecars. STILL OPEN, none of it done in this batch: (1) the queue limits after authentication (at most 2 frames / 8 MiB per connection with the socket paused when full); (2) the cap on concurrent authenticated sessions (16); (3) the cap on the number of unauthenticated connections (16; today only the size of what one connection may send is bounded, not how many connections); (4) the timeout for a connection that stalls inside the handshake, which is TD-060 and stays open there. Earlier status: OPEN (OBSERVED 2026-11-17 by source reading).
 
 ## TD-069 — No per-record size limit and no per-producer storage limit for applied change records
 - **ID:** TD-069
@@ -1032,7 +1034,7 @@ Count per status:
 - **ID:** TD-104
 - **Title:** Neither the shell nor the sidecar records the source commit it was built from, and the app has no About or Info screen. A dev instance started from an old binary and an old copy of the sidecar ran for days unnoticed while its UI came from current source. Required: log the git commit hash (marked when built from a modified tree) at startup and show it, for the shell and the sidecar separately, in an About/Info screen, so a stale build is visible immediately. Related: TD-082.
 - **Priority:** 8/10 — HIGH (every test on real devices depends on knowing which build is running)
-- **Status:** REOPENED 2026-11-20: on the Windows release build the shell label reads "<hash>-dirty" while the sidecar label is clean (observed in the Windows log: "shell build 3e54e6ce26b9-dirty", "build 3e54e6ce26b9"); every pre-build step of the Windows workflow writes only into excluded or ignored folders, so a Windows-only cause is suspected (line endings or links in the Windows checkout); not yet diagnosed. Earlier status: RESOLVED (2026-11-20). The sidecar and the shell each log `build <12-digit commit>` at startup (suffix `-dirty` for a modified tree, `unknown` without git), and Options → About shows both labels separately. Tests: `tests/td104_build_hash.test.ts`. Known limits: the shell's build script does not re-run when only the commit message changes (amend, empty commit, soft reset), which gives a falsely older label; a change to `Cargo.lock` alone is not marked as modified; the excluded resources folder also holds shipped dependency files, so edits there are not marked; a committed sidecar bundle carries its parent commit's label until it is rebuilt. Also, the shell's build script re-runs only when listed paths change, so the shell's "modified tree" mark can lag for edits outside them; the sidecar's mark is computed at every sidecar build. Also: a source tree unpacked inside another git repository reports that repository's commit (marked as modified); a sidecar too old to know the build-info request shows its label as "unavailable".
+- **Status:** FIXED 2026-11-22 in d7ae762: `tauri build` rewrote src-tauri/Cargo.toml with LF line endings on a Windows checkout with core.autocrlf=true (same content), so git reported it modified and the shell label got "-dirty" (PROVEN from the CI log and a local CRLF-clone reproduction). .gitattributes pins the file to LF. Verified by the owner on a Windows install of the d7ae762 CI build: both labels clean. Earlier status: REOPENED 2026-11-20: on the Windows release build the shell label reads "<hash>-dirty" while the sidecar label is clean (observed in the Windows log: "shell build 3e54e6ce26b9-dirty", "build 3e54e6ce26b9"); every pre-build step of the Windows workflow writes only into excluded or ignored folders, so a Windows-only cause is suspected (line endings or links in the Windows checkout); not yet diagnosed. Earlier status: RESOLVED (2026-11-20). The sidecar and the shell each log `build <12-digit commit>` at startup (suffix `-dirty` for a modified tree, `unknown` without git), and Options → About shows both labels separately. Tests: `tests/td104_build_hash.test.ts`. Known limits: the shell's build script does not re-run when only the commit message changes (amend, empty commit, soft reset), which gives a falsely older label; a change to `Cargo.lock` alone is not marked as modified; the excluded resources folder also holds shipped dependency files, so edits there are not marked; a committed sidecar bundle carries its parent commit's label until it is rebuilt. Also, the shell's build script re-runs only when listed paths change, so the shell's "modified tree" mark can lag for edits outside them; the sidecar's mark is computed at every sidecar build. Also: a source tree unpacked inside another git repository reports that repository's commit (marked as modified); a sidecar too old to know the build-info request shows its label as "unavailable".
 
 ## TD-105 — Some sync and connection errors reach the user in technical wording
 - **ID:** TD-105
@@ -1044,7 +1046,7 @@ Count per status:
 - **ID:** TD-106
 - **Title:** Found by review of the unmerged TD-064 fix, PROVEN on real built instances over TCP + Noise. The serving device answers one request with many batches (TD-065); the pulling device reads one batch per round and stops after 10 rounds. If the server's acknowledgement has already arrived (for example because the devices were in sync before a large import on the server) and the server's connection then ends cleanly after its 10th or 11th batch, the pull is reported as a success: with 3,001 new events, the receiver held 2,560 or 2,816 and sync reported OK. After the 9th batch the same cut is correctly reported as a failure. A clean connection end is not proof that every change arrived. Until this is fixed, TD-064 is not fixed. The direction agreed for the fix: a sync counts as complete only when the receiver holds every change the server announced for the session; an incomplete sync is shown as progress, not as success or failure, and the next session resumes. Related: TD-064, TD-065.
 - **Priority:** 8/10 — HIGH (reports success for data the receiver does not have)
-- **Status:** OPEN
+- **Status:** FIXED (2026-11-22, branch fix/td064-batch). A pull is complete only when every number the serving side announced (servable_upto) is applied or resolved; a clean connection end or an acknowledgement is never evidence (DC-08 Appendix D). PROVEN over the real transport: a clean end after batch 9, 10 and 11 of 3,001 new events is reported INCOMPLETE with the counts of those batches, never OK, the serving side reports that the other device may not have received everything, and the next sync completes the rest (T1, T2, T3); not servable and held changes are INCOMPLETE with their reason (T5, T6). Earlier status: OPEN.
 
 ## TD-107 — Any endpoint can trigger or read the protocol version signal (unmerged TD-064 fix)
 - **ID:** TD-107
@@ -1063,6 +1065,13 @@ Count per status:
 - **Title:** Several test helpers create temporary database folders (`/tmp/tide-pkg1-*`) and do not remove them, and `tests/probes/sync_probe_helpers.ts` writes to a fixed `/tmp/tide-probe-qa` path that ignores TMPDIR. On a machine with a size-limited /tmp, leftovers from earlier runs (13,424 folders and about 3 GB observed) filled /tmp until tests failed with "database or disk is full"; two full runs add roughly 160 MB. Fix: remove each temporary folder after the test, and derive all test paths from the operating system's temp directory.
 - **Priority:** 4/10 — MEDIUM (makes the test suite fail on its own leftovers)
 - **Status:** OPEN
+- **Prevention (how test runs will clean up after themselves; not implemented yet, planned as its own small batch):**
+  1. One root per run: a vitest `globalSetup` creates `$TMPDIR/tide-test-<run id>` and sets `TMPDIR` to it for every test worker, so `os.tmpdir()` and `mkdtemp` in every test and helper land below it. Its teardown removes the whole root, also after a failed run.
+  2. Crash safety: the same `globalSetup` first removes roots left by earlier runs that were killed (`tide-test-*` folders whose run is no longer alive), so a crashed or interrupted run is cleaned up by the next one.
+  3. Helpers clean their own folders: `RealSidecar.stop()` already removes its folder; the helpers that do not (`pkg1`, `pkg4`, `e2e`, `sync_probe_helpers.ts` with its fixed `/tmp/tide-probe-qa`) get `afterEach`/`afterAll` removal and paths from `os.tmpdir()`.
+  4. Guard: a check at the end of the run fails if a `tide-*`, `pkg4-*` or `tide-oldbuild-*` folder was created directly in the system temp directory outside the run root, so a new leak shows up as a test failure, not as a full disk.
+  5. Old builds: `buildOldSidecar()` (TD-064 tests) returns a `cleanup()`; every caller calls it in `afterAll`.
+  Leftovers removed by hand on 2026-11-22: 5,610 `device_identity.key` files and 5,800 test databases in /tmp, each checked first to hold none of the owner's keys or data.
 
 ## TD-110 — Test suite inventory: levels, stand-ins, duplicates, transport coverage
 - **ID:** TD-110
@@ -1104,4 +1113,28 @@ Count per status:
 - **ID:** TD-116
 - **Title:** When a sync connection attempt reaches its connect time limit (for example an address that accepts TCP but never answers), the sync moves on to the next address, but the timed-out attempt is not cancelled: its socket stays open after the sync has already finished through another address (TD-111 review r2 probe: still open 1 s after the sync finished). Since TD-111 tries the last working address first, this happens on every Sync now while that address stalls. Required: a timed-out attempt closes its socket. Existed before TD-111.
 - **Priority:** 3/10 — LOW (leaked socket per stalled attempt until the peer or OS closes it; no data effect)
+- **Status:** OPEN
+
+## TD-117 — The last-sync line per device is kept in memory only
+- **ID:** TD-117
+- **Title:** The per-device sync outcome ("Last sync 14:02: complete", progress, reason) is held in the running sidecar only. After an app restart every device reads "No sync yet" until its next sync. Required: store the last outcome per device on disk (needs a schema change and migration).
+- **Priority:** 3/10 — LOW (honest but forgetful after a restart)
+- **Status:** OPEN
+
+## TD-118 — A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device
+- **ID:** TD-118
+- **Title:** Since TD-064 a device announces, per origin, only the changes it can serve without a gap ("servable_upto"). A change from that origin that this device skipped or quarantined is not stored, so the announcement stops before it, and later changes from the same origin are not relayed through this device until the origin itself is reachable. Proposed direction (owner decision pending): whether a change was applied locally (skip, quarantine) does not decide whether it is relayed; the device relays the stored original record and every receiver validates it itself. That changes the rule "relay only applied changes". Observed on 2026-11-22: no affected changes in the two Linux databases (no gaps, 0 stalled changes); the Windows database is not yet checked.
+- **Priority:** 5/10 — MEDIUM (relay is a design requirement; affects only origins with a skipped or quarantined change)
+- **Status:** NEEDS DECISION
+
+## TD-119 — A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording
+- **ID:** TD-119
+- **Title:** At the end of a pull, a needed number that is still missing is classified as "held" when no number was reported as unservable (sync_engine.ts, the `missingAtEnd > 0` branch). If the change was not held for a prerequisite but dropped on arrival (for example by the intake throttle for a misbehaving peer, `receivedDroppedIntake`), no held record exists and the user reads "Waiting on a change from device <peer>". The outcome itself is right (INCOMPLETE, never complete, no immediate redial: a retry cannot help), only the stated reason is wrong. Found by the independent review of the TD-064 batch (INFERRED from the code, not reproduced). Required: a separate reason (and plain wording) for numbers dropped at intake.
+- **Priority:** 2/10 — LOW (wrong reason text on an already incomplete result; no data effect)
+- **Status:** OPEN
+
+## TD-120 — Small batch after TD-064: each Sync now gets the result of its own sync
+- **ID:** TD-120
+- **Title:** Design decided by the owner (review round 3): each Sync now receives the result record of ITS OWN sync, passed back by that sync (the dial returns it, also when the session fails after its pull was decided). It never reads the shared per-device record (`last_sync`) and never compares clock times (see the rule on wall-clock times at the top). Scope of this batch: (1) that mechanism; (2) Sync now and the device line agree after a reset that happens once the pull is decided (today: Sync now rejects with a plain sentence while the device line shows the recorded result; the inconsistency is accepted for now, never a false success); (3) re-check the test T5d (tests/td064_completion_rule.test.ts) against the new design; (4) two wording nits: a device whose name is "Tide" or "device" loses its name in the Sync now line (frontend/sync_lines.ts, the `names` substring test), and a mid-sync "read ECONNRESET" reads "Could not connect to <name>." instead of "The connection was interrupted." (sidecar_server.ts `plainFailure`, the connect class). The permanent real-instance test of the concurrent case already exists: tests/td064_sync_now_own_result.test.ts (a Sync now whose own attempts never connected must not report another session's result). Related: TD-064, TD-117. Added by review round 4 (INFERRED from code): when two paired devices share a label, the window line can name one device two ways ("Anna's phone (ab12cd34): sync failed: Could not connect to Anna's phone."), because the device list disambiguates labels across all devices while the sync message labels from a single row; use one label source.
+- **Priority:** 4/10 — MEDIUM (wrong or missing result text; no data effect once the false-success path is closed)
 - **Status:** OPEN

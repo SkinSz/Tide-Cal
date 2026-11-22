@@ -31,10 +31,11 @@ async function pull(src: Device, dst: Device, origin: Device, upto: number) {
   const seen = new WeakSet<object>();
   return sessionOnce(src, dst, {
     filter: (msg, dir) => {
-      const m = msg as { type?: string; device_clock?: Record<string, number> };
+      const m = msg as { type?: string; device_clock?: Record<string, number>; servable_upto?: Record<string, number> };
       if (m && m.type === "HELLO" && !seen.has(m)) {
         seen.add(m);
         m.device_clock = dir === "from" ? { [origin.identity.deviceId]: upto } : {};
+        m.servable_upto = m.device_clock; // the HELLO restriction also bounds what the peer announces it can serve
       }
       return true;
     },

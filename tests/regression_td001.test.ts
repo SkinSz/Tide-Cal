@@ -4,6 +4,7 @@
 // All 9 required regression tests, deterministic (fixed clocks, ids, no
 // sleeps beyond the transport poll tick). None of these pass against the
 // pre-fix tree except where noted as baseline contracts.
+import { endOf } from "./session_helpers.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,13 +111,16 @@ function scriptedPeer(
 ): { transport: SyncTransport; inbox: SyncMessage[] } {
   const inbox: SyncMessage[] = [];
   const transport: SyncTransport = {
-    async send() {}, // messages TO the peer (requests/acks) are ignored
+    async send(m) {
+      // The peer ends its answer to the engine's CHANGES_REQUEST (the batch is already queued).
+      if (m.type === "CHANGES_REQUEST") inbox.push(endOf(batches, m.ranges, m.request_id));
+    },
     receive: () => poll(inbox),
   };
-  // Pre-load the peer's scripted responses: HELLO, then the batch the peer
-  // will serve for the engine's CHANGES_REQUEST.
-  inbox.push({ v: 1, type: "HELLO", device_clock: clock });
-  inbox.push({ v: 1, type: "CHANGES_BATCH", changes: batches });
+  // Pre-load the peer's scripted responses: HELLO, then the batch (delivered as the
+  // answer to the engine's request, or unsolicited when nothing is needed).
+  inbox.push({ v: 1, type: "HELLO", device_clock: clock, servable_upto: clock });
+  inbox.push({ v: 1, type: "CHANGES_BATCH", request_id: 1, changes: batches });
   return { transport, inbox };
 }
 
@@ -371,7 +375,7 @@ describe("TD-001 §3.6 revalidation of now-valid records", () => {
     // And a fresh session ACKs the resumed frontier.
     const ack: SyncMessage[] = [];
     const inbox: SyncMessage[] = [
-      { v: 1, type: "HELLO", device_clock: { [PRODUCER]: 2 } },
+      { v: 1, type: "HELLO", device_clock: { [PRODUCER]: 2 }, servable_upto: { [PRODUCER]: 2 } },
     ];
     const transport: SyncTransport = {
       async send(msg) {
@@ -393,11 +397,12 @@ describe("TD-001 §3.7 honest ACK + exclusive outcome classes", () => {
   test("ACK never claims the quarantined seq; stats classes are exclusive", async () => {
     const ack: SyncMessage[] = [];
     const inbox: SyncMessage[] = [
-      { v: 1, type: "HELLO", device_clock: { [PRODUCER]: 1 } },
-      { v: 1, type: "CHANGES_BATCH", changes: [invalidRecord(1)] },
+      { v: 1, type: "HELLO", device_clock: { [PRODUCER]: 1 }, servable_upto: { [PRODUCER]: 1 } },
+      { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: [invalidRecord(1)] },
     ];
     const transport: SyncTransport = {
       async send(msg) {
+        if (msg.type === "CHANGES_REQUEST") inbox.push(endOf([invalidRecord(1)], msg.ranges, msg.request_id));
         if (msg.type === "CHANGES_ACK") ack.push(msg);
       },
       receive: () => poll(inbox),

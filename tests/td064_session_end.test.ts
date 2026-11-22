@@ -18,6 +18,7 @@ import { closeDevices, makeDevice, type Device } from "./pkg1_helpers.ts";
 import { connectSync, serveSync, type InboundSession } from "../src/network/sync_runtime.ts";
 import { Fragmenter, buildFragment } from "../src/network/fragmentation.ts";
 import { generateIdentity } from "../src/security/identity.ts";
+import { JARGON } from "./completion_rule_helpers.ts";
 import { SyncManager } from "../src/persistence/bridges/sidecar_server.ts";
 import type { SyncMessage } from "../src/sync/sync_engine.ts";
 
@@ -69,7 +70,9 @@ function recorded(s: InboundSession, closes: string[]): InboundSession {
   };
 }
 
-type Outcome = { ok: true; value: { receivedApplied: number } } | { ok: false; error: string };
+type Outcome =
+  | { ok: true; value: { receivedApplied: number; outcome?: { state: string; reason?: string } } }
+  | { ok: false; error: string };
 const settle = (p: Promise<{ receivedApplied: number }>): Promise<Outcome> =>
   p.then(
     (value) => ({ ok: true as const, value }),
@@ -262,17 +265,18 @@ describe("Appendix C.6 end to end", () => {
     try {
       // A minimal hand-driven peer: asks for everything, ACKs, never reads.
       const peer = await connectSync(peerId.privateKey, "127.0.0.1", host.actualPort);
-      await peer.transport.send({ v: 1, type: "HELLO", device_clock: {} });
+      await peer.transport.send({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
       // Four times the whole backlog (~25 MB): far more than loopback socket
       // buffers absorb, so the listener's queue is still full at its end.
       for (let k = 0; k < 4; k++) {
         await peer.transport.send({
           v: 1,
           type: "CHANGES_REQUEST",
+          request_id: 1,
           ranges: [{ device_id: holder.identity.deviceId, lo: 1, hi: 1_000_000 }],
         });
       }
-      await peer.transport.send({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+      await peer.transport.send({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
       await finishCalled; // the listener's engine finished; its queue is still full
       peer.reset();
       while (run === undefined) await new Promise((r) => setImmediate(r));
@@ -280,6 +284,11 @@ describe("Appendix C.6 end to end", () => {
       console.error(`[td064-end] drain failure: listener ${JSON.stringify(lo)} (${lc.join(",")})`);
       expect(lo.ok).toBe(false);
       expect(lc).toContain("reset");
+      // The device line shows THIS session (failed), never the previous one or nothing.
+      const last = mgr.peerStateSnapshot(true).find((p) => p.device_id === peerId.deviceId)?.last_sync;
+      expect(last, "the failed session is recorded").not.toBeNull();
+      expect(last?.pull.state).toBe("failed");
+      expect(JSON.stringify(last)).not.toMatch(JARGON);
     } finally {
       host.close();
     }
@@ -346,9 +355,37 @@ describe("Appendix C.6: every failure through runEngineSession resets", () => {
       expect(d.ok).toBe(false);
       expect(!d.ok && d.error).toMatch(/message too large to send/);
       expect(dc[0]).toBe("reset");
-      expect(lo.ok).toBe(false);
+      // O2 (completion rule): the listener's pull was cut off by the dialer's reset. That is
+      // INCOMPLETE (interrupted), reported as a resolved session that is never complete; it
+      // used to be a rejected session. It is not a success.
+      expect(lo.ok ? lo.value.outcome?.state : "failed").not.toBe("complete");
+      expect(lo.ok ? lo.value.outcome?.reason : "interrupted").toBe("interrupted");
     } finally {
       l.close();
+    }
+  });
+
+  test("a peer that closes right after the handshake: the listener's line says interrupted, not refused", { timeout: 60_000 }, async () => {
+    const holder = dev("HELLO");
+    const peerId = generateIdentity();
+    holder.db
+      .prepare("INSERT INTO peers (device_id, public_key, display_name, paired_at, status) VALUES (?, ?, ?, ?, 'trusted')")
+      .run(peerId.deviceId, Buffer.from(peerId.publicKey), "", Date.now());
+    const mgr = new SyncManager(holder.core, holder.identity);
+    let run: Promise<Outcome> | undefined;
+    const host = await serveSync(holder.identity.privateKey, 0, (s) => {
+      run = settle(mgr.runEngineSession(s, undefined, true));
+    });
+    try {
+      const peer = await connectSync(peerId.privateKey, "127.0.0.1", host.actualPort);
+      peer.done(); // FIN right after the handshake, before any HELLO
+      while (run === undefined) await new Promise((r) => setImmediate(r));
+      const lo = await run;
+      expect(lo.ok).toBe(false);
+      const last = mgr.peerStateSnapshot(true).find((p) => p.device_id === peerId.deviceId)?.last_sync;
+      expect(last?.pull).toEqual({ state: "failed", message: "The connection was interrupted." });
+    } finally {
+      host.close();
     }
   });
 
@@ -362,7 +399,7 @@ describe("Appendix C.6: every failure through runEngineSession resets", () => {
     const l = await listenWithManager(holder, lc);
     try {
       const peer = await connectSync(peerId.privateKey, "127.0.0.1", l.port);
-      await peer.transport.send({ v: 1, type: "HELLO", device_clock: {} });
+      await peer.transport.send({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
       // A small message sent as a fragment: C.3 violation.
       pushRaw(peer, buildFragment({ flags: 1, reserved: 0, messageId: 1, index: 0, totalLength: 100 }, new Uint8Array(100).fill(0x7b)));
       const lo = await l.outcome();

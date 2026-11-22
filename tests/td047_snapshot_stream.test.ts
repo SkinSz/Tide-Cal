@@ -92,10 +92,10 @@ function engineOf(d: Device, peerId: string) {
 async function senderStream(s: Device, peerId: string): Promise<SnapMsg[]> {
   const t = scriptedTransport();
   const run = engineOf(s, peerId).runSession(t.transport);
-  t.push({ v: 1, type: "HELLO", device_clock: {} });
+  t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
   t.push({ v: 1, type: "FULL_STATE_OFFER", snapshot_clock: {}, reason: "GAP_ROUNDS", sender_device_id: peerId });
   t.push({ v: 1, type: "FULL_STATE_ACCEPT" });
-  t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+  t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
   t.push(null);
   await run;
   return t.sent.filter((m): m is SnapMsg => m.type === "FULL_STATE_SNAPSHOT");
@@ -109,9 +109,9 @@ async function deliver(
 ) {
   const t = scriptedTransport();
   const run = engine.runSession(t.transport);
-  t.push({ v: 1, type: "HELLO", device_clock: {} });
+  t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
   for (const m of msgs) t.push(m);
-  if (opts.endWithAck !== false) t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+  if (opts.endWithAck !== false) t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
   t.push(null);
   return run;
 }

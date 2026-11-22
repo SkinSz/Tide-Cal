@@ -14,6 +14,9 @@ import { syncOp } from "./devices.ts";
 import { fallbackDeviceLabel, shortId } from "./device-label.ts";
 import { createNameEditor } from "./name_editor.ts";
 import type { PeerStateRow } from "./sync_errors.ts";
+import { syncLine } from "./sync_lines.ts";
+
+export { manualSyncLine, syncLine } from "./sync_lines.ts";
 
 export type PairedDeviceRow = PeerStateRow;
 
@@ -39,6 +42,8 @@ export interface PairedDeviceView {
   recommend_unpair: boolean;
   /** DC-27 P6: our last session attempt with this peer was refused. */
   refused_us: boolean;
+  /** Completion rule A2: one line about the last session with this device. */
+  sync_line: string;
 }
 
 export function shapePairedDevices(rows: PairedDeviceRow[]): PairedDeviceView[] {
@@ -62,6 +67,7 @@ export function shapePairedDevices(rows: PairedDeviceRow[]): PairedDeviceView[] 
     window_total: r.window_total,
     recommend_unpair: r.recommend_unpair === true,
     refused_us: r.refused_us === true,
+    sync_line: syncLine(r.last_sync),
   }));
 }
 
@@ -289,6 +295,10 @@ function renderDevice(v: PairedDeviceView): HTMLDivElement {
       : "") +
     (v.hard_blocked ? " — HARD BLOCKED" : "");
   row.append(name, id, state);
+  const last = document.createElement("div");
+  last.className = "muted paired-device-sync";
+  last.textContent = v.sync_line;
+  row.appendChild(last);
   if (v.hard_blocked) {
     const warn = document.createElement("div");
     warn.className = "muted";

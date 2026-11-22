@@ -120,14 +120,18 @@ test("SC6 quarantine during active sync: invalid record mid-stream, valid flow c
     async receive(): Promise<unknown> {
       if (this.received.length === 0) {
         this.received.push("hello");
-        return { v: 1, type: "HELLO", device_clock: { [fakeC]: 3 } };
+        return { v: 1, type: "HELLO", device_clock: { [fakeC]: 3 }, servable_upto: { [fakeC]: 3 } };
       }
       if (this.received.length === 1) {
         this.received.push("batch");
         const sentArr = this.sent as Array<{ type: string }>;
         const m = [...sentArr].reverse().find((x) => x.type === "CHANGES_REQUEST");
         void m;
-        return { v: 1, type: "CHANGES_BATCH", changes: batch, remaining_ranges: [] };
+        return { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: batch };
+      }
+      if (this.received.length === 2) {
+        this.received.push("end");
+        return { v: 1, type: "CHANGES_END", request_id: 1, ranges: [{ device_id: fakeC, lo: 1, hi: 3, served_upto: 3, count: 3 }] };
       }
       return null; // EOF
     },
@@ -151,8 +155,9 @@ test("SC6 quarantine during active sync: invalid record mid-stream, valid flow c
     sent: [] as unknown[], received: [] as unknown[],
     async send(msg: unknown) { this.sent.push(msg); },
     async receive(): Promise<unknown> {
-      if (this.received.length === 0) { this.received.push("hello"); return { v: 1, type: "HELLO", device_clock: { [fakeC]: 3 } }; }
-      if (this.received.length === 1) { this.received.push("batch"); return { v: 1, type: "CHANGES_BATCH", changes: batch, remaining_ranges: [] }; }
+      if (this.received.length === 0) { this.received.push("hello"); return { v: 1, type: "HELLO", device_clock: { [fakeC]: 3 }, servable_upto: { [fakeC]: 3 } }; }
+      if (this.received.length === 1) { this.received.push("batch"); return { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: batch }; }
+      if (this.received.length === 2) { this.received.push("end"); return { v: 1, type: "CHANGES_END", request_id: 1, ranges: [{ device_id: fakeC, lo: 1, hi: 3, served_upto: 3, count: 3 }] }; }
       return null;
     },
   };

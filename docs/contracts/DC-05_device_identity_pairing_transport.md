@@ -194,7 +194,7 @@ Pattern choice within Noise: XX vs KK.
     this deterministic conversion and verified accordingly (§6.3).
   - Prologue (AMENDED 2026-11-15, owner-approved, DC-08 Appendix C.8):
     every handshake (sync sessions AND the pairing ceremony) uses the
-    Noise prologue "tide-sync/2" (UTF-8, 11 bytes). It names the protocol
+    Noise prologue "tide-sync/3" (UTF-8, 11 bytes). It names the protocol
     generation: builds with a different prologue fail the handshake
     before any application message, on both sides. Earlier builds used
     an empty prologue and cannot connect to or pair with this one. A

@@ -281,11 +281,11 @@ describe("Pkg6 item 5 (F-5): quarantine re-delivery never creates a second row",
           async receive() {
             if (!hello) {
               hello = true;
-              return { v: 1, type: "HELLO", device_clock: { [fake]: 2 } };
+              return { v: 1, type: "HELLO", device_clock: { [fake]: 2 }, servable_upto: { [fake]: 2 } };
             }
             if (!batchSent) {
               batchSent = true;
-              return { v: 1, type: "CHANGES_BATCH", changes: batch, remaining_ranges: [] };
+              return { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: batch, remaining_ranges: [] };
             }
             return null;
           },
@@ -370,7 +370,7 @@ describe("Pkg6 item 8: HELLO clock anomaly signal (DC-02 §4.1 impossibility)", 
       async receive(): Promise<unknown> {
         if (!hello) {
           hello = true;
-          return { v: 1, type: "HELLO", device_clock: peerClock } as SyncMessage;
+          return { v: 1, type: "HELLO", device_clock: peerClock, servable_upto: peerClock } as SyncMessage;
         }
         return null;
       },

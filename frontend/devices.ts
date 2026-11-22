@@ -9,6 +9,7 @@ type Json = Record<string, unknown>;
 import { invoke } from "@tauri-apps/api/core";
 import { shortId, type PairedDeviceEntry } from "./device-label.ts";
 import { createNameEditor } from "./name_editor.ts";
+import { manualSyncLine, type ManualSyncEntry } from "./sync_lines.ts";
 
 /** Tauri `sync_op` passthrough; shared by the Devices and Sync Errors views. */
 export async function syncOp<T = Json>(op: string, args: Json = {}): Promise<T> {
@@ -350,6 +351,17 @@ function wireFirewallNotice(): void {
           if (notice && text) {
             text.textContent = ev.payload;
             notice.hidden = false;
+          }
+        }),
+      )
+      .catch((err) => console.warn("[tide] event listen unavailable:", err));
+    // Manual Sync now: the shell sends the per-device results when the pass
+    // is over; one line per device in the log of this dialog.
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<ManualSyncEntry[]>("tide://sync-results", (ev) => {
+          for (const e of Array.isArray(ev.payload) ? ev.payload : []) {
+            log(manualSyncLine(e.name ?? e.device_id, e));
           }
         }),
       )

@@ -98,7 +98,9 @@ async function checkBacklog(a: RealSidecar, n: number): Promise<void> {
     const have = await ids(b);
     const failuresNow = a.stderr.filter((l) => /inbound sync session failed/.test(l)).length;
     log.push(`pull ${k}: ${JSON.stringify(p)} B holds ${have.size}/${n}, A session failures +${failuresNow - failuresBefore}`);
-    if (p.resolved) {
+    // O2 (completion rule): a resolved sync_now whose outcome is INCOMPLETE is an interruption, not
+    // the success this test guards; only a COMPLETE outcome (or none) is claimed as "ok".
+    if (p.resolved && (p.result as { outcome?: { state?: string } }).outcome?.state !== "incomplete") {
       // NO FALSE SUCCESS
       // A resolved sync_now means B holds EVERY event of A after THAT pull
       // (no "applied > 0" escape: partial delivery is not a success).

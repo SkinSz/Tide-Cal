@@ -18,6 +18,7 @@ import { makeEntityMutator } from "../src/persistence/bridges/sync_service.ts";
 import { createSyncEngine, HELD_SESSIONS_BEFORE_NOTICE } from "../src/sync/sync_engine.ts";
 import type { SyncMessage, SyncTransport } from "../src/sync/sync_engine.ts";
 import type { ChangeRecord } from "../src/sync/change_record.ts";
+import { answerOf } from "./session_helpers.ts";
 import { resolvedHint, humanReason } from "../frontend/sync_errors.ts";
 
 const SELF = "d-self", P = "d-editor", GHOST = "d-ghost";
@@ -46,11 +47,11 @@ const heldEdit = (seq = 1): ChangeRecord => ({
 } as ChangeRecord);
 
 function peer(records: ChangeRecord[], clock: Record<string, number>): SyncTransport {
-  const queue: SyncMessage[] = [{ v: 1, type: "HELLO", device_clock: clock }];
+  const queue: SyncMessage[] = [{ v: 1, type: "HELLO", device_clock: clock, servable_upto: clock }];
   return {
     async send(m: SyncMessage) {
-      if (m.type === "CHANGES_REQUEST") queue.push({ v: 1, type: "CHANGES_BATCH", changes: records });
-      if (m.type === "CHANGES_ACK") queue.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+      if (m.type === "CHANGES_REQUEST") queue.push(...answerOf(records, m));
+      if (m.type === "CHANGES_ACK") queue.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     },
     async receive() { return queue.shift() ?? null; },
   };

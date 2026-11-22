@@ -8,6 +8,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { spawn } from "node:child_process";
 import { createServer, connect, type Server, type Socket } from "node:net";
+import { JARGON } from "./completion_rule_helpers.ts";
 import { RealSidecar, announce, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 
 const TAG = "handshake-labels";
@@ -33,7 +34,7 @@ afterAll(async () => {
 });
 
 // TD-111: the reason is carried inside the per-address attempt list ("no address synced: ...").
-const GENERIC = /Could not connect to the other device \(/;
+const GENERIC = /^Could not connect to /;
 const NEVER = /incompatible|update tide|different version/i;
 
 async function fake(onConn: (s: Socket) => void): Promise<number> {
@@ -66,9 +67,18 @@ describe("generic outcome (no evidence of a version mismatch)", () => {
   ];
   for (const [name, handler] of cases) {
     test(name, { timeout: 30_000 }, async () => {
+      const before = dialer.stderr.length;
       const msg = await pullError(await fake(handler));
       expect(msg).toMatch(GENERIC);
+      expect(msg, "no internal jargon reaches the window").not.toMatch(JARGON);
       expect(msg).not.toMatch(NEVER);
+      // The transport's own generic label is pinned in the LOG (the window only gets the plain sentence).
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !dialer.stderr.slice(before).some((l) => /Could not connect to the other device \(/.test(l))) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(dialer.stderr.slice(before).join("\n"), "the generic handshake label is logged").toMatch(/Could not connect to the other device \(/);
+      expect(dialer.stderr.slice(before).join("\n")).not.toMatch(NEVER);
     });
   }
 

@@ -103,8 +103,8 @@ test("engine counter on a differing copy delivered in a session", async () => {
   const next = storedRecord(b, a, 3);
   const script: Array<SyncMessage> = [
     // peer advertises one seq more than b holds, so b requests and receives a batch
-    { v: 1, type: "HELLO", device_clock: { [a.identity.deviceId]: 4 } },
-    { v: 1, type: "CHANGES_BATCH", changes: [forged, { ...next, local_seq: 4, change_id: `${a.identity.deviceId}:4`, field_path: "description", payload: { value: "x" } }] },
+    { v: 1, type: "HELLO", device_clock: { [a.identity.deviceId]: 4 }, servable_upto: { [a.identity.deviceId]: 4 } },
+    { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: [forged, { ...next, local_seq: 4, change_id: `${a.identity.deviceId}:4`, field_path: "description", payload: { value: "x" } }] },
   ];
   const t: SyncTransport = {
     async send() {},

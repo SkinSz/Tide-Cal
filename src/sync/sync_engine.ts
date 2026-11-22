@@ -59,6 +59,7 @@ import {
   type SnapshotEntry,
 } from "./full_state.ts";
 import {
+  GAP_ROUND_LIMIT,
   OfferDedup,
   TriggerStateTracker,
   offerSessionKey,
@@ -146,19 +147,52 @@ function sigFromHex(hex: string): Uint8Array {
 }
 
 export type SyncMessage =
-  | { v: 1; type: "HELLO"; device_clock: VC }
+  | {
+      v: 1;
+      type: "HELLO";
+      /** Knowledge (DC-02): everything this device has heard about. */
+      device_clock: VC;
+      /**
+       * Completion rule C1: per origin device, the highest sequence number this
+       * device can actually SERVE (every change from 1 up to it is stored).
+       */
+      servable_upto: VC;
+    }
   | {
       v: 1;
       type: "CHANGES_REQUEST";
+      /** Completion rule M1: chosen by the receiver, echoed by BATCH and END. */
+      request_id: number;
       ranges: Array<{ device_id: string; lo: number; hi: number }>;
     }
   | {
       v: 1;
       type: "CHANGES_BATCH";
+      request_id: number;
       changes: ChangeRecord[];
-      remaining_ranges?: Array<{ device_id: string; lo: number; hi: number }>;
     }
-  | { v: 1; type: "CHANGES_ACK"; applied_upto: Record<string, number> }
+  | {
+      v: 1;
+      /** Completion rule M2: ends the answer to one request. */
+      type: "CHANGES_END";
+      request_id: number;
+      ranges: Array<{
+        device_id: string;
+        lo: number;
+        hi: number;
+        /** Highest sequence number actually sent for this range (lo - 1 when none). */
+        served_upto: number;
+        /** Number of records actually sent for this range. */
+        count: number;
+      }>;
+    }
+  | {
+      v: 1;
+      type: "CHANGES_ACK";
+      applied_upto: Record<string, number>;
+      /** Completion rule M4: true only when the sender's pull COMPLETED (O1). */
+      complete: boolean;
+    }
   // --- DC-08 §3.6 full-state handshake carriers (DC-09 owns WHEN) ---
   | {
       v: 1;
@@ -245,26 +279,6 @@ export class PeerRevokedCutoff extends Error {
  * can tell "closed after handshake" (e.g. the peer refused us at its trust
  * gate) from "unreachable" (connect/handshake failure).
  */
-/**
- * The peer's stream ended before the session protocol had completed (DC-08
- * Appendix C.6: completion = HELLO exchanged, every requested CHANGES_BATCH
- * received, and the peer's CHANGES_ACK seen). Never a success.
- */
-export class SessionIncompleteError extends Error {
-  constructor(
-    readonly phase: "pull" | "ack",
-    /** What the session had done when it ended (already applied stays applied). */
-    readonly stats: SessionStats,
-  ) {
-    super(
-      phase === "pull"
-        ? "The other device closed the connection before it sent all the changes."
-        : "The other device closed the connection before the sync was finished.",
-    );
-    this.name = "SessionIncompleteError";
-  }
-}
-
 export class PeerClosedBeforeHelloError extends Error {
   constructor() {
     super("protocol violation: expected HELLO, got closed");
@@ -403,6 +417,41 @@ export interface SessionStats {
    * counted (getHelloClockAnomalyCount).
    */
   helloClockAnomaly?: boolean;
+  /** Completion rule M1/M2: CHANGES_REQUEST messages this side sent in the session. */
+  requestsSent: number;
+  /**
+   * Completion rule O1-O3: how THIS side's pull ended. Absent only when the
+   * session ended before the pull phase decided (a failed session) or was cut
+   * off by a revocation.
+   */
+  outcome?: PullOutcome;
+  /**
+   * Completion rule S1-S3: what this side knows about the OTHER side's pull,
+   * from the other side's final CHANGES_ACK ("complete"). No ACK = may not
+   * have received everything.
+   */
+  peerReceived?: "complete" | "may_not_have_all";
+  /** The connection ended (or failed) during the pull: nothing more is sent or served. */
+  connectionEnded?: boolean;
+}
+
+/**
+ * Completion rule (DC-08 Appendix D): the outcome of one pull, decided by the
+ * receiver. A clean close or an acknowledgement is never evidence of
+ * completeness; only the count of needed numbers that are APPLIED or resolved
+ * (C4) is.
+ */
+export interface PullOutcome {
+  state: "complete" | "incomplete";
+  /** C3: numbers needed from this peer at the start of the pull. */
+  needed: number;
+  /** Of those, applied or resolved at the end. */
+  received: number;
+  reason?: "interrupted" | "held" | "not_servable";
+  /** reason held: the origin device whose change never arrived. */
+  held_origin?: string;
+  /** reason not_servable: how many changes the peer announced but could not send. */
+  unservable?: number;
 }
 
 /**
@@ -691,6 +740,8 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
 
   /** Changes held in the current session that were not applied later in it. */
   const sessionHeld = new Map<string, ChangeRecord>();
+  /** receivedApplied when a change was last held: a retry can only help if something applied after it. */
+  let appliedAtLastHold = -1;
   const heldKey = (r: ChangeRecord): string => `${r.device_id}#${r.local_seq}`;
   function noteHeldAtSessionEnd(): void {
     gcHeldChanges(deps.db);
@@ -712,6 +763,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
 
   async function runSession(transport: SyncTransport): Promise<SessionStats> {
     sessionHeld.clear();
+    appliedAtLastHold = -1;
     sessionTransport = transport;
     const stats: SessionStats = {
       sent: 0,
@@ -720,11 +772,19 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       receivedDuplicate: 0,
       receivedQuarantined: 0,
       receivedDroppedIntake: 0,
+      requestsSent: 0,
     };
     try {
       return await runSessionInner(transport, stats);
     } catch (err) {
-      if (!(err instanceof PeerRevokedCutoff)) throw err;
+      if (!(err instanceof PeerRevokedCutoff)) {
+        // The caller reports a failed session with what had been decided so
+        // far (its pull outcome, what the peer acknowledged).
+        if (typeof err === "object" && err !== null) {
+          (err as { sessionStats?: SessionStats }).sessionStats = stats;
+        }
+        throw err;
+      }
       // DC-08 §3.7: close the session cleanly; nothing further is sent.
       try {
         transport.close?.();
@@ -748,6 +808,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // DC-09 §3.5: offers_made_this_session is in-memory only; a new session
     // gets fresh dedup state.
     sessionDedup = new OfferDedup();
+    gapRounds = 0;
     // Pkg7 review (finding 1, sev 4): the stash is engine-scoped and must be
     // per-session too. A stale stashed CHANGES_ACK from session N-1 would be
     // consumed by the new stash-first barrier consult and satisfy the
@@ -769,6 +830,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       v: 1,
       type: "HELLO",
       device_clock: getDeviceClockDb(),
+      servable_upto: computeServableUpto(),
     };
     await transport.send(hello);
     stats.sent++;
@@ -779,6 +841,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       () => receiveIdleBounded(nextMessage(transport), "HELLO"),
       "HELLO",
     );
+    assertServableUpto(peerHello.servable_upto);
     advancePeerKnowledge(peerHello.device_clock);
     // Stable key for per-peer trigger state (§3.1: streaks are per-peer,
     // per-direction). Prefer the configured peer id; fall back to the
@@ -793,63 +856,111 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // --- DC-10 §2.2: push our full revocation queue for this peer ---
     await pushRevocationQueue(transport, stats);
 
-    // --- pull what we need ---
-    // Pkg5b (QA M-4): exclude self-produced sequences — our own seqs are
-    // local by definition, and requesting them back left the range
-    // permanently unservable-by-advancement, firing Trigger A on every
-    // session between converged peers (see neededRanges doc).
-    let ranges = clampRevoked(
-      neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId),
-    );
-    let gapRetries = 0;
-    // M-5: absolute cap on total pull iterations. A peer that keeps changing
-    // its advertised ranges must not extend the loop forever; gapRetries
-    // still bounds consecutive no-progress rounds on top of this.
-    let pullIterations = 0;
-    while (
-      ranges.length > 0 &&
-      gapRetries < 2 &&
-      pullIterations < 10
-    ) {
-      pullIterations++;
-      await transport.send({ v: 1, type: "CHANGES_REQUEST", ranges });
+    // --- pull what we need (completion rule C2-C4, M1-M3, O1-O3) ---
+    // C2: the session target is what the peer announced it can SERVE
+    // (never its device_clock, which also holds numbers it only heard of),
+    // lowered to the cutoff of a removed device (DC-27). It never moves.
+    // Pkg5b (QA M-4): self-produced sequences are never needed.
+    const target = pullTarget(peerHello.servable_upto);
+    const neededTotal = missingNumbers(target);
+    let unservable = 0;
+    let interrupted: { detail?: string } | undefined;
+    // M2: ONE request at a time; its answer is read up to its CHANGES_END
+    // before the next request. A new request follows only after PROGRESS (a
+    // change held for a prerequisite may become applicable once the
+    // prerequisite arrived in the same answer). It never follows a round
+    // without progress (a retry cannot help a held change, A4), an answer that
+    // says the peer cannot send something (M3), or an interrupted connection.
+    // Every round strictly lowers the missing count, so no round bound exists
+    // that could end a session.
+    let missingBefore = neededTotal;
+    for (;;) {
+      const ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId));
+      if (ranges.length === 0) break;
+      const requestId = stats.requestsSent + 1;
+      await transport.send({ v: 1, type: "CHANGES_REQUEST", request_id: requestId, ranges });
       stats.sent++;
-      const batch = await expectBatchOrPeerRequest(nextMessage(transport), transport, stats);
-      // A null here is end-of-stream (any other message type is stashed and
-      // waited past by expectBatchOrPeerRequest). The batch we asked for never
-      // came: the session is incomplete, never a success (DC-08 C.6).
-      if (batch === null) throw new SessionIncompleteError("pull", stats);
-      const notYetBefore = stats.receivedNotApplicableYet ?? 0;
-      applyBatch(batch.changes, stats);
-      const before = JSON.stringify(ranges);
-      ranges = clampRevoked(
-        batch.remaining_ranges ??
-          neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId),
-      );
-      if (
-        JSON.stringify(ranges) === before &&
-        (stats.receivedNotApplicableYet ?? 0) > notYetBefore
-      ) {
-        // No progress because a change is not applicable yet (its entity's
-        // creating change has not arrived). That is NOT an unservable gap
-        // (DC-09 Trigger A): do not count a gap round and do not offer a
-        // snapshot. The read position is held; the next pull retries.
+      stats.requestsSent++;
+      const answer = await readAnswer(requestId, ranges, nextMessage(transport), transport, stats);
+      if (answer.kind === "interrupted") {
+        interrupted = { detail: answer.detail };
         break;
       }
-      if (JSON.stringify(ranges) === before) {
-        gapRetries++; // unservable gap (compacted on peer): DC-09 Trigger A
-        triggers.recordGapRound(peerKey);
-      } else {
-        gapRetries = 0;
-        triggers.resetStreak(peerKey); // servable outcome resets (§3.1)
+      unservable += answer.unservable;
+      const missingNow = missingNumbers(target);
+      if (answer.unservable > 0 || missingNow >= missingBefore) break;
+      // A change still held is only worth asking for again if something was
+      // applied AFTER it was held (its prerequisite may have arrived since).
+      if (sessionHeld.size > 0 && stats.receivedApplied === appliedAtLastHold) break;
+      missingBefore = missingNow;
+    }
+    const missingAtEnd = missingNumbers(target);
+    const received = Math.max(0, neededTotal - missingAtEnd);
+    if (interrupted !== undefined) {
+      // O1: the pull is COMPLETE when every needed number is HAVE, even if the
+      // connection ended before the CHANGES_END arrived (a clean end proves
+      // nothing, and here nothing is missing). Otherwise it is INCOMPLETE.
+      stats.outcome =
+        missingAtEnd === 0
+          ? { state: "complete", needed: neededTotal, received }
+          : {
+              state: "incomplete",
+              needed: neededTotal,
+              received,
+              reason: "interrupted",
+              ...(interrupted.detail !== undefined ? { detail: interrupted.detail } : {}),
+            };
+      stats.connectionEnded = true;
+      if (missingAtEnd === 0) {
+        // The final ACK goes out if the connection still allows it (M4).
+        try {
+          await transport.send({ v: 1, type: "CHANGES_ACK", applied_upto: snapshotAppliedUpto(), complete: true });
+          stats.sent++;
+        } catch {
+          /* the connection is gone; the peer sees no ACK (S3) */
+        }
       }
+      // Nothing more is served. The peer learns the outcome only from the ACK, if any (S3).
+      stats.peerReceived = "may_not_have_all";
+      try {
+        transport.close?.();
+      } catch {
+        /* close must never mask the session's own outcome */
+      }
+      return stats;
+    }
+    if (deps.snapshots === true && unservable === 0 && hasKnowledgeGap(peerHello.device_clock, target)) {
+      // DC-09 Trigger A (snapshots on only): the peer KNOWS of changes it
+      // cannot serve (compacted history). They are not part of this pull's
+      // target (C1), so they do not change its outcome; they drive the offer.
+      recordGapRounds(peerKey);
+    }
+    if (unservable > 0) {
+      // DC-09 Trigger A bookkeeping: a number the peer announced but cannot serve.
+      recordGapRounds(peerKey);
+      stats.outcome = { state: "incomplete", needed: neededTotal, received, reason: "not_servable", unservable };
+    } else if (missingAtEnd > 0) {
+      const heldRecord = sessionHeld.values().next().value as ChangeRecord | undefined;
+      stats.outcome = {
+        state: "incomplete",
+        needed: neededTotal,
+        received,
+        reason: "held",
+        held_origin:
+          heldRecord !== undefined
+            ? (missingPrerequisiteOrigin(deps.db, heldRecord) ?? heldRecord.device_id)
+            : deps.peerDeviceId,
+      };
+    } else {
+      stats.outcome = { state: "complete", needed: neededTotal, received };
+      if (gapRounds === 0) triggers.resetStreak(peerKey); // servable outcome resets (§3.1)
     }
 
     // --- DC-09 §3 Trigger A: persistent unservable gaps -> FULL_STATE_OFFER
     // (the once-per-session-per-direction dedup of §3.5 applies) ---
     // Snapshots are off by default in this release: no offer is made, the
     // unserved range is requested again next session.
-    if (deps.snapshots === true && gapRetries > 0 && triggers.shouldOfferTriggerA(peerKey)) {
+    if (deps.snapshots === true && gapRounds > 0 && triggers.shouldOfferTriggerA(peerKey)) {
       const key = offerSessionKey(deps.selfDeviceId, peerKey, "OUTGOING");
       if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
         sessionDedup.markOffered(key);
@@ -883,13 +994,20 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       v: 1,
       type: "CHANGES_ACK",
       applied_upto: snapshotAppliedUpto(),
+      // M4: true only when this side's pull COMPLETED; the serving side must
+      // never report success for something this side did not get.
+      complete: stats.outcome?.state === "complete",
     };
     await transport.send(ack);
     stats.sent++;
 
     // --- serve the peer's pull until the peer's session-end ACK / EOF ---
     try {
-      await serveRequests(nextMessage(transport), transport, peerHello.device_clock, stats, 2, true);
+      await serveRequests(nextMessage(transport), transport, stats, 2, true);
+    } catch (e) {
+      // The pull is decided; a peer that then goes silent for the idle bound
+      // gives no final ACK (S3). The bound ends the session, it does not fail it (O2).
+      if (!(e instanceof SyncIdleTimeoutError)) throw e;
     } finally {
       // TD-020: deterministic end-of-session EOF. runSession never closed
       // the transport, so a side that finishes its barrier (peer ACK seen,
@@ -905,13 +1023,15 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       }
     }
 
+    // S1-S3: the serving side learns the other side's outcome only from its
+    // final ACK; no ACK (the connection ended) means it may not have everything.
+    if (!peerAckSeen) stats.peerReceived = "may_not_have_all";
     return stats;
   }
 
   async function serveRequests(
     nextMessage: (t: SyncTransport) => Promise<SyncMessage | null>,
     transport: SyncTransport,
-    peerClock: VC,
     stats: SessionStats,
     /** stop when the queue is quiet for this many poll ticks */
     quietTicks = 2,
@@ -958,16 +1078,10 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         : await receiveWithTimeout(() => nextMessage(transport), 5);
       if (msg === null) {
         if (untilPeerAck) {
-          // DC-08 A.2.2: a clean end after our own pull is a valid session
-          // end. But if the peer left WITHOUT its ACK and we still need
-          // changes from it, our pull never completed: not a success
-          // (Appendix C.6).
-          if (
-            !peerAckSeen &&
-            clampRevoked(neededRanges(holder.knowledge, peerClock, deps.selfDeviceId)).length > 0
-          ) {
-            throw new SessionIncompleteError("ack", stats);
-          }
+          // DC-08 A.2.2: a clean end after our own pull is a valid end of
+          // the barrier. It proves nothing about the pull, whose outcome was
+          // decided from what was received (completion rule); and it is no
+          // acknowledgement from the peer (S3).
           return;
         }
         quiet++;
@@ -995,7 +1109,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   ): Promise<boolean> {
     switch (msg.type) {
       case "CHANGES_REQUEST": {
-        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
+        await answerRequest(transport, msg, stats, true);
         return false;
       }
       case "CHANGES_BATCH":
@@ -1008,8 +1122,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         applyIncomingSnapshot(msg, stats);
         return false;
       case "CHANGES_ACK":
-        peerAckSeen = true;
-        mergeAckIntoLastKnownClock(msg.applied_upto);
+        noteAck(msg, stats);
         if (barrierMode) {
           // TD-020: joint terminator seen — drain what remains (bounded)
           // so siblings (REVOCATIONS_ACK, late batches) are not stranded.
@@ -1047,13 +1160,12 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       const msg = await receiveWithTimeout(() => nextMessage(transport), 5);
       if (msg === null) return; // EOF: nothing further can arrive
       if (msg.type === "CHANGES_REQUEST") {
-        // Pkg7 review (finding 5): stats.sent per batch, like serveRequests.
-        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
+        // Pkg7 review (finding 5): stats.sent per message, like serveRequests.
+        await answerRequest(transport, msg, stats, true);
       } else if (msg.type === "CHANGES_BATCH") {
         applyBatch(msg.changes, stats);
       } else if (msg.type === "CHANGES_ACK") {
-        peerAckSeen = true;
-        mergeAckIntoLastKnownClock(msg.applied_upto); // duplicate terminator: no-op
+        noteAck(msg, stats); // duplicate terminator: no-op
       } else if (msg.type === "HELLO") {
         advancePeerKnowledge(msg.device_clock);
       } else if (msg.type === "REVOCATION_RECORDS") {
@@ -1071,28 +1183,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         // 14 makes the redelivery harmless.
       }
     }
-  }
-
-  /** Expect a CHANGES_BATCH; tolerate the interleaved peer request. */
-  async function expectBatchOrPeerRequest(
-    nextMessage: () => Promise<SyncMessage | null>,
-    transport: SyncTransport,
-    stats: SessionStats,
-  ): Promise<Extract<SyncMessage, { type: "CHANGES_BATCH" }> | null> {
-    // Pkg4 (QA M-3): bounded — this is THE defect point. After soliciting
-    // CHANGES_REQUEST the initiator used to await the next message with no
-    // timeout at all: a responder that stalls or dies without FIN (laptop
-    // sleep, power loss, NAT timeout) hung runSession — and therefore
-    // sync_now — forever. Now one idle window bounds the wait.
-    const msg = await receiveIdleBounded(nextMessage, "pull/CHANGES_BATCH");
-    if (msg !== null && msg.type !== "CHANGES_BATCH") {
-      // Interleaved peer traffic (e.g., their CHANGES_REQUEST): stash and
-      // keep waiting for our batch.
-      stashed.push(msg);
-      return expectBatch(nextMessage, transport, stats);
-    }
-    if (msg === null) return null;
-    return msg;
   }
 
   /** The peer's CHANGES_ACK (joint session terminator) was seen this session. */
@@ -1117,28 +1207,58 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     return stashed.shift() ?? null;
   }
 
-  async function expectBatch(
-    nextMessage: () => Promise<SyncMessage | null>,
+  /**
+   * Completion rule M2: read the answer to ONE request: every CHANGES_BATCH
+   * up to the matching CHANGES_END. Interleaved traffic of the peer (its own
+   * request, its ACK, revocations) is handled inline. The end of the
+   * connection, or a failing receive, before the CHANGES_END ends the pull
+   * INCOMPLETE ("interrupted"); it is never taken as completion. Returns how
+   * many requested numbers the peer said it could not send (M3: counted from
+   * the records it sent per range, so a gap in the MIDDLE of a range shows too).
+   */
+  async function readAnswer(
+    requestId: number,
+    asked: Array<{ device_id: string; lo: number; hi: number }>,
+    firstNext: () => Promise<SyncMessage | null>,
     transport: SyncTransport,
     stats: SessionStats,
-  ): Promise<Extract<SyncMessage, { type: "CHANGES_BATCH" }> | null> {
+  ): Promise<{ kind: "end"; unservable: number } | { kind: "interrupted"; detail?: string }> {
+    let batchRecords = 0;
+    const nextMessage = firstNext;
     for (;;) {
-      // Pkg4 (QA M-3): bounded — the multi-round pull path (interleaved peer
-      // traffic lands here too) must never block without an idle bound.
-      const msg =
-        stashed.length > 0
-          ? drainStashed()
-          : await receiveIdleBounded(nextMessage, "pull/CHANGES_BATCH");
-      if (msg === null) return null;
-      if (msg.type === "CHANGES_BATCH" && msg.v === 1) return msg;
-      // any other message type while pulling: handle inline
-      if (msg.type === "CHANGES_REQUEST") {
-        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, false);
+      let msg: SyncMessage | null;
+      if (stashed.length > 0) {
+        msg = drainStashed();
+      } else {
+        try {
+          msg = await receiveIdleBounded(nextMessage, "pull/CHANGES_BATCH");
+        } catch (e) {
+          // A revoked peer ends the session as itself. A connection that
+          // failed or ended, or a peer that went silent for the idle bound, is
+          // an interruption: a bound may only END a pull INCOMPLETE (O2), and
+          // FAILED is reserved for a session that could not run (O4).
+          if (e instanceof PeerRevokedCutoff) throw e;
+          return { kind: "interrupted", detail: e instanceof Error ? e.message : String(e) };
+        }
+      }
+      if (msg === null) return { kind: "interrupted" };
+      if (msg.type === "CHANGES_BATCH" && msg.v === 1) {
+        if (msg.request_id !== requestId || !Array.isArray(msg.changes)) {
+          throw new Error("protocol violation: CHANGES_BATCH does not belong to the open request");
+        }
+        batchRecords += msg.changes.length;
+        applyBatch(msg.changes, stats);
+      } else if (msg.type === "CHANGES_END" && msg.v === 1) {
+        if (msg.request_id !== requestId) {
+          throw new Error("protocol violation: CHANGES_END does not belong to the open request");
+        }
+        return { kind: "end", unservable: checkEnd(msg, asked, batchRecords) };
+      } else if (msg.type === "CHANGES_REQUEST") {
+        await answerRequest(transport, msg, stats, false);
       } else if (msg.type === "HELLO") {
         advancePeerKnowledge(msg.device_clock);
       } else if (msg.type === "CHANGES_ACK") {
-        peerAckSeen = true;
-        mergeAckIntoLastKnownClock(msg.applied_upto);
+        noteAck(msg, stats);
       } else if (msg.type === "FULL_STATE_OFFER") {
         await handleIncomingOffer(msg, nextMessage, transport, stats);
       } else if (msg.type === "FULL_STATE_SNAPSHOT") {
@@ -1149,6 +1269,146 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         handleRevocationsAck(msg);
       }
     }
+  }
+
+  /**
+   * M2/M3: compare the CHANGES_END with what was asked. Every asked range
+   * must be answered; the number of records sent per range is compared with
+   * the size of the range (so a gap anywhere in it counts, not only a short
+   * tail); the records that arrived as batches must add up to the counts.
+   */
+  function checkEnd(
+    end: Extract<SyncMessage, { type: "CHANGES_END" }>,
+    asked: Array<{ device_id: string; lo: number; hi: number }>,
+    batchRecords: number,
+  ): number {
+    if (!Array.isArray(end.ranges)) throw new Error("protocol violation: CHANGES_END without ranges");
+    let unservable = 0;
+    let counted = 0;
+    for (const r of asked) {
+      const e = end.ranges.find((x) => x?.device_id === r.device_id && x.lo === r.lo && x.hi === r.hi);
+      const size = r.hi - r.lo + 1;
+      if (
+        e === undefined ||
+        !Number.isInteger(e.count) ||
+        e.count < 0 ||
+        e.count > size ||
+        !Number.isInteger(e.served_upto)
+      ) {
+        throw new Error("protocol violation: CHANGES_END does not answer the requested range");
+      }
+      counted += e.count;
+      unservable += size - e.count;
+    }
+    if (counted !== batchRecords) {
+      throw new Error("protocol violation: CHANGES_END count differs from the records received");
+    }
+    return unservable;
+  }
+
+  /** The peer's final ACK (M4): joint session terminator, and what it got (S1-S3). */
+  function noteAck(msg: Extract<SyncMessage, { type: "CHANGES_ACK" }>, stats: SessionStats): void {
+    if (typeof msg.complete !== "boolean") {
+      throw new Error("protocol violation: CHANGES_ACK without a complete flag");
+    }
+    peerAckSeen = true;
+    stats.peerReceived = msg.complete ? "complete" : "may_not_have_all";
+    mergeAckIntoLastKnownClock(msg.applied_upto);
+  }
+
+  /**
+   * C1: per origin device, the highest sequence number that can actually be
+   * SERVED: every change from 1 up to it is stored here. device_clock also
+   * holds numbers only heard about (TD-072) and is not used for this.
+   */
+  function computeServableUpto(): VC {
+    const out: VC = {};
+    const rows = deps.db
+      .prepare(
+        `SELECT device_id AS d, MIN(local_seq) AS mn, MAX(local_seq) AS mx, COUNT(*) AS n
+         FROM changes GROUP BY device_id`,
+      )
+      .all() as Array<{ d: string; mn: number; mx: number; n: number }>;
+    // The end of the first run of stored seqs: the lowest stored seq whose successor is missing.
+    const firstRunEnd = deps.db.prepare(
+      `SELECT MIN(c.local_seq) AS e FROM changes c
+       WHERE c.device_id = ?
+         AND NOT EXISTS (SELECT 1 FROM changes n WHERE n.device_id = c.device_id AND n.local_seq = c.local_seq + 1)`,
+    );
+    for (const r of rows) {
+      // C1: the first unbroken run of stored changes, normally from 1. A history
+      // that was compacted (dormant DC-06 sweep) starts at its floor: it is
+      // announced from there, so the receiver's request shows the part that is
+      // gone (M3) and the other devices that still hold it can serve it.
+      if (r.n === r.mx - r.mn + 1) {
+        out[r.d] = r.mx;
+        continue;
+      }
+      const e = (firstRunEnd.get(r.d) as { e: number | null }).e;
+      if (e !== null) out[r.d] = e;
+    }
+    return out;
+  }
+
+  /**
+   * DC-09 §3.1: Trigger A needs GAP_ROUND_LIMIT consecutive failed rounds. The
+   * single answer already shows the gap and a second identical request cannot
+   * change it (M3), so the session books the rounds it would have repeated.
+   */
+  function recordGapRounds(peerKey: string): void {
+    gapRounds = GAP_ROUND_LIMIT;
+    for (let i = 0; i < GAP_ROUND_LIMIT; i++) triggers.recordGapRound(peerKey);
+  }
+  let gapRounds = 0;
+
+  /** The peer's device_clock names changes above what it can serve and above what we hold. */
+  function hasKnowledgeGap(peerClock: VC, target: VC): boolean {
+    for (const [d, n] of Object.entries(peerClock)) {
+      if (d === deps.selfDeviceId) continue;
+      if (n > Math.max(target[d] ?? 0, appliedThrough(holder.knowledge, d))) return true;
+    }
+    return false;
+  }
+
+  function assertServableUpto(v: unknown): void {
+    if (typeof v !== "object" || v === null || Array.isArray(v)) {
+      throw new Error("protocol violation: HELLO without servable_upto");
+    }
+    for (const n of Object.values(v)) {
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
+        throw new Error("protocol violation: HELLO servable_upto is malformed");
+      }
+    }
+  }
+
+  /** C2: the session target per origin: what the peer can serve, lowered to a removed device's cutoff. */
+  function pullTarget(servable: VC): VC {
+    const cutoffs = currentCutoffs();
+    const out: VC = {};
+    for (const [d, n] of Object.entries(servable)) {
+      const c = cutoffs.get(d);
+      out[d] = c === undefined ? n : Math.min(n, c);
+    }
+    return out;
+  }
+
+  /**
+   * C3/C4: how many numbers up to the target are still not HAVE: not applied
+   * and not resolved (skipped / quarantined / counted done). A buffered or
+   * held change is not applied and counts as missing.
+   */
+  function missingNumbers(target: VC): number {
+    let total = 0;
+    for (const [d, t] of Object.entries(target)) {
+      if (d === deps.selfDeviceId) continue;
+      const have = appliedThrough(holder.knowledge, d);
+      if (t <= have) continue;
+      let n = t - have;
+      const skipped = holder.knowledge.skipped?.get(d);
+      if (skipped !== undefined) for (const q of skipped) if (q > have && q <= t) n--;
+      total += n;
+    }
+    return total;
   }
 
   // -------------------------------------------------------------------------
@@ -1457,21 +1717,52 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   }
 
   /**
-   * DC-08 Appendix C.4: answer one CHANGES_REQUEST with byte-sized batches
-   * (BATCH_TARGET_BYTES, record cap maxBatch), or one empty batch when
-   * nothing matches. `countSent` keeps each call site's existing stats.
+   * Completion rule M2 + DC-08 Appendix C.4: answer one CHANGES_REQUEST with
+   * zero or more byte-sized CHANGES_BATCH messages and then exactly one
+   * CHANGES_END carrying the request number and, per requested range, the
+   * highest sequence number actually sent and the number of records sent.
+   * `countSent` keeps each call site's existing stats.
    */
-  async function sendChangesBatches(
+  async function answerRequest(
     transport: SyncTransport,
-    changes: ChangeRecord[],
+    req: Extract<SyncMessage, { type: "CHANGES_REQUEST" }>,
     stats: SessionStats,
     countSent: boolean,
   ): Promise<void> {
-    const batches = changes.length === 0 ? [[]] : splitChangesByBytes(changes, BATCH_TARGET_BYTES, maxBatch);
-    for (const slice of batches) {
-      await transport.send({ v: 1, type: "CHANGES_BATCH", changes: slice });
-      if (countSent) stats.sent++;
+    if (!Number.isInteger(req.request_id) || !Array.isArray(req.ranges)) {
+      throw new Error("protocol violation: malformed CHANGES_REQUEST");
     }
+    assertPeerNotRevoked();
+    const all: ChangeRecord[] = [];
+    const info: Array<{ device_id: string; lo: number; hi: number; served_upto: number; count: number }> = [];
+    for (const r of req.ranges) {
+      if (
+        typeof r?.device_id !== "string" ||
+        !Number.isInteger(r.lo) ||
+        !Number.isInteger(r.hi) ||
+        r.lo < 1 ||
+        r.hi < r.lo
+      ) {
+        throw new Error("protocol violation: malformed CHANGES_REQUEST range");
+      }
+      const recs = fetchRange(r);
+      all.push(...recs);
+      info.push({
+        device_id: r.device_id,
+        lo: r.lo,
+        hi: r.hi,
+        served_upto: recs.length === 0 ? r.lo - 1 : recs[recs.length - 1]!.local_seq,
+        count: recs.length,
+      });
+    }
+    if (all.length > 0) {
+      for (const slice of splitChangesByBytes(all, BATCH_TARGET_BYTES, maxBatch)) {
+        await transport.send({ v: 1, type: "CHANGES_BATCH", request_id: req.request_id, changes: slice });
+        if (countSent) stats.sent++;
+      }
+    }
+    await transport.send({ v: 1, type: "CHANGES_END", request_id: req.request_id, ranges: info });
+    if (countSent) stats.sent++;
   }
 
   /**
@@ -1696,6 +1987,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         // the next pull re-requests it. Counted and logged (stderr only).
         stats.receivedNotApplicableYet = (stats.receivedNotApplicableYet ?? 0) + 1;
         sessionHeld.set(heldKey(record), record);
+        appliedAtLastHold = stats.receivedApplied;
         console.warn(
           `[tide][sync] change ${record.device_id}#${record.local_seq} ` +
             `(${record.entity_type} ${record.entity_id} ${record.field_path}) ` +
@@ -1706,30 +1998,57 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       // window's ratio denominator (and can drive clean-window recovery).
       misbehavior.recordOk(producer);
     }
+    retryHeld(stats);
   }
 
-  function fetchRanges(
-    ranges: Array<{ device_id: string; lo: number; hi: number }>,
-  ): ChangeRecord[] {
-    assertPeerNotRevoked();
-    const out: ChangeRecord[] = [];
-    const stmt = deps.db.prepare(`
-      SELECT change_id, device_id, local_seq, entity_id, entity_type,
-             field_path, operation, payload, hlc_timestamp, causality_clock,
-             schema_version
-      FROM changes WHERE device_id = ? AND local_seq >= ? AND local_seq <= ?
-      ORDER BY local_seq`);
-    for (const r of ranges) {
-      const rows = stmt.all(r.device_id, r.lo, r.hi) as Array<Record<string, unknown>>;
-      for (const row of rows) {
-        out.push({
-          ...(row as unknown as ChangeRecord),
-          payload: JSON.parse(row.payload as string),
-          causality_clock: JSON.parse(row.causality_clock as string),
-        });
+  /**
+   * Held changes are retried within the session: after each batch is applied,
+   * every change held so far in this session (its entity or a change it
+   * depends on had not arrived) is tried again, and the rounds repeat while a
+   * round applies at least one; the first round without progress stops. What
+   * is still held afterwards stays held (counted as missing, C4) and is asked
+   * for again next sync. No request is sent for this: the records are in hand.
+   * (The engine before the batch work got the same effect by asking the peer
+   * for the held numbers a second time and receiving them again.)
+   */
+  function retryHeld(stats: SessionStats): void {
+    const cutoffs = currentCutoffs();
+    for (;;) {
+      let progress = false;
+      for (const record of [...sessionHeld.values()]) {
+        const cutoff = cutoffs.get(record.device_id);
+        if (cutoff !== undefined && record.local_seq > cutoff) continue;
+        const outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity);
+        if (outcome === "not_applicable") continue;
+        sessionHeld.delete(heldKey(record));
+        progress = true;
+        if (outcome === "applied") stats.receivedApplied++;
+        else if (outcome === "buffered") stats.receivedBuffered++;
+        else if (outcome === "quarantined") stats.receivedQuarantined++;
+        else if (outcome === "target_gone") stats.receivedTargetGone = (stats.receivedTargetGone ?? 0) + 1;
+        else stats.receivedDuplicate++;
       }
+      if (!progress) break;
     }
-    return out;
+    // What is still held was just tried with everything this session has delivered.
+    if (sessionHeld.size > 0) appliedAtLastHold = stats.receivedApplied;
+  }
+
+  function fetchRange(r: { device_id: string; lo: number; hi: number }): ChangeRecord[] {
+    const rows = deps.db
+      .prepare(
+        `SELECT change_id, device_id, local_seq, entity_id, entity_type,
+                field_path, operation, payload, hlc_timestamp, causality_clock,
+                schema_version
+         FROM changes WHERE device_id = ? AND local_seq >= ? AND local_seq <= ?
+         ORDER BY local_seq`,
+      )
+      .all(r.device_id, r.lo, r.hi) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      ...(row as unknown as ChangeRecord),
+      payload: JSON.parse(row.payload as string),
+      causality_clock: JSON.parse(row.causality_clock as string),
+    }));
   }
 
   function advancePeerKnowledge(peerClock: VC): void {

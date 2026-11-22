@@ -4,6 +4,7 @@
 //      requested again each session (bounded, no loop, no log spam);
 //  (b) an incoming offer is declined (counted, no ACCEPT) and nothing applies;
 //  (c) an unsolicited snapshot message is dropped, not applied.
+import { endOf } from "./session_helpers.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +31,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** Scripted peer: answers every CHANGES_REQUEST with an empty batch (the range cannot be served). */
+/** Scripted peer: answers every CHANGES_REQUEST with a CHANGES_END that sent nothing (the range cannot be served). */
 function peer(first: SyncMessage[], afterAck: SyncMessage[] = []): SyncTransport & { sent: SyncMessage[] } {
   const queue: SyncMessage[] = [...first];
   const sent: SyncMessage[] = [];
@@ -38,8 +39,8 @@ function peer(first: SyncMessage[], afterAck: SyncMessage[] = []): SyncTransport
     sent,
     async send(m: SyncMessage) {
       sent.push(m);
-      if (m.type === "CHANGES_REQUEST") queue.push({ v: 1, type: "CHANGES_BATCH", changes: [] });
-      if (m.type === "CHANGES_ACK") queue.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} }, ...afterAck);
+      if (m.type === "CHANGES_REQUEST") queue.push(endOf([], m.ranges, m.request_id));
+      if (m.type === "CHANGES_ACK") queue.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true }, ...afterAck);
     },
     async receive() {
       return queue.shift() ?? null;
@@ -53,10 +54,12 @@ test("(a) a persistent gap: zero FULL_STATE_OFFER over several sessions; re-requ
   const eng = engine();
   for (let i = 1; i <= 5; i++) {
     warn.mockClear();
-    const t = peer([{ v: 1, type: "HELLO", device_clock: { [PEER]: 5 } }]);
+    const t = peer([{ v: 1, type: "HELLO", device_clock: { [PEER]: 5 }, servable_upto: { [PEER]: 5 } }]);
     await eng.runSession(t);
     expect(count(t.sent, "FULL_STATE_OFFER"), `session ${i}: no offer`).toBe(0);
-    expect(count(t.sent, "CHANGES_REQUEST"), `session ${i}: requested again, bounded`).toBe(2);
+    // M3 (completion rule): requested again EACH SESSION, but only once per session; a number the
+    // peer cannot serve is not asked for again in the same session (it was 2: request + one gap retry).
+    expect(count(t.sent, "CHANGES_REQUEST"), `session ${i}: requested again, bounded`).toBe(1);
     expect(warn.mock.calls.length, `session ${i}: no log lines from the gap`).toBe(0);
   }
   expect(db.prepare("SELECT COUNT(*) c FROM changes").get()).toEqual({ c: 0 });
@@ -64,7 +67,7 @@ test("(a) a persistent gap: zero FULL_STATE_OFFER over several sessions; re-requ
 
 test("(b) an incoming FULL_STATE_OFFER is declined: counted, no ACCEPT, nothing applied", async () => {
   const t = peer([
-    { v: 1, type: "HELLO", device_clock: {} },
+    { v: 1, type: "HELLO", device_clock: {}, servable_upto: {} },
     { v: 1, type: "FULL_STATE_OFFER", snapshot_clock: { [PEER]: 1 }, sender_device_id: PEER },
   ]);
   const stats = await engine().runSession(t);
@@ -90,7 +93,7 @@ test("(c) an unsolicited FULL_STATE_SNAPSHOT message is dropped: counted, one st
     tombstones: [],
     final: true,
   };
-  const t = peer([{ v: 1, type: "HELLO", device_clock: {} }], [snap]);
+  const t = peer([{ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} }], [snap]);
   const stats = await engine().runSession(t);
   expect(stats.snapshotsDeclined).toBe(1);
   expect(warn.mock.calls.filter((c) => String(c[0]).includes("snapshot message dropped"))).toHaveLength(1);

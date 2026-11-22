@@ -6,6 +6,7 @@
 // SyncManager instances, real Noise_XX over loopback TCP, real SQLite files,
 // real pairing ceremonies. Engine-level only where a test needs to inject a
 // message a conforming peer never sends (TR-10).
+import { endOf } from "./session_helpers.ts";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1243,14 +1244,14 @@ test("M5/M8 after unpair the removed peer's still-open sending side cannot apply
   expect(pRecords.length).toBeGreaterThan(0);
   // W dials L and drives the protocol by hand up to L's barrier.
   const s = await connectSync(W.identity.privateKey, "127.0.0.1", L.port);
-  await s.transport.send({ v: 1, type: "HELLO", device_clock: {} });
+  await s.transport.send({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
   expect(await readUntil(s, "CHANGES_ACK")).toContain("CHANGES_ACK");
   expect(L.mgr.liveSessionCount(W.identity.deviceId)).toBe(1);
   // L unpairs W. session.done() only ends L's sending side (sock.end());
   // L's engine still reads. W sends at once, before it processes L's FIN.
   await L.mgr.unpairDevice(W.identity.deviceId, true);
-  await s.transport.send({ v: 1, type: "CHANGES_BATCH", changes: pRecords });
-  await s.transport.send({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+  await s.transport.send({ v: 1, type: "CHANGES_BATCH", request_id: 1, changes: pRecords });
+  await s.transport.send({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
   await waitFor(() => L.mgr.liveSessionCount(W.identity.deviceId) === 0, 5_000);
   s.done();
   await sleep(100);
@@ -1287,7 +1288,7 @@ async function injectAfterUnpair(inject: (L: Dev, P: Dev) => SyncMessage) {
     }),
   });
   const run = engine.runSession(t.transport);
-  t.push({ v: 1, type: "HELLO", device_clock: {} });
+  t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
   await waitFor(() => t.sent.some((m) => m.type === "CHANGES_ACK"));
   await unpairLocal(L.core.db, {
     deviceId: W.identity.deviceId,
@@ -1297,7 +1298,7 @@ async function injectAfterUnpair(inject: (L: Dev, P: Dev) => SyncMessage) {
   });
   const before = t.sent.length;
   t.push(inject(L, P));
-  t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+  t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
   t.push(null);
   const stats = (await run) as { peerRevoked?: boolean };
   return { L, P, stats, sentAfter: t.sent.slice(before).map((m) => m.type) };
@@ -1307,6 +1308,7 @@ test("M8 engine level: once the peer is revoked mid-session, its CHANGES_REQUEST
   const { stats, sentAfter } = await injectAfterUnpair((L) => ({
     v: 1,
     type: "CHANGES_REQUEST",
+    request_id: 1,
     ranges: [{ device_id: L.identity.deviceId, lo: 1, hi: maxSeq(L, L.identity.deviceId) }],
   }));
   expect(sentAfter).toEqual([]);
@@ -1562,13 +1564,13 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
       }),
     });
     const run = engine.runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     await waitFor(() => t.sent.some((m) => m.type === "CHANGES_ACK"));
     const snap = snapshotOf(P);
     expect(snap.applied_upto![W.identity.deviceId]).toBeGreaterThan(cutoff);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     t.push({ v: 1, type: "FULL_STATE_SNAPSHOT", snapshot_clock: snap.snapshot_clock, applied_upto: snap.applied_upto, entities: snap.entities, tombstones: snap.tombstones, final: true } as any);
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     const stats = await run;
     expect(stats.snapshotsDeclined).toBe(1);
@@ -1787,12 +1789,12 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     const { L, P, W, cutoff } = await setupUntainted();
     const t = scriptedTransport();
     const run = lEngine(L, P).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     // P asks for L's full state (Trigger A request), then accepts L's offer.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     t.push({ v: 1, type: "FULL_STATE_OFFER", snapshot_clock: {}, reason: "GAP_ROUNDS", sender_device_id: P.identity.deviceId } as any);
     t.push({ v: 1, type: "FULL_STATE_ACCEPT" });
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     await run;
     const expected = Object.fromEntries(
@@ -1813,7 +1815,7 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     const R = await recordHolder(L);
     const t = scriptedTransport();
     const run = lEngine(R, L).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     // Stream 1: the first message has no declaration (declined); its valid
     // `final` message is declined with it, and `final` ends the stream.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1823,7 +1825,7 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     // Stream 2, same session: valid, judged afresh, applies.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     t.push({ v: 1, type: "FULL_STATE_SNAPSHOT", snapshot_clock: snap.snapshot_clock, applied_upto: snap.applied_upto, entities: snap.entities, tombstones: snap.tombstones, final: true } as any);
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     const stats = await run;
     expect(stats.snapshotsDeclined).toBe(2);
@@ -1862,11 +1864,11 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     const versionsBefore = JSON.stringify(R.core.db.prepare("SELECT * FROM entity_versions ORDER BY 1").all());
     const t = scriptedTransport();
     const run = lEngine(R, P).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     t.push(m1!); // R holds no cutoff yet: accepted for staging
     t.push(recordMessage(L)); // now R holds C for W
     t.push(m2!); // declined: so is the stream as a whole
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     const stats = await run;
     expect(isKnownRevoked(R.core.db, W.identity.deviceId)).toBe(true);
@@ -1885,11 +1887,11 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     const [m1, m2] = twoMessages(snap);
     const t = scriptedTransport();
     const run = lEngine(R, L).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     t.push(m1!);
     t.push(recordMessage(L));
     t.push(m2!);
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     const stats = await run;
     expect(isKnownRevoked(R.core.db, W.identity.deviceId)).toBe(true);
@@ -1909,12 +1911,12 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     const R = await recordHolder(L);
     const t = scriptedTransport();
     const run = lEngine(R, L).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     t.push({ v: 1, type: "FULL_STATE_SNAPSHOT", snapshot_clock: snap.snapshot_clock, entities: snap.entities, tombstones: snap.tombstones, final: true } as any);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     t.push({ v: 1, type: "FULL_STATE_SNAPSHOT", snapshot_clock: snap.snapshot_clock, applied_upto: snap.applied_upto, entities: snap.entities, tombstones: snap.tombstones, final: true } as any);
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     const stats = await run;
     expect(stats.snapshotsDeclined).toBe(1);
@@ -1949,10 +1951,10 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     // W's seqs 2..3 are still needed and requested (clamped to C by V5).
     const t = scriptedTransport();
     const run = lEngine(R, L).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: { [w]: 5 } });
-    t.push({ v: 1, type: "CHANGES_BATCH", changes: [] });
-    t.push({ v: 1, type: "CHANGES_BATCH", changes: [] });
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: { [w]: 5 }, servable_upto: { [w]: 5 } });
+    // the answer to the one request: nothing for W 2..3 (CHANGES_END, M2)
+    t.push({ v: 1, type: "CHANGES_END", request_id: 1, ranges: [{ device_id: w, lo: 2, hi: 3, served_upto: 1, count: 0 }] });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: false });
     t.push(null);
     await run;
     const firstReq = t.sent.find((m) => m.type === "CHANGES_REQUEST") as { ranges: unknown } | undefined;
@@ -1967,13 +1969,15 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
       const run = engine.runSession(t.transport);
       // P advertises far more of its own history than it can serve
       // (compacted): every CHANGES_REQUEST for it comes back empty.
-      t.push({ v: 1, type: "HELLO", device_clock: { [P.identity.deviceId]: 10_000 } });
-      t.push({ v: 1, type: "CHANGES_BATCH", changes: [] });
-      t.push({ v: 1, type: "CHANGES_BATCH", changes: [] });
+      t.push({ v: 1, type: "HELLO", device_clock: { [P.identity.deviceId]: 10_000 }, servable_upto: { [P.identity.deviceId]: 10_000 } });
+      // the answer to the one request: nothing (CHANGES_END, M2)
+      await waitFor(() => t.sent.some((m) => m.type === "CHANGES_REQUEST"));
+      const req = t.sent.find((m) => m.type === "CHANGES_REQUEST") as Extract<SyncMessage, { type: "CHANGES_REQUEST" }>;
+      t.push(endOf([], req.ranges, req.request_id));
       // P answers L's Trigger A offer with its own, declaring a tainted frontier.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       t.push({ v: 1, type: "FULL_STATE_OFFER", snapshot_clock: {}, applied_upto: { [W.identity.deviceId]: cutoff + 1 }, sender_device_id: P.identity.deviceId } as any);
-      t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+      t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
       t.push(null);
       const stats = await run;
       const n = (type: string) => t.sent.filter((m) => m.type === type).length;
@@ -1982,7 +1986,9 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
         `[td041-retry] session ${session}: CHANGES_REQUEST=${n("CHANGES_REQUEST")} FULL_STATE_OFFER=${n("FULL_STATE_OFFER")} ` +
           `(GAP_ROUNDS=${gapOffers}) FULL_STATE_ACCEPT=${n("FULL_STATE_ACCEPT")} CHANGES_ACK=${n("CHANGES_ACK")} snapshotsDeclined=${stats.snapshotsDeclined}`,
       );
-      expect(n("CHANGES_REQUEST")).toBe(2);
+      // M3 (completion rule): a number the peer cannot serve is not requested again in the session
+      // (it was 2: a request and one gap retry).
+      expect(n("CHANGES_REQUEST")).toBe(1);
       expect(n("FULL_STATE_OFFER")).toBe(1);
       expect(gapOffers).toBe(1);
       expect(n("FULL_STATE_ACCEPT")).toBe(0);
@@ -2046,10 +2052,10 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     const { L, P, wAfterId, snap } = await setupUntainted();
     const t = scriptedTransport();
     const run = lEngine(P, L).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     t.push({ v: 1, type: "FULL_STATE_SNAPSHOT", snapshot_clock: snap.snapshot_clock, applied_upto: snap.applied_upto, entities: snap.entities, tombstones: snap.tombstones, final: true } as any);
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     const stats = await run;
     console.error(`[td045-i-engine] snapshotsDeclined=${stats.snapshotsDeclined ?? 0} P titles after=${JSON.stringify(titles(P))}`);
@@ -2305,11 +2311,11 @@ describe("TD-041 snapshot vs revoked-producer cutoff", () => {
     const { L, S, w, k2, w2, snap } = world;
     const t = scriptedTransport();
     const run = lEngine(L, S).runSession(t.transport);
-    t.push({ v: 1, type: "HELLO", device_clock: {} });
+    t.push({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
     t.push(recordMessage(S));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     t.push({ v: 1, type: "FULL_STATE_SNAPSHOT", snapshot_clock: snap.snapshot_clock, applied_upto: snap.applied_upto, entities: snap.entities, tombstones: snap.tombstones, final: true } as any);
-    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {} });
+    t.push({ v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true });
     t.push(null);
     const stats = await run;
     console.error(

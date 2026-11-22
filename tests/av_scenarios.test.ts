@@ -301,6 +301,7 @@ describe("S2: DC-16 flood/throttle (injected short windows)", () => {
     const floodBatch: SyncMessage = {
       v: 1,
       type: "CHANGES_BATCH",
+      request_id: 1,
       changes: invalidPayloads as never,
     };
     const t = fakeTransport([helloFrom(a.identity.deviceId), floodBatch, "EOF"]);
@@ -345,6 +346,7 @@ describe("S3: combined-fault compositions", () => {
     const hostile: SyncMessage = {
       v: 1,
       type: "CHANGES_BATCH",
+      request_id: 1,
       changes: [
         {
           change_id: "hostile-1",
@@ -391,6 +393,7 @@ describe("S3: combined-fault compositions", () => {
     const hostile: SyncMessage = {
       v: 1,
       type: "CHANGES_BATCH",
+      request_id: 1,
       changes: [
         {
           change_id: "malformed-1",
@@ -481,6 +484,7 @@ function batchOf(peer: Device & { engine?: unknown }): SyncMessage {
   return {
     v: 1,
     type: "CHANGES_BATCH",
+      request_id: 1,
     changes: rows.map((r) => ({
       change_id: String(r.change_id),
       device_id: String(r.device_id),
@@ -498,7 +502,7 @@ function batchOf(peer: Device & { engine?: unknown }): SyncMessage {
 }
 
 function helloFrom(deviceId: string): SyncMessage {
-  return { v: 1, type: "HELLO", device_clock: { [deviceId]: 5 } };
+  return { v: 1, type: "HELLO", device_clock: { [deviceId]: 5 }, servable_upto: { [deviceId]: 5 } };
 }
 
 function fingerprintMatch(

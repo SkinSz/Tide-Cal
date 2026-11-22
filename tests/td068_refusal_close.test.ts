@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { connect, type Socket } from "node:net";
+import { JARGON } from "./completion_rule_helpers.ts";
 import { RealSidecar, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 import { handshakeOverTransport } from "../src/network/noise_transport.ts";
 
@@ -125,7 +126,8 @@ describe("TD-068: a refused session is closed and stops taking data", () => {
       } catch (e) {
         err = e instanceof Error ? e.message : String(e);
       }
-      expect(err, "the dialer must fail, with the same outcome as before the change").toMatch(/expected HELLO, got closed/);
+      expect(err, "the dialer must fail, with the same outcome as before the change").toMatch(/^The other device refused the connection\./);
+      expect(err, "no internal jargon reaches the window").not.toMatch(JARGON);
       const state = (await b.rpc("list_paired_devices")) as { devices: Array<{ device_id: string; refused_us: boolean }> };
       expect(state.devices.find((d) => d.device_id === a.deviceId)?.refused_us, "peer is marked as having refused us").toBe(true);
       expect(a.stderr.join("\n")).toMatch(/sync refused: DENY_REVOKED/);

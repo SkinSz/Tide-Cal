@@ -170,7 +170,7 @@ const EMPTY_AD = new Uint8Array(0);
  * different generations fail at the handshake (sync AND pairing) instead of
  * exchanging messages the other side cannot read.
  */
-export const NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/2");
+export const NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/3");
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
@@ -362,7 +362,7 @@ async function runXxHandshake(
   };
 
   try {
-    // Prologue "tide-sync/2" (DC-05 §4); static key contributed by each side
+    // Prologue "tide-sync/3" (DC-05 §4); static key contributed by each side
     // (XX: -> e, <- e ee s es, -> s se).
     hs.Initialize(NOISE_PROLOGUE, staticKeys.privateKey, null, null);
     if (roleConstant === lib.constants.NOISE_ROLE_INITIATOR) {

@@ -189,7 +189,7 @@ describe("TD-111: manual Sync now performs the identity check (DC-21 D3)", () =>
     await pairDevices(a, x);
     await a.rpc("mdns_event", answer(b, ["127.0.0.1"], x.port)); // B's "address" is really X
 
-    await expect(a.rpc("sync_now", { device_id: b.deviceId })).rejects.toThrow(/identity_mismatch|identity mismatch/i);
+    await expect(a.rpc("sync_now", { device_id: b.deviceId })).rejects.toThrow(/not the paired device/i);
     // nothing was stored for B
     await a.restart({});
     expect(await candidatesOf(a, b)).toEqual([]);

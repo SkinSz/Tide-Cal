@@ -148,7 +148,27 @@ impl SyncFlight {
 /// True because pressing Sync now starts a fresh network query (see
 /// `BrowseService::kick`) and browsing runs continuously.
 fn no_address_message(device_name: &str) -> String {
-    format!("No address known for device {device_name} yet. Searching the network; try again in a moment.")
+    // An unnamed device's label already reads "Device <id>": no doubled word.
+    let who = if device_name.starts_with("Device ") {
+        device_name.to_string()
+    } else {
+        format!("device {device_name}")
+    };
+    format!("No address known for {who} yet. Searching the network; try again in a moment.")
+}
+
+/// The plain sentence a manual "Sync now" shows for an error of the backend call. The raw text (names
+/// of internal parts, process states) goes to the log only; the window never sees it.
+fn plain_sync_error(raw: &str, device_name: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("not a trusted paired peer") {
+        return format!("{device_name} is no longer paired with this device.");
+    }
+    if lower.contains("sidecar") {
+        // terminated / reader died / exited / write / shutting down / timed out / lock poisoned
+        return "Tide's background service stopped during the sync.".to_string();
+    }
+    raw.to_string()
 }
 
 /// Tray "Sync now" menu item handle, so the shell can grey it during flight.
@@ -1226,12 +1246,17 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
                         .unwrap_or(device_id.as_str());
                     let msg = no_address_message(name);
                     log::info!("manual sync_now {device_id}: {msg}");
-                    results.push(json!({ "device_id": device_id, "ok": false, "error": msg }));
+                    results.push(json!({ "device_id": device_id, "name": name, "ok": false, "error": msg }));
                     continue;
                 }
                 // The backend owns the timeout for this call (per-address
                 // connect bound, tried in order); the shell waits for its
                 // final answer and holds the in-flight gate until then.
+                let name = peers
+                    .iter()
+                    .find(|(id, _)| id == device_id)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| device_id.clone());
                 match sc
                     .call_until_answered("sync_now", json!({ "device_id": device_id }))
                     .map_err(|e| {
@@ -1241,11 +1266,12 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
                 {
                     Ok(v) => {
                         log::info!("manual sync_now {device_id} finished: {v}");
-                        results.push(json!({ "device_id": device_id, "ok": true, "result": v }));
+                        results.push(json!({ "device_id": device_id, "name": name, "ok": true, "result": v }));
                     }
                     Err(e) => {
                         log::warn!("manual sync_now {device_id} failed: {e}");
-                        results.push(json!({ "device_id": device_id, "ok": false, "error": e }));
+                        let plain = plain_sync_error(&e, &name);
+                        results.push(json!({ "device_id": device_id, "name": name, "ok": false, "error": plain }));
                     }
                 }
             }
@@ -1257,6 +1283,9 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
             serde_json::Value::Null
         });
         log::info!("manual sync_now finished: {}", result);
+        // TD-064: one outcome per device for the window (Devices & Sync log),
+        // including the "No address known ..." entries.
+        let _ = app2.emit("tide://sync-results", &result);
         app2.state::<SyncFlight>().0.store(false, Ordering::SeqCst);
         set_sync_enabled(&app2, true);
         let _ = app2.emit("tide://sync-state", true);
@@ -2169,6 +2198,56 @@ mod dc28_device_name_config_tests {
     /// reach the window as an event, so the UI can show one line per device.
     /// Source-level seam test; the content of the lines is tested in
     /// tests/td064_sync_lines.test.ts.
+    #[test]
+    fn td064_no_address_message_has_no_doubled_name() {
+        // unnamed: the label already says "Device <id>"
+        assert_eq!(
+            no_address_message("Device aefeea33"),
+            "No address known for Device aefeea33 yet. Searching the network; try again in a moment."
+        );
+        // named: the owner's exact text
+        assert_eq!(
+            no_address_message("Anna's phone"),
+            "No address known for device Anna's phone yet. Searching the network; try again in a moment."
+        );
+    }
+
+    #[test]
+    fn td064_shell_errors_reach_the_window_as_plain_sentences() {
+        for raw in [
+            "sidecar terminated",
+            "sidecar reader died",
+            "sidecar exited: exit status: 1",
+            "sidecar write: Broken pipe (os error 32)",
+            "sidecar is shutting down (stdin closed)",
+            "sidecar request timed out after 20s",
+        ] {
+            assert_eq!(
+                plain_sync_error(raw, "Anna's phone"),
+                "Tide's background service stopped during the sync.",
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            plain_sync_error("device is not a trusted paired peer", "Anna's phone"),
+            "Anna's phone is no longer paired with this device."
+        );
+        assert_eq!(
+            plain_sync_error("Device aefeea33 is not a trusted paired peer", "Device aefeea33"),
+            "Device aefeea33 is no longer paired with this device."
+        );
+        // the backend's own plain sentences pass through unchanged
+        assert_eq!(
+            plain_sync_error("The other device refused the connection.", "Anna's phone"),
+            "The other device refused the connection."
+        );
+        // and none of the mapped texts carries internal wording
+        for raw in ["sidecar terminated", "device is not a trusted paired peer"] {
+            let m = plain_sync_error(raw, "Anna's phone").to_lowercase();
+            assert!(!m.contains("sidecar") && !m.contains("trusted paired peer") && !m.contains("terminated"));
+        }
+    }
+
     #[test]
     fn td064_manual_sync_results_reach_the_window() {
         let src = include_str!("lib.rs");

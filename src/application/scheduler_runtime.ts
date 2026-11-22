@@ -94,7 +94,21 @@ export function makeSessionOpener(deps: {
   dial: (deviceId: string, candidates: PeerEndpoint[]) => Promise<unknown>;
 }): (args: SessionOpenerArgs) => Promise<boolean> {
   return async ({ deviceId, candidates }) => {
-    await deps.dial(deviceId, candidates);
+    const result = await deps.dial(deviceId, candidates);
+    // Completion rule A4: a session that was INTERRUPTED (the connection ended
+    // before every change arrived) is continued once, at once, while the
+    // connection is still possible. Never for a held change or changes the
+    // other device cannot send: a retry cannot help there. A failing second
+    // attempt is not an error of this one; the normal schedule continues.
+    const outcome = (result as { session?: { outcome?: { state?: string; reason?: string } } } | undefined)
+      ?.session?.outcome;
+    if (outcome?.state === "incomplete" && outcome.reason === "interrupted") {
+      try {
+        await deps.dial(deviceId, candidates);
+      } catch {
+        /* the next scheduled attempt */
+      }
+    }
     return true;
   };
 }

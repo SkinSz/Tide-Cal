@@ -128,7 +128,9 @@ function tapped(s: InboundSession, log: WireLog): InboundSession {
   };
 }
 
-type Outcome = { ok: true; value: { receivedApplied: number } } | { ok: false; error: string };
+type Outcome =
+  | { ok: true; value: { receivedApplied: number; outcome?: { state: string; reason?: string } } }
+  | { ok: false; error: string };
 const settle = (p: Promise<{ receivedApplied: number }>): Promise<Outcome> =>
   p.then(
     (value) => ({ ok: true as const, value }),
@@ -290,7 +292,10 @@ describe("TD-064: sync messages larger than one Noise transport message", () => 
       expect(r.listenerOutcome.ok).toBe(false);
       expect(!r.listenerOutcome.ok && r.listenerOutcome.error).toMatch(/message too large to send/);
       // The dialing side must not report success for a session that failed.
-      expect(r.dialerOutcome.ok).toBe(false);
+      // O2 (completion rule): the dialer's pull was cut off by the listener's reset: INCOMPLETE
+      // (interrupted), resolved but never complete (it used to be a rejected session).
+      expect(r.dialerOutcome.ok ? r.dialerOutcome.value.outcome?.state : "failed").not.toBe("complete");
+      expect(r.dialerOutcome.ok ? r.dialerOutcome.value.outcome?.reason : "interrupted").toBe("interrupted");
       expect(r.listenerLog.closedWith?.[0]).toBe("reset");
       expect(count(fresh.db, "SELECT COUNT(*) AS n FROM events WHERE LENGTH(description) > 1000000")).toBe(0);
     },
@@ -339,10 +344,10 @@ describe("TD-064: sync messages larger than one Noise transport message", () => 
       // Trigger A offer and accepts), captured as put on the wire.
       const sent: SyncMessage[] = [];
       const inbox: Array<SyncMessage | null> = [
-        { v: 1, type: "HELLO", device_clock: {} },
+        { v: 1, type: "HELLO", device_clock: {}, servable_upto: {} },
         { v: 1, type: "FULL_STATE_OFFER", snapshot_clock: {}, reason: "GAP_ROUNDS", sender_device_id: "d-peer" },
         { v: 1, type: "FULL_STATE_ACCEPT" } as SyncMessage,
-        { v: 1, type: "CHANGES_ACK", applied_upto: {} },
+        { v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true },
         null,
       ];
       const transport: SyncTransport = {

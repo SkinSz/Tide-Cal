@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "d7ae762ff91369afa23c308505158fa498f8ebe4" : "unknown",
+    commit: true ? "5c136ea845c42deb2e53cc1a943eac5c223f8990" : "unknown",
     dirty: true ? true : false,
-    label: true ? "d7ae762ff913-dirty" : "unknown"
+    label: true ? "5c136ea845c4-dirty" : "unknown"
   };
 }
 
@@ -6118,7 +6118,7 @@ function loadNoiseLibrary() {
   return libraryPromise;
 }
 var EMPTY_AD = new Uint8Array(0);
-var NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/2");
+var NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/3");
 var TEXT_ENCODER = new TextEncoder();
 var TEXT_DECODER = new TextDecoder();
 var TAG_FAMILY_PREFIX = new TextEncoder().encode("tide-sync/");
@@ -7368,18 +7368,6 @@ var PeerRevokedCutoff = class extends Error {
     this.name = "PeerRevokedCutoff";
   }
 };
-var SessionIncompleteError = class extends Error {
-  constructor(phase, stats) {
-    super(
-      phase === "pull" ? "The other device closed the connection before it sent all the changes." : "The other device closed the connection before the sync was finished."
-    );
-    this.phase = phase;
-    this.stats = stats;
-    this.name = "SessionIncompleteError";
-  }
-  phase;
-  stats;
-};
 var PeerClosedBeforeHelloError = class extends Error {
   constructor() {
     super("protocol violation: expected HELLO, got closed");
@@ -7503,6 +7491,7 @@ function createSyncEngine(deps) {
     }
   }
   const sessionHeld = /* @__PURE__ */ new Map();
+  let appliedAtLastHold = -1;
   const heldKey = (r) => `${r.device_id}#${r.local_seq}`;
   function noteHeldAtSessionEnd() {
     gcHeldChanges(deps.db);
@@ -7521,6 +7510,7 @@ function createSyncEngine(deps) {
   let sessionTransport;
   async function runSession(transport) {
     sessionHeld.clear();
+    appliedAtLastHold = -1;
     sessionTransport = transport;
     const stats = {
       sent: 0,
@@ -7528,12 +7518,18 @@ function createSyncEngine(deps) {
       receivedBuffered: 0,
       receivedDuplicate: 0,
       receivedQuarantined: 0,
-      receivedDroppedIntake: 0
+      receivedDroppedIntake: 0,
+      requestsSent: 0
     };
     try {
       return await runSessionInner(transport, stats);
     } catch (err2) {
-      if (!(err2 instanceof PeerRevokedCutoff)) throw err2;
+      if (!(err2 instanceof PeerRevokedCutoff)) {
+        if (typeof err2 === "object" && err2 !== null) {
+          err2.sessionStats = stats;
+        }
+        throw err2;
+      }
       try {
         transport.close?.();
       } catch {
@@ -7547,6 +7543,7 @@ function createSyncEngine(deps) {
   }
   async function runSessionInner(transport, stats) {
     sessionDedup = new OfferDedup();
+    gapRounds = 0;
     stashed.length = 0;
     peerAckSeen = false;
     snapshotStreamDeclined = false;
@@ -7555,7 +7552,8 @@ function createSyncEngine(deps) {
     const hello = {
       v: 1,
       type: "HELLO",
-      device_clock: getDeviceClockDb()
+      device_clock: getDeviceClockDb(),
+      servable_upto: computeServableUpto()
     };
     await transport.send(hello);
     stats.sent++;
@@ -7563,40 +7561,80 @@ function createSyncEngine(deps) {
       () => receiveIdleBounded(nextMessage(transport), "HELLO"),
       "HELLO"
     );
+    assertServableUpto(peerHello.servable_upto);
     advancePeerKnowledge(peerHello.device_clock);
     const peerKey = deps.peerDeviceId ?? derivePeerKey(peerHello.device_clock);
     triggers.resetStreak(peerKey);
     noteHelloClockAnomaly(peerHello.device_clock, peerKey, stats);
     await pushRevocationQueue(transport, stats);
-    let ranges = clampRevoked(
-      neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId)
-    );
-    let gapRetries = 0;
-    let pullIterations = 0;
-    while (ranges.length > 0 && gapRetries < 2 && pullIterations < 10) {
-      pullIterations++;
-      await transport.send({ v: 1, type: "CHANGES_REQUEST", ranges });
+    const target = pullTarget(peerHello.servable_upto);
+    const neededTotal = missingNumbers(target);
+    let unservable = 0;
+    let interrupted;
+    let missingBefore = neededTotal;
+    for (; ; ) {
+      const ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId));
+      if (ranges.length === 0) break;
+      const requestId = stats.requestsSent + 1;
+      await transport.send({ v: 1, type: "CHANGES_REQUEST", request_id: requestId, ranges });
       stats.sent++;
-      const batch = await expectBatchOrPeerRequest(nextMessage(transport), transport, stats);
-      if (batch === null) throw new SessionIncompleteError("pull", stats);
-      const notYetBefore = stats.receivedNotApplicableYet ?? 0;
-      applyBatch(batch.changes, stats);
-      const before = JSON.stringify(ranges);
-      ranges = clampRevoked(
-        batch.remaining_ranges ?? neededRanges(holder.knowledge, peerHello.device_clock, deps.selfDeviceId)
-      );
-      if (JSON.stringify(ranges) === before && (stats.receivedNotApplicableYet ?? 0) > notYetBefore) {
+      stats.requestsSent++;
+      const answer = await readAnswer(requestId, ranges, nextMessage(transport), transport, stats);
+      if (answer.kind === "interrupted") {
+        interrupted = { detail: answer.detail };
         break;
       }
-      if (JSON.stringify(ranges) === before) {
-        gapRetries++;
-        triggers.recordGapRound(peerKey);
-      } else {
-        gapRetries = 0;
-        triggers.resetStreak(peerKey);
-      }
+      unservable += answer.unservable;
+      const missingNow = missingNumbers(target);
+      if (answer.unservable > 0 || missingNow >= missingBefore) break;
+      if (sessionHeld.size > 0 && stats.receivedApplied === appliedAtLastHold) break;
+      missingBefore = missingNow;
     }
-    if (deps.snapshots === true && gapRetries > 0 && triggers.shouldOfferTriggerA(peerKey)) {
+    const missingAtEnd = missingNumbers(target);
+    const received = Math.max(0, neededTotal - missingAtEnd);
+    if (interrupted !== void 0) {
+      stats.outcome = missingAtEnd === 0 ? { state: "complete", needed: neededTotal, received } : {
+        state: "incomplete",
+        needed: neededTotal,
+        received,
+        reason: "interrupted",
+        ...interrupted.detail !== void 0 ? { detail: interrupted.detail } : {}
+      };
+      stats.connectionEnded = true;
+      if (missingAtEnd === 0) {
+        try {
+          await transport.send({ v: 1, type: "CHANGES_ACK", applied_upto: snapshotAppliedUpto(), complete: true });
+          stats.sent++;
+        } catch {
+        }
+      }
+      stats.peerReceived = "may_not_have_all";
+      try {
+        transport.close?.();
+      } catch {
+      }
+      return stats;
+    }
+    if (deps.snapshots === true && unservable === 0 && hasKnowledgeGap(peerHello.device_clock, target)) {
+      recordGapRounds(peerKey);
+    }
+    if (unservable > 0) {
+      recordGapRounds(peerKey);
+      stats.outcome = { state: "incomplete", needed: neededTotal, received, reason: "not_servable", unservable };
+    } else if (missingAtEnd > 0) {
+      const heldRecord = sessionHeld.values().next().value;
+      stats.outcome = {
+        state: "incomplete",
+        needed: neededTotal,
+        received,
+        reason: "held",
+        held_origin: heldRecord !== void 0 ? missingPrerequisiteOrigin(deps.db, heldRecord) ?? heldRecord.device_id : deps.peerDeviceId
+      };
+    } else {
+      stats.outcome = { state: "complete", needed: neededTotal, received };
+      if (gapRounds === 0) triggers.resetStreak(peerKey);
+    }
+    if (deps.snapshots === true && gapRounds > 0 && triggers.shouldOfferTriggerA(peerKey)) {
       const key = offerSessionKey(deps.selfDeviceId, peerKey, "OUTGOING");
       if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
         sessionDedup.markOffered(key);
@@ -7607,21 +7645,27 @@ function createSyncEngine(deps) {
     const ack = {
       v: 1,
       type: "CHANGES_ACK",
-      applied_upto: snapshotAppliedUpto()
+      applied_upto: snapshotAppliedUpto(),
+      // M4: true only when this side's pull COMPLETED; the serving side must
+      // never report success for something this side did not get.
+      complete: stats.outcome?.state === "complete"
     };
     await transport.send(ack);
     stats.sent++;
     try {
-      await serveRequests(nextMessage(transport), transport, peerHello.device_clock, stats, 2, true);
+      await serveRequests(nextMessage(transport), transport, stats, 2, true);
+    } catch (e) {
+      if (!(e instanceof SyncIdleTimeoutError)) throw e;
     } finally {
       try {
         transport.close?.();
       } catch {
       }
     }
+    if (!peerAckSeen) stats.peerReceived = "may_not_have_all";
     return stats;
   }
-  async function serveRequests(nextMessage2, transport, peerClock, stats, quietTicks = 2, untilPeerAck = false) {
+  async function serveRequests(nextMessage2, transport, stats, quietTicks = 2, untilPeerAck = false) {
     let quiet = 0;
     while (quiet < quietTicks) {
       const stashedMsg = drainStashed();
@@ -7640,9 +7684,6 @@ function createSyncEngine(deps) {
       const msg = untilPeerAck ? await receiveIdleBounded(() => nextMessage2(transport), "serve/barrier") : await receiveWithTimeout(() => nextMessage2(transport), 5);
       if (msg === null) {
         if (untilPeerAck) {
-          if (!peerAckSeen && clampRevoked(neededRanges(holder.knowledge, peerClock, deps.selfDeviceId)).length > 0) {
-            throw new SessionIncompleteError("ack", stats);
-          }
           return;
         }
         quiet++;
@@ -7662,7 +7703,7 @@ function createSyncEngine(deps) {
   async function handleBarrierMessage(msg, transport, stats, nextMessage2, barrierMode) {
     switch (msg.type) {
       case "CHANGES_REQUEST": {
-        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
+        await answerRequest(transport, msg, stats, true);
         return false;
       }
       case "CHANGES_BATCH":
@@ -7675,8 +7716,7 @@ function createSyncEngine(deps) {
         applyIncomingSnapshot(msg, stats);
         return false;
       case "CHANGES_ACK":
-        peerAckSeen = true;
-        mergeAckIntoLastKnownClock(msg.applied_upto);
+        noteAck(msg, stats);
         if (barrierMode) {
           await drainPostAck(nextMessage2, transport, stats);
           return true;
@@ -7700,12 +7740,11 @@ function createSyncEngine(deps) {
       const msg = await receiveWithTimeout(() => nextMessage2(transport), 5);
       if (msg === null) return;
       if (msg.type === "CHANGES_REQUEST") {
-        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, true);
+        await answerRequest(transport, msg, stats, true);
       } else if (msg.type === "CHANGES_BATCH") {
         applyBatch(msg.changes, stats);
       } else if (msg.type === "CHANGES_ACK") {
-        peerAckSeen = true;
-        mergeAckIntoLastKnownClock(msg.applied_upto);
+        noteAck(msg, stats);
       } else if (msg.type === "HELLO") {
         advancePeerKnowledge(msg.device_clock);
       } else if (msg.type === "REVOCATION_RECORDS") {
@@ -7717,15 +7756,6 @@ function createSyncEngine(deps) {
       } else if (msg.type === "FULL_STATE_OFFER") {
       }
     }
-  }
-  async function expectBatchOrPeerRequest(nextMessage2, transport, stats) {
-    const msg = await receiveIdleBounded(nextMessage2, "pull/CHANGES_BATCH");
-    if (msg !== null && msg.type !== "CHANGES_BATCH") {
-      stashed.push(msg);
-      return expectBatch(nextMessage2, transport, stats);
-    }
-    if (msg === null) return null;
-    return msg;
   }
   let peerAckSeen = false;
   const stashed = [];
@@ -7738,18 +7768,39 @@ function createSyncEngine(deps) {
   function drainStashed() {
     return stashed.shift() ?? null;
   }
-  async function expectBatch(nextMessage2, transport, stats) {
+  async function readAnswer(requestId, asked, firstNext, transport, stats) {
+    let batchRecords = 0;
+    const nextMessage2 = firstNext;
     for (; ; ) {
-      const msg = stashed.length > 0 ? drainStashed() : await receiveIdleBounded(nextMessage2, "pull/CHANGES_BATCH");
-      if (msg === null) return null;
-      if (msg.type === "CHANGES_BATCH" && msg.v === 1) return msg;
-      if (msg.type === "CHANGES_REQUEST") {
-        await sendChangesBatches(transport, fetchRanges(msg.ranges), stats, false);
+      let msg;
+      if (stashed.length > 0) {
+        msg = drainStashed();
+      } else {
+        try {
+          msg = await receiveIdleBounded(nextMessage2, "pull/CHANGES_BATCH");
+        } catch (e) {
+          if (e instanceof PeerRevokedCutoff) throw e;
+          return { kind: "interrupted", detail: e instanceof Error ? e.message : String(e) };
+        }
+      }
+      if (msg === null) return { kind: "interrupted" };
+      if (msg.type === "CHANGES_BATCH" && msg.v === 1) {
+        if (msg.request_id !== requestId || !Array.isArray(msg.changes)) {
+          throw new Error("protocol violation: CHANGES_BATCH does not belong to the open request");
+        }
+        batchRecords += msg.changes.length;
+        applyBatch(msg.changes, stats);
+      } else if (msg.type === "CHANGES_END" && msg.v === 1) {
+        if (msg.request_id !== requestId) {
+          throw new Error("protocol violation: CHANGES_END does not belong to the open request");
+        }
+        return { kind: "end", unservable: checkEnd(msg, asked, batchRecords) };
+      } else if (msg.type === "CHANGES_REQUEST") {
+        await answerRequest(transport, msg, stats, false);
       } else if (msg.type === "HELLO") {
         advancePeerKnowledge(msg.device_clock);
       } else if (msg.type === "CHANGES_ACK") {
-        peerAckSeen = true;
-        mergeAckIntoLastKnownClock(msg.applied_upto);
+        noteAck(msg, stats);
       } else if (msg.type === "FULL_STATE_OFFER") {
         await handleIncomingOffer(msg, nextMessage2, transport, stats);
       } else if (msg.type === "FULL_STATE_SNAPSHOT") {
@@ -7760,6 +7811,99 @@ function createSyncEngine(deps) {
         handleRevocationsAck(msg);
       }
     }
+  }
+  function checkEnd(end, asked, batchRecords) {
+    if (!Array.isArray(end.ranges)) throw new Error("protocol violation: CHANGES_END without ranges");
+    let unservable = 0;
+    let counted = 0;
+    for (const r of asked) {
+      const e = end.ranges.find((x) => x?.device_id === r.device_id && x.lo === r.lo && x.hi === r.hi);
+      const size = r.hi - r.lo + 1;
+      if (e === void 0 || !Number.isInteger(e.count) || e.count < 0 || e.count > size || !Number.isInteger(e.served_upto)) {
+        throw new Error("protocol violation: CHANGES_END does not answer the requested range");
+      }
+      counted += e.count;
+      unservable += size - e.count;
+    }
+    if (counted !== batchRecords) {
+      throw new Error("protocol violation: CHANGES_END count differs from the records received");
+    }
+    return unservable;
+  }
+  function noteAck(msg, stats) {
+    if (typeof msg.complete !== "boolean") {
+      throw new Error("protocol violation: CHANGES_ACK without a complete flag");
+    }
+    peerAckSeen = true;
+    stats.peerReceived = msg.complete ? "complete" : "may_not_have_all";
+    mergeAckIntoLastKnownClock(msg.applied_upto);
+  }
+  function computeServableUpto() {
+    const out = {};
+    const rows = deps.db.prepare(
+      `SELECT device_id AS d, MIN(local_seq) AS mn, MAX(local_seq) AS mx, COUNT(*) AS n
+         FROM changes GROUP BY device_id`
+    ).all();
+    const firstRunEnd = deps.db.prepare(
+      `SELECT MIN(c.local_seq) AS e FROM changes c
+       WHERE c.device_id = ?
+         AND NOT EXISTS (SELECT 1 FROM changes n WHERE n.device_id = c.device_id AND n.local_seq = c.local_seq + 1)`
+    );
+    for (const r of rows) {
+      if (r.n === r.mx - r.mn + 1) {
+        out[r.d] = r.mx;
+        continue;
+      }
+      const e = firstRunEnd.get(r.d).e;
+      if (e !== null) out[r.d] = e;
+    }
+    return out;
+  }
+  function recordGapRounds(peerKey) {
+    gapRounds = GAP_ROUND_LIMIT;
+    for (let i = 0; i < GAP_ROUND_LIMIT; i++) triggers.recordGapRound(peerKey);
+  }
+  let gapRounds = 0;
+  function hasKnowledgeGap(peerClock, target) {
+    for (const [d, n] of Object.entries(peerClock)) {
+      if (d === deps.selfDeviceId) continue;
+      if (n > Math.max(target[d] ?? 0, appliedThrough(holder.knowledge, d))) return true;
+    }
+    return false;
+  }
+  function assertServableUpto(v) {
+    if (typeof v !== "object" || v === null || Array.isArray(v)) {
+      throw new Error("protocol violation: HELLO without servable_upto");
+    }
+    for (const n of Object.values(v)) {
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
+        throw new Error("protocol violation: HELLO servable_upto is malformed");
+      }
+    }
+  }
+  function pullTarget(servable) {
+    const cutoffs = currentCutoffs();
+    const out = {};
+    for (const [d, n] of Object.entries(servable)) {
+      const c = cutoffs.get(d);
+      out[d] = c === void 0 ? n : Math.min(n, c);
+    }
+    return out;
+  }
+  function missingNumbers(target) {
+    let total = 0;
+    for (const [d, t] of Object.entries(target)) {
+      if (d === deps.selfDeviceId) continue;
+      const have = appliedThrough(holder.knowledge, d);
+      if (t <= have) continue;
+      let n = t - have;
+      const skipped = holder.knowledge.skipped?.get(d);
+      if (skipped !== void 0) {
+        for (const q of skipped) if (q > have && q <= t) n--;
+      }
+      total += n;
+    }
+    return total;
   }
   function revocations() {
     return deps.revocations;
@@ -7956,12 +8100,35 @@ function createSyncEngine(deps) {
     }
     await acceptOffer(offer, getNext, transport, stats);
   }
-  async function sendChangesBatches(transport, changes, stats, countSent) {
-    const batches = changes.length === 0 ? [[]] : splitChangesByBytes(changes, BATCH_TARGET_BYTES, maxBatch);
-    for (const slice of batches) {
-      await transport.send({ v: 1, type: "CHANGES_BATCH", changes: slice });
-      if (countSent) stats.sent++;
+  async function answerRequest(transport, req, stats, countSent) {
+    if (!Number.isInteger(req.request_id) || !Array.isArray(req.ranges)) {
+      throw new Error("protocol violation: malformed CHANGES_REQUEST");
     }
+    assertPeerNotRevoked();
+    const all = [];
+    const info = [];
+    for (const r of req.ranges) {
+      if (typeof r?.device_id !== "string" || !Number.isInteger(r.lo) || !Number.isInteger(r.hi) || r.lo < 1 || r.hi < r.lo) {
+        throw new Error("protocol violation: malformed CHANGES_REQUEST range");
+      }
+      const recs = fetchRange(r);
+      all.push(...recs);
+      info.push({
+        device_id: r.device_id,
+        lo: r.lo,
+        hi: r.hi,
+        served_upto: recs.length === 0 ? r.lo - 1 : recs[recs.length - 1].local_seq,
+        count: recs.length
+      });
+    }
+    if (all.length > 0) {
+      for (const slice of splitChangesByBytes(all, BATCH_TARGET_BYTES, maxBatch)) {
+        await transport.send({ v: 1, type: "CHANGES_BATCH", request_id: req.request_id, changes: slice });
+        if (countSent) stats.sent++;
+      }
+    }
+    await transport.send({ v: 1, type: "CHANGES_END", request_id: req.request_id, ranges: info });
+    if (countSent) stats.sent++;
   }
   async function receiveWithTimeout(nextMessage2, maxPolls) {
     for (let i = 0; i < maxPolls; i++) {
@@ -8087,33 +8254,49 @@ function createSyncEngine(deps) {
       } else if (outcome === "not_applicable") {
         stats.receivedNotApplicableYet = (stats.receivedNotApplicableYet ?? 0) + 1;
         sessionHeld.set(heldKey(record), record);
+        appliedAtLastHold = stats.receivedApplied;
         console.warn(
           `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id} ${record.field_path}) not applicable yet: a change it depends on has not arrived; read position held`
         );
       } else stats.receivedDuplicate++;
       misbehavior.recordOk(producer);
     }
+    retryHeld(stats);
   }
-  function fetchRanges(ranges) {
-    assertPeerNotRevoked();
-    const out = [];
-    const stmt = deps.db.prepare(`
-      SELECT change_id, device_id, local_seq, entity_id, entity_type,
-             field_path, operation, payload, hlc_timestamp, causality_clock,
-             schema_version
-      FROM changes WHERE device_id = ? AND local_seq >= ? AND local_seq <= ?
-      ORDER BY local_seq`);
-    for (const r of ranges) {
-      const rows = stmt.all(r.device_id, r.lo, r.hi);
-      for (const row of rows) {
-        out.push({
-          ...row,
-          payload: JSON.parse(row.payload),
-          causality_clock: JSON.parse(row.causality_clock)
-        });
+  function retryHeld(stats) {
+    const cutoffs = currentCutoffs();
+    for (; ; ) {
+      let progress = false;
+      for (const record of [...sessionHeld.values()]) {
+        const cutoff = cutoffs.get(record.device_id);
+        if (cutoff !== void 0 && record.local_seq > cutoff) continue;
+        const outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity);
+        if (outcome === "not_applicable") continue;
+        sessionHeld.delete(heldKey(record));
+        progress = true;
+        if (outcome === "applied") stats.receivedApplied++;
+        else if (outcome === "buffered") stats.receivedBuffered++;
+        else if (outcome === "quarantined") stats.receivedQuarantined++;
+        else if (outcome === "target_gone") stats.receivedTargetGone = (stats.receivedTargetGone ?? 0) + 1;
+        else stats.receivedDuplicate++;
       }
+      if (!progress) break;
     }
-    return out;
+    if (sessionHeld.size > 0) appliedAtLastHold = stats.receivedApplied;
+  }
+  function fetchRange(r) {
+    const rows = deps.db.prepare(
+      `SELECT change_id, device_id, local_seq, entity_id, entity_type,
+                field_path, operation, payload, hlc_timestamp, causality_clock,
+                schema_version
+         FROM changes WHERE device_id = ? AND local_seq >= ? AND local_seq <= ?
+         ORDER BY local_seq`
+    ).all(r.device_id, r.lo, r.hi);
+    return rows.map((row) => ({
+      ...row,
+      payload: JSON.parse(row.payload),
+      causality_clock: JSON.parse(row.causality_clock)
+    }));
   }
   function advancePeerKnowledge(peerClock) {
     advanceByMerge(holder.knowledge.peerAdvertised ?? (holder.knowledge.peerAdvertised = {}), peerClock);
@@ -10945,7 +11128,14 @@ var defaultLog2 = (message) => {
 };
 function makeSessionOpener(deps) {
   return async ({ deviceId, candidates }) => {
-    await deps.dial(deviceId, candidates);
+    const result = await deps.dial(deviceId, candidates);
+    const outcome = result?.session?.outcome;
+    if (outcome?.state === "incomplete" && outcome.reason === "interrupted") {
+      try {
+        await deps.dial(deviceId, candidates);
+      } catch {
+      }
+    }
     return true;
   };
 }
@@ -12138,6 +12328,12 @@ var SyncManager = class {
    */
   refusedBy = /* @__PURE__ */ new Set();
   /**
+   * Completion rule A2: what the last session with each paired device ended
+   * as, on both sides of a session (dialed or inbound). In memory only; shown
+   * as one line per device in the paired-devices view.
+   */
+  lastSync = /* @__PURE__ */ new Map();
+  /**
    * DC-28 §4.2/§4.3: this device's own name, validated (§4.8), or null.
    * Held in memory only; the shell owns its persistence (config.toml
    * "device_name", P9) and pushes it at start and on every save. It leaves
@@ -12260,6 +12456,95 @@ var SyncManager = class {
   untrackPairingOffer(offer) {
     if (this.pendingOffer?.cancel === offer.cancel) this.pendingOffer = null;
   }
+  /** Plain-language label of a device (paired name, else short id). */
+  labelOf(deviceId) {
+    const row = this.core.db.prepare("SELECT device_id, display_name, announced_name FROM peers WHERE device_id = ?").get(deviceId);
+    return deviceNameViews([row ?? { device_id: deviceId }], this.identity.deviceId)[0].label;
+  }
+  /** "device 2ee25c62" / "device Anna's phone": never a doubled "Device Device ...". */
+  deviceRef(deviceId) {
+    const label = this.labelOf(deviceId);
+    return label.startsWith("Device ") ? `device ${label.slice("Device ".length)}` : `device ${label}`;
+  }
+  /**
+   * User-visible wording of a failed session or dial (plain sentences only; the raw
+   * technical text goes to the log). One sentence per failure class.
+   */
+  plainFailure(err2, peerId, inbound = false) {
+    const raw = (e) => e instanceof Error ? e.message : String(e ?? "");
+    const classify = (text, name) => {
+      if (/incompatible version/i.test(text)) {
+        return "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.";
+      }
+      if (name === "IdentityMismatchError" || /identity mismatch/i.test(text)) {
+        return "The device at that address is not the paired device.";
+      }
+      if (name === "PeerClosedBeforeHelloError" || /expected HELLO, got closed/i.test(text)) {
+        return inbound ? "The connection was interrupted." : "The other device refused the connection.";
+      }
+      if (/Could not connect|ECONN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|connect timed out|did not answer as expected|closed during setup/i.test(text)) {
+        return `Could not connect to ${this.labelOf(peerId)}.`;
+      }
+      if (/decryption failed|closed in the middle|reset|timed out|closed the connection|EPIPE|socket|stream|carrier/i.test(text)) {
+        return "The connection was interrupted.";
+      }
+      return "The sync could not be completed.";
+    };
+    if (err2 instanceof NoCandidateSyncedError) {
+      if (err2.attempts.length === 0) return `No address is known for ${this.labelOf(peerId)} yet.`;
+      for (const a of err2.attempts) if (/incompatible version/i.test(a.detail ?? "")) return classify(a.detail, void 0);
+      if (err2.attempts.some((a) => a.outcome === "identity_mismatch")) return classify("", "IdentityMismatchError");
+      const session = [...err2.attempts].reverse().find((a) => a.outcome === "session_failed");
+      if (session !== void 0) return classify(session.detail ?? "", void 0);
+      const connect2 = err2.attempts.find((a) => a.detail !== void 0);
+      return connect2 !== void 0 ? classify(connect2.detail, void 0) : `Could not connect to ${this.labelOf(peerId)}.`;
+    }
+    return classify(raw(err2), err2 instanceof Error ? err2.name : void 0);
+  }
+  /** The user-facing form of a pull outcome (completion rule O1-O3, A1). */
+  describePull(stats, peerId) {
+    const o = stats.outcome;
+    if (o === void 0) {
+      if (stats.peerRevoked === true) {
+        return {
+          state: "incomplete",
+          needed: 0,
+          received: 0,
+          reason: "removed",
+          message: `The sync with ${this.labelOf(peerId)} was stopped: the device was removed.`
+        };
+      }
+      return void 0;
+    }
+    const out = { state: o.state, needed: o.needed, received: o.received };
+    if (o.reason === void 0) return out;
+    out.reason = o.reason;
+    if (o.reason === "held") {
+      out.message = `Waiting on a change from ${this.deviceRef(o.held_origin ?? peerId)}`;
+    } else if (o.reason === "not_servable") {
+      const n = o.unservable ?? 0;
+      out.message = `${this.labelOf(peerId)} couldn't pass on ${n} change${n === 1 ? "" : "s"}: it does not have ${n === 1 ? "it" : "them"}.`;
+    } else {
+      out.message = `The connection to ${this.labelOf(peerId)} ended before all changes arrived.`;
+    }
+    return out;
+  }
+  /** Remember (and log) how a session with `peerId` ended. */
+  recordSession(peerId, stats, failure, inbound = false) {
+    const described = stats === void 0 ? void 0 : this.describePull(stats, peerId);
+    const pull = described ?? {
+      state: "failed",
+      // plain sentence for the window; the raw text only goes to the log below
+      message: this.plainFailure(failure, peerId, inbound)
+    };
+    const rawText = failure instanceof Error ? failure.message : String(failure ?? "the sync did not run");
+    const peer = stats?.outcome === void 0 ? "unknown" : stats.peerReceived ?? "may_not_have_all";
+    this.lastSync.set(peerId, { at_ms: Date.now(), pull, peer });
+    const text = pull.state === "failed" ? `failed: ${rawText.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200)}` : pull.state === "complete" ? `complete (${pull.received} of ${pull.needed})` : `incomplete (${pull.received} of ${pull.needed}, ${pull.reason ?? "unknown"})`;
+    console.error(
+      `[tide] sync with ${shortDeviceId(peerId)}: ${text}; other device ${peer === "complete" ? "has everything" : peer === "unknown" ? "unknown" : "may not have received everything"}`
+    );
+  }
   /**
    * Run a sync engine session over an authenticated channel.
    *
@@ -12328,6 +12613,12 @@ var SyncManager = class {
           if (err2 instanceof PeerClosedBeforeHelloError && !inbound) {
             this.refusedBy.add(trustedRemoteId);
           }
+          this.recordSession(
+            trustedRemoteId,
+            err2?.sessionStats,
+            err2,
+            inbound
+          );
           throw err2;
         }
         if (session.dialEndpoint !== void 0 && !stats.peerRevoked) {
@@ -12341,17 +12632,24 @@ var SyncManager = class {
         }
         notifyDataChanged(stats, this.onDataChanged);
         closed = true;
-        try {
-          await session.finish();
-        } catch (err2) {
-          session.reset();
-          throw err2;
+        if (stats.connectionEnded === true) {
+          session.done();
+        } else {
+          try {
+            await session.finish();
+          } catch (err2) {
+            session.reset();
+            this.recordSession(trustedRemoteId, void 0, err2, inbound);
+            throw err2;
+          }
         }
+        this.recordSession(trustedRemoteId, stats);
       } finally {
         this.untrackSession(trustedRemoteId, session);
       }
       return {
         ...stats,
+        outcome: this.describePull(stats, trustedRemoteId),
         remote_device_id: trustedRemoteId
       };
     } catch (err2) {
@@ -12528,7 +12826,8 @@ var SyncManager = class {
           last_triggered_at: b.last_triggered_at,
           trigger_count: b.trigger_count
         } : null,
-        tally: tl ? { total_invalid: tl.total_invalid, last_invalid_at: tl.last_invalid_at } : null
+        tally: tl ? { total_invalid: tl.total_invalid, last_invalid_at: tl.last_invalid_at } : null,
+        last_sync: this.lastSync.get(id) ?? null
       });
     }
     return out;
@@ -13044,12 +13343,21 @@ function makeSyncDispatcher(sync, core, endpoints) {
           sync,
           deviceId,
           candidatesForPeer(endpoints.endpointCache, peer)
-        ).then((r) => ({
-          device_id: deviceId,
-          endpoint: r.endpoint,
-          attempts: r.attempts,
-          session: r.session
-        }));
+        ).then(
+          (r) => ({
+            device_id: deviceId,
+            endpoint: r.endpoint,
+            attempts: r.attempts,
+            session: r.session,
+            outcome: r.session.outcome
+          }),
+          (err2) => {
+            console.error(
+              `[tide] sync with ${shortDeviceId(deviceId)} failed: ${(err2 instanceof Error ? err2.message : String(err2)).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 400)}`
+            );
+            throw new Error(sync.plainFailure(err2, deviceId));
+          }
+        );
       }
       // TD-001 §2 Option A "Sync Errors": read-only quarantine listing for
       // the UI badge + dialog. No retry/delete surface exists by design.

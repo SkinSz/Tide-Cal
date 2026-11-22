@@ -112,7 +112,7 @@ import {
   listRemovedDevices,
 } from "../../security/revocation_store.ts";
 import { canSynchronize, shortDeviceId, type TrustStoreEntry } from "../../security/revocation.ts";
-import { PeerClosedBeforeHelloError } from "../../sync/sync_engine.ts";
+import { PeerClosedBeforeHelloError, type SessionStats } from "../../sync/sync_engine.ts";
 // TD-006 / DC-16: Tier-1 tracker (in-memory) + state surface for the UI.
 import {
   PeerMisbehaviorTracker,
@@ -163,6 +163,23 @@ export function notifyDataChanged(
  * before any sync message). The message is the §4.12 log line itself:
  * decision + short id only (no keys, no full ids).
  */
+/** Completion rule O1-O3 in the form the window and the shell see (sync_now result, last_sync). */
+export interface SyncOutcome {
+  state: "complete" | "incomplete";
+  needed: number;
+  received: number;
+  reason?: "interrupted" | "held" | "not_servable" | "removed";
+  message?: string;
+}
+
+/** Completion rule A2: how the last session with one paired device ended. */
+export interface LastSync {
+  at_ms: number;
+  pull: SyncOutcome | { state: "failed"; message: string };
+  /** S1-S3: what the other device reported (its final ACK) about our serving. */
+  peer: "complete" | "may_not_have_all" | "unknown";
+}
+
 /** TD-111: DC-21 D3 refusal, typed so dialers can report the outcome. */
 export class IdentityMismatchError extends Error {
   constructor(message: string) {
@@ -232,6 +249,12 @@ export class SyncManager {
    * memory only: it is a hint, cleared by the next successful session.
    */
   private readonly refusedBy = new Set<string>();
+  /**
+   * Completion rule A2: what the last session with each paired device ended
+   * as, on both sides of a session (dialed or inbound). In memory only; shown
+   * as one line per device in the paired-devices view.
+   */
+  private readonly lastSync = new Map<string, LastSync>();
   /**
    * DC-28 §4.2/§4.3: this device's own name, validated (§4.8), or null.
    * Held in memory only; the shell owns its persistence (config.toml
@@ -411,6 +434,114 @@ export class SyncManager {
     if (this.pendingOffer?.cancel === offer.cancel) this.pendingOffer = null;
   }
 
+
+  /** Plain-language label of a device (paired name, else short id). */
+  private labelOf(deviceId: string): string {
+    const row = this.core.db
+      .prepare("SELECT device_id, display_name, announced_name FROM peers WHERE device_id = ?")
+      .get(deviceId) as { device_id: string; display_name: string; announced_name: string | null } | undefined;
+    return deviceNameViews([row ?? { device_id: deviceId }], this.identity.deviceId)[0]!.label;
+  }
+
+  /** "device 2ee25c62" / "device Anna's phone": never a doubled "Device Device ...". */
+  private deviceRef(deviceId: string): string {
+    const label = this.labelOf(deviceId);
+    return label.startsWith("Device ") ? `device ${label.slice("Device ".length)}` : `device ${label}`;
+  }
+
+  /**
+   * User-visible wording of a failed session or dial (plain sentences only; the raw
+   * technical text goes to the log). One sentence per failure class.
+   */
+  plainFailure(err: unknown, peerId: string, inbound = false): string {
+    const raw = (e: unknown): string => (e instanceof Error ? e.message : String(e ?? ""));
+    const classify = (text: string, name: string | undefined): string => {
+      if (/incompatible version/i.test(text)) {
+        return "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.";
+      }
+      if (name === "IdentityMismatchError" || /identity mismatch/i.test(text)) {
+        return "The device at that address is not the paired device.";
+      }
+      if (name === "PeerClosedBeforeHelloError" || /expected HELLO, got closed/i.test(text)) {
+        // Only a session WE dialed means "they refused us"; an inbound dialer that hangs up early refused nothing.
+        return inbound ? "The connection was interrupted." : "The other device refused the connection.";
+      }
+      if (/Could not connect|ECONN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|connect timed out|did not answer as expected|closed during setup/i.test(text)) {
+        return `Could not connect to ${this.labelOf(peerId)}.`;
+      }
+      if (/decryption failed|closed in the middle|reset|timed out|closed the connection|EPIPE|socket|stream|carrier/i.test(text)) {
+        return "The connection was interrupted.";
+      }
+      return "The sync could not be completed.";
+    };
+    if (err instanceof NoCandidateSyncedError) {
+      if (err.attempts.length === 0) return `No address is known for ${this.labelOf(peerId)} yet.`;
+      for (const a of err.attempts) if (/incompatible version/i.test(a.detail ?? "")) return classify(a.detail!, undefined);
+      if (err.attempts.some((a) => a.outcome === "identity_mismatch")) return classify("", "IdentityMismatchError");
+      const session = [...err.attempts].reverse().find((a) => a.outcome === "session_failed");
+      if (session !== undefined) return classify(session.detail ?? "", undefined); // dialed side
+      const connect = err.attempts.find((a) => a.detail !== undefined);
+      return connect !== undefined ? classify(connect.detail!, undefined) : `Could not connect to ${this.labelOf(peerId)}.`;
+    }
+    return classify(raw(err), err instanceof Error ? err.name : undefined);
+  }
+
+  /** The user-facing form of a pull outcome (completion rule O1-O3, A1). */
+  private describePull(stats: SessionStats, peerId: string): SyncOutcome | undefined {
+    const o = stats.outcome;
+    if (o === undefined) {
+      if (stats.peerRevoked === true) {
+        // A mid-session revocation stopped the session: one honest result on every surface.
+        return {
+          state: "incomplete",
+          needed: 0,
+          received: 0,
+          reason: "removed",
+          message: `The sync with ${this.labelOf(peerId)} was stopped: the device was removed.`,
+        };
+      }
+      return undefined;
+    }
+    const out: SyncOutcome = { state: o.state, needed: o.needed, received: o.received };
+    if (o.reason === undefined) return out;
+    out.reason = o.reason;
+    if (o.reason === "held") {
+      out.message = `Waiting on a change from ${this.deviceRef(o.held_origin ?? peerId)}`;
+    } else if (o.reason === "not_servable") {
+      const n = o.unservable ?? 0;
+      out.message = `${this.labelOf(peerId)} couldn't pass on ${n} change${n === 1 ? "" : "s"}: it does not have ${n === 1 ? "it" : "them"}.`;
+    } else {
+      out.message = `The connection to ${this.labelOf(peerId)} ended before all changes arrived.`;
+    }
+    return out;
+  }
+
+  /** Remember (and log) how a session with `peerId` ended. */
+  private recordSession(peerId: string, stats: SessionStats | undefined, failure?: unknown, inbound = false): void {
+    const described = stats === undefined ? undefined : this.describePull(stats, peerId);
+    const pull: LastSync["pull"] =
+      described ?? {
+        state: "failed",
+        // plain sentence for the window; the raw text only goes to the log below
+        message: this.plainFailure(failure, peerId, inbound),
+      };
+    const rawText = failure instanceof Error ? failure.message : String(failure ?? "the sync did not run");
+    const peer: LastSync["peer"] =
+      stats?.outcome === undefined ? "unknown" : (stats.peerReceived ?? "may_not_have_all");
+    this.lastSync.set(peerId, { at_ms: Date.now(), pull, peer });
+    // Logs carry the short id only (DC-28 TR-8: no device name in a log line).
+    const text =
+      pull.state === "failed"
+        ? `failed: ${rawText.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200)}`
+        : pull.state === "complete"
+          ? `complete (${pull.received} of ${pull.needed})`
+          : `incomplete (${pull.received} of ${pull.needed}, ${pull.reason ?? "unknown"})`;
+    console.error(
+      `[tide] sync with ${shortDeviceId(peerId)}: ${text}; other device ${
+        peer === "complete" ? "has everything" : peer === "unknown" ? "unknown" : "may not have received everything"
+      }`,
+    );
+  }
   /**
    * Run a sync engine session over an authenticated channel.
    *
@@ -430,6 +561,7 @@ export class SyncManager {
     receivedApplied: number;
     receivedBuffered: number;
     receivedDuplicate: number;
+    outcome?: SyncOutcome;
     remote_device_id: string;
   }> {
     const remoteKeyBuf = Buffer.from(session.raw.remoteStaticKey());
@@ -516,6 +648,12 @@ export class SyncManager {
           if (err instanceof PeerClosedBeforeHelloError && !inbound) {
             this.refusedBy.add(trustedRemoteId);
           }
+          this.recordSession(
+            trustedRemoteId,
+            (err as { sessionStats?: SessionStats } | null)?.sessionStats,
+            err,
+            inbound,
+          );
           throw err;
         }
         // Appendix C.6 (TD-064 review 5a): local bookkeeping runs BEFORE the
@@ -543,12 +681,21 @@ export class SyncManager {
         // Appendix C.6 (TD-064 review blocker): FIN only after every queued
         // frame has left. A failed drain is a failed session: reset.
         closed = true;
-        try {
-          await session.finish();
-        } catch (err) {
-          session.reset();
-          throw err;
+        if (stats.connectionEnded === true) {
+          // The connection already ended or failed (the pull is INCOMPLETE,
+          // not failed): close it without waiting for a drain that cannot finish.
+          session.done();
+        } else {
+          try {
+            await session.finish();
+          } catch (err) {
+            session.reset();
+            // The device line shows THIS session (failed), never the previous one.
+            this.recordSession(trustedRemoteId, undefined, err, inbound);
+            throw err;
+          }
         }
+        this.recordSession(trustedRemoteId, stats);
       } finally {
         // Pkg4 (QA M-3/BND-08): the socket must never dangle on a failed
         // session; the outer catch closes it (reset or FIN) on every throw.
@@ -556,6 +703,7 @@ export class SyncManager {
       }
       return {
         ...stats,
+        outcome: this.describePull(stats, trustedRemoteId),
         remote_device_id: trustedRemoteId,
       };
     } catch (err) {
@@ -758,6 +906,8 @@ export class SyncManager {
           }
         | null;
       tally: { total_invalid: number; last_invalid_at: number } | null;
+      /** Completion rule A2: how the last session with this device ended (null: none since start). */
+      last_sync: LastSync | null;
     } & Omit<DeviceNameView, "device_id">
   > {
     const peers = listTrustedPeers(this.core.db);
@@ -804,6 +954,7 @@ export class SyncManager {
         tally: tl
           ? { total_invalid: tl.total_invalid, last_invalid_at: tl.last_invalid_at }
           : null,
+        last_sync: this.lastSync.get(id) ?? null,
       });
     }
     return out;
@@ -1537,12 +1688,24 @@ export function makeSyncDispatcher(
           sync,
           deviceId,
           candidatesForPeer(endpoints.endpointCache, peer),
-        ).then((r) => ({
-          device_id: deviceId,
-          endpoint: r.endpoint,
-          attempts: r.attempts,
-          session: r.session,
-        }));
+        ).then(
+          (r) => ({
+            device_id: deviceId,
+            endpoint: r.endpoint,
+            attempts: r.attempts,
+            session: r.session,
+            outcome: r.session.outcome,
+          }),
+          (err: unknown) => {
+            // The window gets one plain sentence; the technical text stays in the log.
+            console.error(
+              `[tide] sync with ${shortDeviceId(deviceId)} failed: ${(err instanceof Error ? err.message : String(err))
+                .replace(/[\u0000-\u001f\u007f]/g, " ")
+                .slice(0, 400)}`,
+            );
+            throw new Error(sync.plainFailure(err, deviceId));
+          },
+        );
       }
       // TD-001 §2 Option A "Sync Errors": read-only quarantine listing for
       // the UI badge + dialog. No retry/delete surface exists by design.

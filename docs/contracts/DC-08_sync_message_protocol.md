@@ -836,7 +836,7 @@ Owner decisions this appendix implements (binding input, 2026-11-15):
     session end (Appendix A.2.2 unchanged).
   - No backwards compatibility (early alpha): no capability field, no
     compatibility matrix. Mismatched builds refuse each other at the
-    handshake (C.8: Noise prologue "tide-sync/2", DC-05 §4, approved
+    handshake (C.8: Noise prologue "tide-sync/3", DC-05 §4, approved
     2026-11-15).
   - Not in this change: a length bound on text fields (separate
     follow-up), a pull throttle for older peers, and the duplicate
@@ -1112,19 +1112,16 @@ C.6  FAILURE SIGNALLING ON BOTH PEERS
      Receiver interpretation (unchanged):
        - reset / carrier error → FAILED (TD-018);
        - FIN before the peer's HELLO → refused (PeerClosedBeforeHelloError);
-       - FIN after HELLO → a session end ONLY if the session protocol had
-         completed. Completion condition (pulling side): every
-         CHANGES_REQUEST it sent was answered by a CHANGES_BATCH; and if
-         the peer's stream then ends without the peer's CHANGES_ACK
-         (Appendix A.2.2 allows a clean end), no change this side still
-         needs is outstanding. End of stream while a requested batch is
-         outstanding is a FAILED session, never "the peer sent a
-         request". A killed process closes its sockets with a FIN, so a
-         FIN alone cannot be taken as proof that the peer finished. The
-         ending of the stream says nothing about what the OTHER side
-         received; each side reports only its own pull.
+       - end of the stream after HELLO: NOT a failure and NOT a success.
+         What it means for the pull is decided by Appendix D (the pull is
+         COMPLETE only when every number it needed was received; a clean
+         end or an acknowledgement is never evidence). The ending of the
+         stream says nothing about what the OTHER side received; the
+         serving side learns that only from the receiver's final
+         CHANGES_ACK (Appendix D, S1-S4).
      Whatever is already applied stays applied (§5: no batch atomicity;
-     INVARIANT 14); "failed" only means the session did not complete.
+     INVARIANT 14); an incomplete pull only means the session did not
+     complete.
      The user-facing error text follows existing rules (no internal
      jargon in user-visible strings).
 
@@ -1142,14 +1139,14 @@ C.8  MISMATCHED BUILDS (NO BACKWARDS COMPATIBILITY)
      (INFERRED from source: an older peer fails on a fragment or on its
      own oversize batch and closes with FIN). Therefore (APPROVED
      2026-11-15, owner decision C.10 item 1, option a): the Noise
-     prologue is "tide-sync/2" (DC-05 §4 as amended). Builds with a
+     prologue is "tide-sync/3" (DC-05 §4 as amended). Builds with a
      different prologue fail the XX handshake (the transcripts differ, so
      the second handshake message fails to decrypt), before any sync or
      pairing message, and both sides report the failure. This also
      separates pairing between mismatched builds.
 
      Version signal. The first handshake message carries the tag
-     "tide-sync/2" as its (plaintext) payload. "Incompatible version" is
+     "tide-sync/3" as its (plaintext) payload. "Incompatible version" is
      reported ONLY on positive evidence of a version mismatch, which is
      exactly one of:
        (a) A responder that receives a well-formed first message whose
@@ -1196,8 +1193,9 @@ C.9  TESTABLE REQUIREMENTS (ACCEPTANCE)
               outcomes ok, the record arrives;
           (b) 300 ordinary events, then one record whose message is
               over the 8 MiB cap (written with createEvent; no text-field
-              bound exists yet): both outcomes ok:false, and the serving
-              side closes with a reset, not a FIN;
+              bound exists yet): the serving side fails (ok:false) and
+              closes with a reset, not a FIN; the dialer's pull is
+              INCOMPLETE (interrupted), never complete (Appendix D, O2);
           (c) a deliberate refusal (the listener does not trust the
               dialer): both sides close with FIN, never a reset.
        T4 snapshot: a count-sized snapshot stream (300 events + 600
@@ -1234,7 +1232,8 @@ C.9  TESTABLE REQUIREMENTS (ACCEPTANCE)
              f) a reset in the middle of a fragmented message fails the
                 receive;
              g) a failing DIALER (its record over the cap) resets; the
-                listener reports FAILED;
+                listener's pull is INCOMPLETE (interrupted), never complete
+                (Appendix D, O2);
              h) a reassembly violation from the peer: the listener fails
                 with the violation and resets; the peer sees a failure;
              i) an idle timeout: the listener resets; the peer sees a
@@ -1248,7 +1247,161 @@ C.9  TESTABLE REQUIREMENTS (ACCEPTANCE)
 C.10 OWNER DECISIONS (2026-11-15)
 
      1. Protocol version bump for mismatched builds: APPROVED, option (a)
-        Noise prologue "tide-sync/2" (C.8, DC-05 §4). Rejected: (b)
+        Noise prologue "tide-sync/3" (C.8, DC-05 §4). Rejected: (b)
         HELLO "v": 2 (one side could still see a valid FIN after HELLO),
         (c) none.
      2. Idle bound counts received fragments as activity (C.3): KEEP.
+
+==================================================
+APPENDIX D — AMENDMENT v5: WHEN A SYNC COUNTS AS COMPLETE
+==================================================
+
+Status: APPROVED by the project owner 2026-11-20 (proposal "when a sync
+counts as complete", with additions A1-A5); implemented with TD-064,
+TD-065, TD-106. This appendix REPLACES the completion parts of Appendix
+C.6 (the "completion condition" of the pulling side) and changes the
+message flow of §3.3/§4 as described below. It is wire-incompatible
+with every earlier build (D.3 M5).
+
+D.1  THE RULE
+
+     A sync is complete only when the receiver has every change the
+     serving side announced for this session. A clean connection close,
+     with or without an acknowledgement, is never proof. Incomplete is
+     not failed: the user sees honest progress, never "OK"; the next sync
+     resumes from the read position.
+
+D.2  DEFINITIONS
+
+     C1  ANNOUNCEMENT. HELLO carries, besides device_clock (knowledge,
+         DC-02, unchanged), "servable_upto": per origin device, the
+         highest sequence number the sender can actually SERVE: the end
+         of the first unbroken run of changes it stores for that origin
+         (every change from the run's start up to it is stored). The run
+         starts at 1 for a history that was never compacted; a compacted
+         history (DC-06 sweep, dormant) is announced from its floor, so
+         that the request shows what is gone (D.3 M3). Numbers a device
+         only heard about (TD-072) are not announced.
+     C2  SESSION TARGET. When a pull starts, the receiver fixes per origin
+         target = the peer's servable_upto, lowered to the cutoff of a
+         removed device (DC-27). The target never moves in the session;
+         changes created after the HELLO are for the next sync.
+     C3  NEEDED. Per origin, the numbers above the receiver's read
+         position (applied_upto) up to the target, minus numbers already
+         resolved here (skipped). "needed" of a pull = their count at the
+         start of the pull (own origin excluded).
+     C4  HAVE. A needed number counts as received only when it is APPLIED
+         or resolved (skipped, quarantined, counted done because its
+         target is gone). A change held for a missing prerequisite, or
+         buffered behind one, is NOT received: it is requested again at
+         the next sync, and after three sessions the existing "waiting on
+         a change from device X" notice appears (unchanged).
+
+D.3  MESSAGES
+
+     M1  CHANGES_REQUEST { request_id, ranges }: request_id is chosen by
+         the receiver (1, 2, ... in the session).
+     M2  CHANGES_BATCH { request_id, changes }: zero or more per request,
+         byte-sized (Appendix C.4). Then exactly one
+         CHANGES_END { request_id, ranges: [{ device_id, lo, hi,
+         served_upto, count }] }: per requested range the highest
+         sequence number actually sent and the number of records sent.
+         The receiver reads every batch of a request up to its
+         CHANGES_END before it sends the next request. A request with no
+         match is answered by CHANGES_END alone (no empty batch).
+         Violations (wrong request_id, an asked range not answered, a
+         count above the range size, records received differing from the
+         counts) are protocol violations and fail the session.
+     M3  A range is NOT servable when count is below the size of the
+         range (hi - lo + 1). This is checked on the count, so a gap in
+         the MIDDLE of a range shows as well as a short tail. The
+         difference is reported (outcome not_servable) and is not
+         requested again in the session.
+     M4  FINAL ACK. CHANGES_ACK { applied_upto, complete }: complete is
+         true only when the sender's own pull is COMPLETE (D.4 O1). It
+         lets the serving side learn whether the other device got
+         everything.
+     M5  VERSION. These are wire changes; the Noise prologue moves to
+         "tide-sync/3" (DC-05 §4). This is the single tag step of the
+         TD-064 batch: the intermediate tag "tide-sync/2" existed only on
+         the unreleased fix branch (Appendix C.8 text of that branch) and
+         was never part of a release. Builds of other tags refuse each
+         other with the "incompatible version" message (C.8).
+
+D.4  OUTCOME OF A PULL (per direction, decided by the receiver)
+
+     O1  COMPLETE: every needed number of the session target is HAVE.
+     O2  INCOMPLETE: the connection ended (clean end, reset, carrier
+         error) or numbers are held while needed numbers remain.
+         Progress = received of needed. Never shown as OK. reason
+         "interrupted" or "held". A bound on rounds or time may only end
+         a session INCOMPLETE; it is never a completion criterion.
+         The idle bound (SYNC_IDLE_TIMEOUT_MS, value unchanged) is such a
+         bound: once both HELLOs were exchanged, a peer that goes silent
+         ends the pull INCOMPLETE ("interrupted"), resolved and never
+         complete; no final ACK follows (S3).
+     O3  INCOMPLETE (not servable): CHANGES_END shows the peer cannot
+         send numbers it announced (M3). reason "not_servable", with the
+         count. A defect signal (TD-072 family), never a silent success.
+     O4  FAILED: the session could not run (refused, incompatible
+         version, transport error or idle bound before the HELLO exchange is
+         complete, protocol violation). Rejected as before.
+     Held changes are retried inside the session: after each batch is
+     applied, the changes held so far in the session (their entity or a
+     change they depend on had not arrived) are tried again, in rounds,
+     while a round applies at least one; the first round without progress
+     stops. No request is sent for this. What is still held at the end
+     stays missing (C4).
+     A further request in the same session is sent only after a round
+     that made progress, never after an answer with unservable numbers
+     (M3), and never for a change that is still held when nothing was
+     applied after it was held (A4): a retry cannot help there. The
+     number of requests of a session is reported (requestsSent).
+
+D.5  WHAT THE SERVING SIDE REPORTS
+
+     S1  It learns the outcome of the other side's pull only from that
+         side's final CHANGES_ACK (complete).
+     S2  complete = true: "the other device received everything".
+     S3  No final ACK (the connection ended) or complete = false: "the
+         other device may not have received everything", never success.
+     S4  Each side shows its own pull outcome (O1-O3) and what it knows
+         of the other's (S2/S3). Both sides record it per device
+         (last_sync) whether they dialed or were dialed.
+
+D.6  RESUME
+
+     R1  The next sync recomputes everything from the read position and a
+         fresh announcement (C1-C3). There is no resume token.
+     R2  Progress is per sync ("2,560 of 3,001 changes, continuing on
+         next sync"); the next sync shows its own count. A cumulative
+         count is not kept.
+     A4  An INTERRUPTED automatic sync is continued once, at once, while
+         the connection is still possible; never for held or unservable
+         changes.
+
+D.7  UI (minimal, A1/A2)
+
+     One line per device in the paired-devices view ("Last sync 14:02:
+     complete", "... 2,560 of 3,001 changes, continuing on next sync",
+     "... Waiting on a change from device X", "... Device X couldn't send
+     N changes: ...", "Last sync failed: <reason>"), a log line per
+     session, and the per-device results of a manual Sync now (including
+     "No address known for device X yet. Searching the network; try
+     again in a moment.") in the Devices & Sync log.
+
+D.8  TESTS
+
+     tests/td064_completion_rule.test.ts (real built sidecars, real TCP +
+     Noise): T1 clean end after batch 9/10/11 -> INCOMPLETE with the
+     counts of batches 1..k (derived from the sender's real batch
+     boundaries), never OK, the serving side says "may not have received
+     everything"; T2 the next sync completes the rest; T3 repeated cuts;
+     T4 clean sync of 3,001 events sends every record once; T5 a server
+     that cannot serve what it announced (newest three, and three in the
+     middle of the range): INCOMPLETE not_servable, one request; T6 held
+     change: INCOMPLETE with the waiting reason, one request; T7 clean
+     sync both ways: COMPLETE on both, each reports the other complete;
+     T8 previous build vs new build: refused (version tag).
+     tests/td064_sync_lines.test.ts: the lines of A2 and of a manual Sync
+     now, and the shell event "tide://sync-results".

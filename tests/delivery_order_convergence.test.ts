@@ -207,11 +207,12 @@ async function pullSession(src: Device, dst: Device, origin: Device, upto: numbe
   const seen = new WeakSet<object>();
   await sessionOnce(src, dst, {
     filter: (msg, dir) => {
-      const m = msg as { type?: string; device_clock?: Record<string, number> };
+      const m = msg as { type?: string; device_clock?: Record<string, number>; servable_upto?: Record<string, number> };
       if (m && m.type === "HELLO" && !seen.has(m)) {
         seen.add(m);
         // first sight is the SEND of that side's hello (sender side wins)
         m.device_clock = dir === "from" ? { [origin.identity.deviceId]: upto } : {};
+        m.servable_upto = m.device_clock; // the HELLO restriction also bounds what the peer announces it can serve
       }
       return true;
     },

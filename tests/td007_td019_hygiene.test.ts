@@ -126,8 +126,8 @@ describe("TD-007 (1): hard-block lookup prepared once per engine", () => {
     const records = Array.from({ length: 40 }, (_, i) => makeRecord(i + 1));
     const stats = await engine.runSession(
       scriptedTransport([
-        { v: 1, type: "HELLO", device_clock: { [PEER]: 40 } as VectorClock },
-        { v: 1, type: "CHANGES_BATCH", changes: records },
+        { v: 1, type: "HELLO", device_clock: { [PEER]: 40 } as VectorClock, servable_upto: { [PEER]: 40 } as VectorClock },
+        { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: records },
       ]),
     );
     expect(stats.receivedApplied).toBe(40);
@@ -145,8 +145,8 @@ describe("TD-007 (1): hard-block lookup prepared once per engine", () => {
     const stats = await runScripted(
       engine,
       scriptedTransport([
-        { v: 1, type: "HELLO", device_clock: { [PEER]: 3 } as VectorClock },
-        { v: 1, type: "CHANGES_BATCH", changes: [1, 2, 3].map((s) => makeRecord(s)) },
+        { v: 1, type: "HELLO", device_clock: { [PEER]: 3 } as VectorClock, servable_upto: { [PEER]: 3 } as VectorClock },
+        { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: [1, 2, 3].map((s) => makeRecord(s)) },
       ]),
     );
     expect(stats.receivedApplied).toBe(0);
@@ -217,14 +217,14 @@ describe("TD-019 F3: a dead session's stash never reaches the next session", () 
     // we (lower id) accept; while we wait for its snapshot a CHANGES_BATCH
     // arrives (stashed as unrelated traffic), then the carrier dies.
     const s1 = scriptedTransport([
-      { v: 1, type: "HELLO", device_clock: { [PEER]: 1 } as VectorClock },
+      { v: 1, type: "HELLO", device_clock: { [PEER]: 1 } as VectorClock, servable_upto: { [PEER]: 1 } as VectorClock },
       {
         v: 1,
         type: "FULL_STATE_OFFER",
         snapshot_clock: { [PEER]: 1 } as VectorClock,
         sender_device_id: PEER,
       },
-      { v: 1, type: "CHANGES_BATCH", changes: [makeRecord(1)] },
+      { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: [makeRecord(1)] },
       new Error("carrier died mid-session"),
     ]);
     await expect(engine.runSession(s1)).rejects.toThrow("carrier died");
@@ -233,8 +233,8 @@ describe("TD-019 F3: a dead session's stash never reaches the next session", () 
 
     // Session 2 on the SAME engine: nothing to pull, peer ACKs, clean EOF.
     const s2 = scriptedTransport([
-      { v: 1, type: "HELLO", device_clock: {} as VectorClock },
-      { v: 1, type: "CHANGES_ACK", applied_upto: {} },
+      { v: 1, type: "HELLO", device_clock: {} as VectorClock, servable_upto: {} as VectorClock },
+      { v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true },
     ]);
     const stats2 = await engine.runSession(s2);
     expect(stats2.receivedApplied).toBe(0);
@@ -256,7 +256,7 @@ describe("TD-019 F4: FrameQueue single-waiter semantics are pinned", () => {
     });
     void first;
     const second = a.receive(); // supersedes the first waiter
-    const msg: SyncMessage = { v: 1, type: "HELLO", device_clock: { [PEER]: 7 } as VectorClock };
+    const msg: SyncMessage = { v: 1, type: "HELLO", device_clock: { [PEER]: 7 } as VectorClock, servable_upto: { [PEER]: 7 } as VectorClock };
     await b.send(msg);
     expect(await second).toEqual(msg);
     await new Promise((r) => setImmediate(r));

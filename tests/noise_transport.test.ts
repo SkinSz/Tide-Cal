@@ -33,7 +33,7 @@ import {
 import { openDatabase, createLocalChange } from "../src/persistence/database.ts";
 
 function hello(clock: Record<string, number>): SyncMessage {
-  return { v: 1, type: "HELLO", device_clock: clock };
+  return { v: 1, type: "HELLO", device_clock: clock, servable_upto: clock };
 }
 
 /** A CHANGES_BATCH carrying an arbitrary string marker in its payload. */
@@ -41,6 +41,7 @@ function batchWith(note: string): SyncMessage {
   return {
     v: 1,
     type: "CHANGES_BATCH",
+    request_id: 1,
     changes: [
       {
         change_id: `c-${note}`,
@@ -150,10 +151,11 @@ describe("DC-05 §6: Noise encrypted transport", () => {
 
     const outbound: SyncMessage[] = [
       hello({ "d-A": 3 }),
-      { v: 1, type: "CHANGES_REQUEST", ranges: [{ device_id: "d-A", lo: 1, hi: 9 }] },
+      { v: 1, type: "CHANGES_REQUEST", request_id: 1, ranges: [{ device_id: "d-A", lo: 1, hi: 9 }] },
       {
         v: 1,
         type: "CHANGES_BATCH",
+        request_id: 1,
         changes: [
           {
             change_id: "c-1",
@@ -170,7 +172,7 @@ describe("DC-05 §6: Noise encrypted transport", () => {
           },
         ],
       },
-      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-A": 2 } },
+      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-A": 2 }, complete: true },
     ];
 
     for (const msg of outbound) {
@@ -492,7 +494,7 @@ describe("DC-05 §6: Noise encrypted transport", () => {
 
     const msgs: SyncMessage[] = [
       hello({ i: 1 }),
-      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-A": 42 } },
+      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-A": 42 }, complete: true },
       hello({ i: 3 }),
     ];
     for (const m of msgs) await tA.send(m);

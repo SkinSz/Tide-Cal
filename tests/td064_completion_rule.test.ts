@@ -39,8 +39,10 @@ import {
   tamper,
   trySync,
   until,
-  BATCH_RECORDS,
+  readOwnChanges,
+  JARGON,
 } from "./completion_rule_helpers.ts";
+import { BATCH_MAX_RECORDS, BATCH_TARGET_BYTES, splitChangesByBytes } from "../src/sync/batch_split.ts";
 
 const TAG = "td064-completion";
 const live: RealSidecar[] = [];
@@ -86,13 +88,22 @@ describe("T1/T2/T4: 3,001 new events after the devices were in sync", () => {
     await halt(b0);
   }, 300_000);
 
-  const cases: Array<[number, number]> = [
-    [9, 2304],
-    [10, 2560],
-    [11, 2816],
-  ];
-  for (const [k, expectReceived] of cases) {
+  // The expected counts are DERIVED from the batch boundaries the sender really uses, not assumed:
+  // the sender splits the N new records of its own history, in order, with the production splitter
+  // (record cap and byte size); a clean end after batch k leaves exactly the records of batches 1..k.
+  // (With about 800-byte events that is 256 records per batch: 2,304 / 2,560 / 2,816, the owner's numbers.)
+  let batchEnds: number[] = []; // cumulative record counts after batch 1, 2, ...
+  beforeAll(() => {
+    const rows = readOwnChanges(a0, a0.deviceId).slice(-N);
+    expect(rows.length, "test setup: the import is the last N changes of A").toBe(N);
+    let sum = 0;
+    batchEnds = splitChangesByBytes(rows, BATCH_TARGET_BYTES, BATCH_MAX_RECORDS).map((b) => (sum += b.length));
+    expect(batchEnds.length, "test power: the import spans more than 11 batches").toBeGreaterThan(11);
+  });
+
+  for (const k of [9, 10, 11]) {
     describe(`clean connection end after batch ${k}`, () => {
+      const expectReceived = (): number => batchEnds[k - 1]!;
       let a: RealSidecar;
       let b: RealSidecar;
       let first: Awaited<ReturnType<typeof trySync>>;
@@ -105,14 +116,14 @@ describe("T1/T2/T4: 3,001 new events after the devices were in sync", () => {
         first = await trySync(b, a, route.port);
       }, 300_000);
 
-      test(`T1 (cut after batch ${k}): INCOMPLETE ${expectReceived} of ${N}, never OK; the serving side says "may not have received everything"`, { timeout: 60_000 }, async () => {
+      test(`T1 (cut after batch ${k}): INCOMPLETE (batches 1..${k}) of ${N}, never OK; the serving side says "may not have received everything"`, { timeout: 60_000 }, async () => {
         const held = (await eventIds(b)).length;
         expect.soft(first.resolved, `an interrupted pull is INCOMPLETE (resolved with an outcome), not a failure: ${JSON.stringify(first).slice(0, 300)}`).toBe(true);
         const o = first.resolved ? first.result.outcome : undefined;
         expect.soft(o?.state, `outcome.state must be "incomplete" (B holds ${held}/${N}); got ${JSON.stringify(o)}`).toBe("incomplete");
         expect.soft(o?.needed, "outcome.needed").toBe(N);
-        expect.soft(o?.received, "outcome.received").toBe(expectReceived);
-        expect.soft(held, "B really holds exactly the received count").toBe(expectReceived);
+        expect.soft(o?.received, "outcome.received").toBe(expectReceived());
+        expect.soft(held, "B really holds exactly the received count").toBe(expectReceived());
         const ls = await until(async () => (await lastSyncOf(a, b))?.peer, "A's report about B", 10_000).catch(() => undefined);
         expect.soft(ls, "the serving side must report what it learned about the other device").toBe("may_not_have_all");
       });
@@ -123,8 +134,8 @@ describe("T1/T2/T4: 3,001 new events after the devices were in sync", () => {
         expect.soft(second.resolved).toBe(true);
         const o = second.resolved ? second.result.outcome : undefined;
         expect.soft(o?.state, `second sync outcome ${JSON.stringify(o)}`).toBe("complete");
-        expect.soft(o?.needed, "R2: this sync's own count").toBe(N - expectReceived);
-        expect.soft(o?.received).toBe(N - expectReceived);
+        expect.soft(o?.needed, "R2: this sync's own count").toBe(N - expectReceived());
+        expect.soft(o?.received).toBe(N - expectReceived());
         const have = await eventIds(b);
         expect.soft(have.length, "B holds every event").toBe(N);
         expect.soft(new Set(have).size, "no duplicate events").toBe(N);
@@ -190,30 +201,120 @@ describe("T3: a large import completed over several syncs with repeated cuts", (
 // --- T5: the serving device announced something it cannot serve ----------------------------------
 
 describe("T5: a server that announced a number it cannot serve", () => {
-  test("the pull ends INCOMPLETE (not servable) with the reason: not OK, not looping", { timeout: 120_000 }, async () => {
-    const { a, b, route } = await convergedViaRoute(mk, relays, "c5");
-    // A announces its HELLO; then (relay paused) its newest three changes vanish from A's stored
-    // history, so A cannot serve what it announced. The relay only pauses the dialer's bytes.
-    await addEvents(a, 20, "U");
-    const relay = route.holdAfterListenerHello();
-    const pending = trySync(b, a, route.port);
-    await relay.held;
-    tamper(a, (db) => {
-      const seqs = db
-        .prepare("SELECT local_seq AS s FROM changes WHERE device_id = ? ORDER BY local_seq DESC LIMIT 3")
-        .all(a.deviceId) as Array<{ s: number }>;
-      expect(seqs.length, "test setup: A has changes to withdraw").toBe(3);
-      db.prepare("DELETE FROM changes WHERE device_id = ? AND local_seq >= ?").run(a.deviceId, Math.min(...seqs.map((x) => x.s)));
+  // The relay pauses B after A's HELLO; while it is paused, three of A's stored changes vanish from
+  // A's history, so A cannot serve what it announced. TAIL = the newest three (CHANGES_END shows
+  // served_upto below hi); MIDDLE = three in the middle of the requested range (served_upto still
+  // reaches hi: only the records-sent count in CHANGES_END shows the gap; decision 2).
+  for (const [where, named] of [["tail", false], ["middle", false], ["tail", true]] as const) {
+    test(`T5 (${where}${named ? ", named device" : ""}): the pull ends INCOMPLETE (not servable) with the reason: not OK, not looping`, { timeout: 120_000 }, async () => {
+      const { a, b, route } = await convergedViaRoute(mk, relays, `c5${where}${named ? "n" : ""}`);
+      if (named) await b.rpc("set_peer_nickname", { device_id: a.deviceId, nickname: "Anna's phone" });
+      await addEvents(a, 20, "U");
+      const relay = route.holdAfterListenerHello();
+      const pending = trySync(b, a, route.port);
+      await relay.held;
+      tamper(a, (db) => {
+        const seqs = (
+          db
+            .prepare("SELECT local_seq AS s FROM changes WHERE device_id = ? ORDER BY local_seq DESC LIMIT 20")
+            .all(a.deviceId) as Array<{ s: number }>
+        ).map((x) => x.s);
+        expect(seqs.length, "test setup: A has the 20 new changes").toBe(20);
+        const withdrawn = where === "tail" ? seqs.slice(0, 3) : seqs.slice(8, 11);
+        for (const s of withdrawn) db.prepare("DELETE FROM changes WHERE device_id = ? AND local_seq = ?").run(a.deviceId, s);
+      });
+      relay.release();
+      const r = await pending;
+      expect.soft(r.resolved, `not servable is INCOMPLETE (resolved with an outcome), not a failure: ${JSON.stringify(r).slice(0, 300)}`).toBe(true);
+      const res = r.resolved ? r.result : undefined;
+      const o = res?.outcome;
+      expect.soft(o?.state, `outcome ${JSON.stringify(o)}`).toBe("incomplete");
+      expect.soft(o?.reason, "O3: the reason is that the server cannot serve").toBe("not_servable");
+      expect.soft(o?.message, "A1: names the device and the count, not a progress bar").toMatch(/couldn.t pass on 3 changes/i);
+      expect.soft(o?.message, "no doubled 'Device', no jargon").not.toMatch(/Device Device/i);
+      expect.soft(o?.message, "no jargon").not.toMatch(JARGON);
+      if (named) expect.soft(o?.message).toMatch(/^Anna's phone couldn't pass on 3 changes/);
+      expect.soft(o?.received, "something could be served and applied").toBeGreaterThan(0);
+      expect.soft(o?.received, "but not everything").toBeLessThan(o?.needed ?? 0);
+      // Tail: exactly the three withdrawn changes are missing (the middle case also leaves the buffered
+      // records above the gap unapplied, which are not HAVE, C4).
+      if (where === "tail") expect.soft((o?.needed ?? 0) - (o?.received ?? 0), "exactly the 3 withdrawn changes are missing").toBe(3);
+      // Not looping: M3 says an answer that cannot be completed is reported, never asked for again in
+      // the same session; and a further request needs progress (A4). One request, no retry.
+      expect.soft(res?.session?.requestsSent, "exactly one CHANGES_REQUEST in the session (M3)").toBe(1);
     });
-    relay.release();
-    const r = await pending;
-    expect.soft(r.resolved, `not servable is INCOMPLETE (resolved with an outcome), not a failure: ${JSON.stringify(r).slice(0, 300)}`).toBe(true);
-    const o = r.resolved ? r.result.outcome : undefined;
+  }
+});
+
+// --- T5b: the idle bound after both HELLOs ends the pull INCOMPLETE (O2), never FAILED (O4) ---------
+
+describe("T5b: the peer goes silent after HELLO until the idle bound fires", () => {
+  test("INCOMPLETE (interrupted), resolved and never complete; the next sync completes the rest", { timeout: 120_000 }, async () => {
+    const { a, b, route } = await convergedViaRoute(mk, relays, "c5b");
+    await addEvents(a, 20, "S");
+    // The relay lets A's HELLO through and then holds everything B sends (its request included):
+    // B has both HELLOs, asks, and hears nothing. The idle bound (15 s, unchanged) fires in B.
+    route.holdAfterListenerHello();
+    const first = await trySync(b, a, route.port);
+    expect.soft(first.resolved, `an idle bound after HELLO is INCOMPLETE, not a failure: ${JSON.stringify(first).slice(0, 300)}`).toBe(true);
+    const o = first.resolved ? first.result.outcome : undefined;
     expect.soft(o?.state, `outcome ${JSON.stringify(o)}`).toBe("incomplete");
-    expect.soft(o?.reason, "O3: the reason is that the server cannot serve").toBe("not_servable");
-    expect.soft(o?.message, "A1: names the device and the count, not a progress bar").toMatch(/couldn.t send 3 changes/i);
-    expect.soft(o?.received, "everything that could be served arrived").toBeLessThan(o?.needed ?? 0);
-    expect.soft(((o?.needed ?? 0) - (o?.received ?? 0)), "exactly the three withdrawn changes are missing").toBe(3);
+    expect.soft(o?.reason).toBe("interrupted");
+    expect.soft(o?.needed).toBe(20);
+    expect.soft(o?.received).toBe(0);
+    expect.soft(first.resolved ? first.result.session?.requestsSent : undefined, "one request, then the bound").toBe(1);
+    expect.soft((await eventIds(b)).length, "B holds none of the 20 new events").toBe(0);
+    // The next sync resumes from the read position.
+    route.pass();
+    const second = await trySync(b, a, route.port);
+    expect.soft(second.resolved).toBe(true);
+    const o2 = second.resolved ? second.result.outcome : undefined;
+    expect.soft(o2?.state, `second sync ${JSON.stringify(o2)}`).toBe("complete");
+    expect.soft(o2?.needed).toBe(20);
+    expect.soft(o2?.received).toBe(20);
+    expect.soft((await eventIds(b)).length).toBe(20);
+  });
+});
+
+// --- T5c: the connection ends after the last batch, before CHANGES_END ----------------------------
+
+describe("T5c: a cut after the last batch but before CHANGES_END", () => {
+  test("every needed number is HAVE, so the pull is COMPLETE (O1); no 'continuing on next sync'", { timeout: 120_000 }, async () => {
+    const { a, b, route } = await convergedViaRoute(mk, relays, "c5c");
+    await addEvents(a, 600, "Z");
+    route.cutBeforeEnd();
+    const r = await trySync(b, a, route.port);
+    expect.soft(r.resolved, `resolved: ${JSON.stringify(r).slice(0, 300)}`).toBe(true);
+    const res = r.resolved ? r.result : undefined;
+    expect.soft((await eventIds(b)).length, "B holds all 600 (test setup: the cut came after the last batch)").toBe(600);
+    expect.soft(res?.outcome?.state, `outcome ${JSON.stringify(res?.outcome)}`).toBe("complete");
+    expect.soft(res?.outcome?.needed).toBe(600);
+    expect.soft(res?.outcome?.received).toBe(600);
+    expect.soft(res?.outcome?.reason, "no interruption is reported").toBeUndefined();
+  });
+});
+
+// --- T5d: the connection is reset once the pull is decided --------------------------------------
+
+describe("T5d: a reset after CHANGES_END", () => {
+  test("the session fails after the pull was decided: Sync now rejects (plain), B holds everything, the device line shows complete", { timeout: 120_000 }, async () => {
+    // ACCEPTED INCONSISTENCY (owner decision, review round 3): Sync now reports ONLY its own outcome, and a
+    // session that fails after its pull was decided is a failed session for Sync now, while the device line
+    // shows the true recorded result (complete). They may differ; a false success is never allowed. The
+    // follow-up that makes them agree without sharing records between sessions is TD-120.
+    const { a, b, route } = await convergedViaRoute(mk, relays, "c5d");
+    await addEvents(a, 600, "Y");
+    route.resetAfterEnd();
+    const logStart = b.stderr.length;
+    const r = await trySync(b, a, route.port);
+    expect.soft(r.resolved, `Sync now of a failed session rejects: ${JSON.stringify(r).slice(0, 300)}`).toBe(false);
+    if (!r.resolved) expect.soft(r.error, "plain wording").not.toMatch(JARGON);
+    // The path: the session itself failed (logged with its raw reason) AFTER the pull completed: all 600 are there.
+    await until(async () => b.stderr.slice(logStart).some((l) => /sync with \S+ failed: .*session_failed/.test(l)), "the raw failure in B's log", 10_000).catch(() => undefined);
+    expect.soft(b.stderr.slice(logStart).some((l) => /sync with \S+ failed: .*session_failed/.test(l)), "the dial failed through a session failure (not a connect failure)").toBe(true);
+    expect.soft((await eventIds(b)).length, "the pull was decided: B holds every change").toBe(600);
+    const line = await until(async () => (await lastSyncOf(b, a)) ?? undefined, "B's device line", 10_000).catch(() => undefined);
+    expect.soft(line?.pull, "the device line shows the true recorded result").toMatchObject({ state: "complete", needed: 600, received: 600 });
   });
 });
 
@@ -249,6 +350,10 @@ describe("T6: the last needed change is held for a missing prerequisite", () => 
     expect.soft(o?.state, `outcome ${JSON.stringify(o)}`).toBe("incomplete");
     expect.soft(o?.reason).toBe("held");
     expect.soft(o?.message, "A1: the existing waiting notice, not a progress count").toMatch(/waiting on a change from device/i);
+    expect.soft(o?.message, "no doubled 'device Device'").not.toMatch(/device Device/i);
+    // A retry cannot help a held change (A4): the answer is read once and the session asks no further
+    // request, since the single round made no progress.
+    expect.soft(res?.session?.requestsSent, "exactly one CHANGES_REQUEST in the session (A4: no retry for a held change)").toBe(1);
   });
 });
 
@@ -335,4 +440,3 @@ describe("T8: previous build vs new build (the version tag moved)", () => {
   });
 });
 
-void BATCH_RECORDS;

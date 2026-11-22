@@ -818,7 +818,7 @@ SCENARIOS.unpair_propagation = async (rec, portBase) => {
   const toC = await syncAttempt(b, c);
   const toA = await syncAttempt(b, a);
   rec.sync_sessions.push(toA, toC);
-  const refused = (s) => typeof s.error === "string" && s.error.includes("expected HELLO, got closed");
+  const refused = (s) => typeof s.error === "string" && s.error.includes("The other device refused the connection");
   if (!refused(toA) || !refused(toC)) throw new Error(`B was not refused: A=${toA.error ?? "ok"} C=${toC.error ?? "ok"}`);
   // "told" = C's ACK reached A (DC-10 §3 at-least-once: a lost ACK is
   // repaired by the next ordinary session, which re-sends the record).

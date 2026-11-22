@@ -76,8 +76,10 @@ describe("TD-064: the serving peer dies during a pull", () => {
     for (const [t, delay] of delays.entries()) {
       const a = await mk(`kill-a${t}`, a0.dir);
       const b = await mk(`kill-b${t}`, b0.dir);
+      // O2 (completion rule): an interrupted pull RESOLVES as INCOMPLETE. Only a COMPLETE outcome
+      // is the success this test guards ("OK"); INCOMPLETE is an interruption, like ERR.
       const p = syncWith(b, a, { timeoutMs: 60_000 }).then(
-        () => "OK",
+        (r) => (r.outcome?.state === "complete" ? "OK" : `INCOMPLETE ${r.outcome?.received}/${r.outcome?.needed}`),
         (e: Error) => "ERR " + e.message.slice(0, 80),
       );
       await new Promise((r) => setTimeout(r, delay));
@@ -85,7 +87,7 @@ describe("TD-064: the serving peer dies during a pull", () => {
       const res = await p;
       const have = await count(b);
       rows.push(`kill@${delay}ms (full pull ${full}ms): ${res} | B holds ${have}/${N}`);
-      if (res.startsWith("ERR")) failures++;
+      if (!res.startsWith("OK")) failures++;
       expect.soft(res === "OK" ? have : N, `FALSE SUCCESS at kill@${delay}ms: sync_now resolved but B holds ${have}/${N}`).toBe(N);
       b.proc.kill("SIGKILL");
     }

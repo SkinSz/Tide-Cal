@@ -148,8 +148,8 @@ async function pullSession(
   batches: ChangeRecord[],
 ): Promise<SessionStats> {
   const inbox: SyncMessage[] = [
-    { v: 1, type: "HELLO", device_clock: { [BAD]: hi } as VectorClock },
-    { v: 1, type: "CHANGES_BATCH", changes: batches },
+    { v: 1, type: "HELLO", device_clock: { [BAD]: hi } as VectorClock, servable_upto: { [BAD]: hi } as VectorClock },
+    { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: batches },
   ];
   const transport: SyncTransport = {
     async send() {},
@@ -411,12 +411,13 @@ describe("TD-006 engine integration", () => {
     ).toBe(quarantined);
 
     // Requests FROM the throttled peer are still answered (receive-side
-    // only): the peer asks for SELF's ranges and gets a CHANGES_BATCH.
+    // only): the peer asks for SELF's ranges and gets its answer (CHANGES_END).
     const inbox: SyncMessage[] = [
-      { v: 1, type: "HELLO", device_clock: { [BAD]: 1 } as VectorClock },
+      { v: 1, type: "HELLO", device_clock: { [BAD]: 1 } as VectorClock, servable_upto: { [BAD]: 1 } as VectorClock },
       {
         v: 1,
         type: "CHANGES_REQUEST",
+        request_id: 1,
         ranges: [{ device_id: SELF, lo: 1, hi: 5 }],
       },
     ];
@@ -428,8 +429,10 @@ describe("TD-006 engine integration", () => {
       receive: () => poll(inbox),
     };
     await runScripted(makeEngine(db, tracker), transport);
+    // M2: an answer is zero or more batches and then one CHANGES_END; nothing is
+    // stored for SELF's range here, so the answer is the CHANGES_END alone.
     expect(
-      sent.some((m) => m.type === "CHANGES_BATCH"),
+      sent.some((m) => m.type === "CHANGES_END" && m.request_id === 1),
     ).toBe(true);
   });
 
@@ -498,7 +501,7 @@ describe("TD-006 engine integration", () => {
       causality_clock: { [BAD]: i + 1 },
     }));
     const inbox: SyncMessage[] = [
-      { v: 1, type: "HELLO", device_clock: {} as VectorClock },
+      { v: 1, type: "HELLO", device_clock: {} as VectorClock, servable_upto: {} as VectorClock },
       {
         v: 1,
         type: "FULL_STATE_SNAPSHOT",
