@@ -15,6 +15,7 @@ This file is the single register of known defects, risks and accepted limitation
 
 Rule: no finding may live only in a branch or worktree. Before a branch or worktree is frozen or abandoned, its findings are moved into this register.
 Rule: a claim about catch-up, transport or sync between devices counts as PROVEN only when a test on real instances over the real transport (built sidecars, TCP + Noise) shows it. A result from in-process tests alone is recorded as in-process only, not as PROVEN.
+Rule: `npm run harness:three-device` (real built sidecars, three devices, real TCP + Noise) is a permanent gate. It runs and must pass before every review; its command and exit status go into the review input and the commit summary.
 
 Status vocabulary used in the overview (each entry's own Status line below keeps its original wording and history):
 - FIXED: done.
@@ -141,24 +142,26 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-108 | Sync connections stay half-open after a normal end until the peer closes | OPEN | TD-068 |
 | TD-109 | Tests leave temporary folders behind and use a hard-coded /tmp path | OPEN | - |
 | TD-110 | Test suite inventory: levels, stand-ins, duplicates, transport coverage | OPEN | TD-109 |
-| TD-111 | Windows dials a paired device at an unreachable IPv6 link-local address first; sync fails silently | OPEN | TD-105 |
+| TD-111 | Windows dials a paired device at an unreachable IPv6 link-local address first; sync fails silently | FIXED | TD-105 |
 | TD-112 | Reminder notification text should read "<event> starts in <time>" | OPEN | - |
 | TD-113 | The app window does not notice when its sidecar dies | OPEN | TD-105 |
 | TD-114 | Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded | OPEN | TD-082 |
+| TD-115 | After a peer restarts, an older network answer can win over the newer one for up to 2 minutes | OPEN | TD-111 |
+| TD-116 | A connection attempt that hits its time limit is not cancelled; its socket stays open | OPEN | TD-111 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 34 |
-| OPEN | 51 |
+| FIXED | 35 |
+| OPEN | 52 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 6 |
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 6 |
 | MERGED | 1 |
-| **Total** | **113** |
+| **Total** | **115** |
 
 ---
 
@@ -789,6 +792,7 @@ Count per status:
   - A fix exists as a separate unmerged change: message fragmentation in the transport, byte-sized batches (1 MiB target, 256-record cap kept), a reset instead of a normal close when a session fails, and a handshake prologue version tag so that mismatched builds refuse each other (it changes the wire format; specified in DC-08 Appendix C and DC-05 §4). With it applied, backlogs of 200 and 3,001 arrive in full. It does not touch the full-state snapshot code and does not depend on TD-052 while snapshots stay off; if snapshots are switched on again, TD-052 must be fixed first, because fragmentation would let snapshot messages commit.
   - Open follow-ups of that fix: a single record over its 8 MiB cap fails every session that tries to send it and blocks the batches queued behind it (a text-field length limit closes this); there is no backpressure on the outbound and inbound frame queues.
   - FULL_STATE_SNAPSHOT messages (256 entities per message) have the same shape, but snapshots are off by default (engine option `snapshots`, not enabled by the sidecar).
+  - Requirement for the fix (scope, 2026-11-22): the visible sync outcome (one line per device, per the approved completion rule) also covers manual Sync now, including the text "No address known for device X yet. Searching the network; try again in a moment." Today manual sync results reach only the app log (since TD-111).
 
 ## TD-065 — One CHANGES_REQUEST is answered with every batch, but the puller applies only one per request
 - **ID:** TD-065
@@ -1070,7 +1074,7 @@ Count per status:
 - **ID:** TD-111
 - **Title:** On Windows, "Sync now" dialed the paired Linux device at a stored IPv6 link-local address with a zone suffix (fe80::…%7) and failed with "connect ENETUNREACH". It retries another address only when a new endpoint happens to be discovered during that attempt; otherwise the sync fails and nothing is shown to the user. Observed on 2026-11-20: three manual syncs from Windows, two failed this way, the third succeeded after a retry at the device's IPv4 address. Changes made on Windows then reached Linux only when Linux started the sync. Related: TD-105 (sync results are not shown); DC-11 / DC-21 (endpoint discovery and plumbing).
 - **Priority:** 7/10 — HIGH (sync from one side silently does nothing)
-- **Status:** OPEN (OBSERVED in the Windows log; not yet reproduced in a test)
+- **Status:** FIXED in 152d9f5 (tests 29eac15): every known address of a device is tried in a fixed order within one attempt (last working, then IPv4, then global IPv6); link-local addresses are dropped; one stored address per device; manual Sync now performs the identity check; the background service owns the time limits of a manual Sync now. PROVEN over the real transport by tests/td111_endpoint_candidates.test.ts and the three-device harness. Device re-test on Windows (B5, C2) pending. Follow-ups: TD-115, TD-116; showing manual sync results to the user is a TD-064 requirement.
 
 ## TD-112 — Reminder notification text should read "<event> starts in <time>"
 - **ID:** TD-112
@@ -1080,7 +1084,7 @@ Count per status:
 
 ## TD-113 — The app window does not notice when its sidecar dies
 - **ID:** TD-113
-- **Title:** When the sidecar process exits (observed: SIGSEGV on 2026-11-20), the app window keeps running without a backend: no sync, no reminders, no log line from the shell and no message to the user. The listener on the sync port is gone, so other devices cannot reach this one either. Required: detect the exit, log it, tell the user plainly, and restart the sidecar (or offer to).
+- **Title:** When the sidecar process exits (observed: SIGSEGV on 2026-11-20), the app window keeps running without a backend: no sync, no reminders, no log line from the shell and no message to the user. The listener on the sync port is gone, so other devices cannot reach this one either. Required: detect the exit, log it, tell the user plainly, and restart the sidecar (or offer to). Since TD-111 the shell waits for the sidecar's final answer to a manual sync (the sidecar owns the timeouts). Any future watchdog must report "backend not responding", never "sync failed", and must stop the sidecar's work.
 - **Priority:** 7/10 — HIGH (silent loss of sync and reminders until the user restarts the app)
 - **Status:** OPEN (OBSERVED: app process alive, sidecar process gone, last log line 26 s before the crash)
 
@@ -1088,4 +1092,16 @@ Count per status:
 - **ID:** TD-114
 - **Title:** The shell's build script copies the sidecar's resources (including the native database module) into src-tauri/target/debug/ in place. Rebuilding the shell while a dev instance runs from that folder (for example a running `tauri dev` reacting to a source change, plus another build in the same checkout) overwrites a native module the running sidecar has loaded, which crashes it with SIGSEGV. Observed 2026-11-20 (timestamps: edit 02:08:30, app restart 02:08:31, sidecar start 02:08:36, module rewritten 02:08:39, crash 02:09:01); earlier sidecar crashes on 2026-11-13/14 fit the same pattern (INFERRED). Development only; installed builds are not affected. Mitigation in use: never build in the checkout a dev instance runs from; use a separate worktree.
 - **Priority:** 3/10 — LOW (development only)
+- **Status:** OPEN
+
+## TD-115 — After a peer restarts, an older network answer can win over the newer one for up to 2 minutes
+- **ID:** TD-115
+- **Title:** The sidecar keeps the latest network-discovery answer per discovery instance name, not per device. A device announces itself under a name with a random suffix that changes on every start (src/network/discovery.ts), so after a peer restarts both the old and the new answer are held, and the older one is used (src/network/endpoint_bridge.ts) until it expires (up to 120 s). Effect: a sync in that window dials the stale address first; it fails honestly and the attempt moves on, but costs time. Required: keep at most one answer per device, the newest. Found by the TD-111 review (probe P4: newest answer 10.0.0.9, candidate list 10.0.0.1). Existed before TD-111.
+- **Priority:** 3/10 — LOW (slower sync after a peer restart, no data effect)
+- **Status:** OPEN
+
+## TD-116 — A connection attempt that hits its time limit is not cancelled; its socket stays open
+- **ID:** TD-116
+- **Title:** When a sync connection attempt reaches its connect time limit (for example an address that accepts TCP but never answers), the sync moves on to the next address, but the timed-out attempt is not cancelled: its socket stays open after the sync has already finished through another address (TD-111 review r2 probe: still open 1 s after the sync finished). Since TD-111 tries the last working address first, this happens on every Sync now while that address stalls. Required: a timed-out attempt closes its socket. Existed before TD-111.
+- **Priority:** 3/10 — LOW (leaked socket per stalled attempt until the peer or OS closes it; no data effect)
 - **Status:** OPEN
