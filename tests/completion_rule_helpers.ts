@@ -167,7 +167,7 @@ export async function trySync(dialer: RealSidecar, peer: RealSidecar, port?: num
 
 export class Route {
   port = 0;
-  private mode: { kind: "pass" } | { kind: "cut"; n: number } | { kind: "cutBeforeEnd" } | { kind: "resetAfterEnd" } | { kind: "hold" } = { kind: "pass" };
+  private mode: { kind: "pass" } | { kind: "cut"; n: number } | { kind: "cutBeforeEnd" } | { kind: "resetAfterEnd" } | { kind: "hold" } | { kind: "resetBeforeHello" } = { kind: "pass" };
   private onHeld: () => void = () => {};
   private releaseFns: Array<() => void> = [];
   held: Promise<void> = Promise.resolve();
@@ -197,6 +197,11 @@ export class Route {
    */
   resetAfterEnd(): void {
     this.mode = { kind: "resetAfterEnd" };
+  }
+
+  /** Let the handshake through, then reset (before the listener's HELLO) B's connection: the session fails before any pull is decided. */
+  resetBeforeHello(): void {
+    this.mode = { kind: "resetBeforeHello" };
   }
 
   cutBeforeEnd(): void {
@@ -250,6 +255,13 @@ export class Route {
             a.destroy();
             return;
           }
+        }
+        if (mode.kind === "resetBeforeHello" && frames === 1) {
+          // the handshake is done (frame 1 passed); the listener's HELLO never reaches the dialer
+          done = true;
+          b.resetAndDestroy();
+          a.destroy();
+          return;
         }
         b.write(buf.subarray(0, 4 + l));
         buf = buf.subarray(4 + l);

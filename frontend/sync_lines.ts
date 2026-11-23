@@ -51,8 +51,26 @@ export function syncLine(last: LastSyncRow | null | undefined): string {
   return `Last sync ${clock(last.at_ms)}: ${pullText(last.pull)}${other}`;
 }
 
-/** True when `text` already names the device (case-insensitive), so the name is shown once. */
-const names = (text: string, name: string): boolean => text.toLowerCase().includes(name.toLowerCase());
+/**
+ * True when `text` already names THIS device, so the name is shown once. A plain substring test is wrong:
+ * a device called "Tide" or "device" would match the generic words of other sentences ("Update Tide on
+ * both devices", "The other device refused ...") and lose its name (TD-120). The backend names a device in
+ * a few fixed sentence shapes only; each is matched exactly, with the whole label.
+ */
+const names = (text: string, name: string): boolean => {
+  const device = name.startsWith("Device ") ? `device ${name.slice(7)}` : `device ${name}`;
+  return (
+    [
+      `Could not connect to ${name}.`,
+      `No address is known for ${name} yet.`,
+      `The connection to ${name} ended before all changes arrived.`,
+      `The sync with ${name} was stopped: the device was removed.`,
+      `${name} is no longer paired with this device.`, // the shell's own sentence (lib.rs plain_sync_error)
+    ].some((shape) => text.includes(shape)) ||
+    text === `Waiting on a change from ${device}` || // the whole sentence, so "Anna" never matches "Anna's phone"
+    text.startsWith(`${name} couldn't pass on `)
+  );
+};
 
 /** The line shown for one device after a manual Sync now. Each name appears once. */
 export function manualSyncLine(deviceName: string, entry: ManualSyncEntry): string {

@@ -169,3 +169,22 @@ describe("T9 real transport -> line", () => {
     expect(l).toMatch(/\bcomplete\b/i);
   });
 });
+
+// TD-120 item 4: a device whose name is a word the generic sentences contain keeps its name.
+import { manualSyncLine as td120Line } from "../frontend/sync_lines.ts";
+import { test as td120Test, expect as td120Expect } from "vitest";
+td120Test("TD-120: a device named Tide or device keeps its name in the Sync now line", () => {
+  for (const name of ["Tide", "device"]) {
+    td120Expect(td120Line(name, { device_id: "d", ok: false, error: "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version." })).toBe(
+      `${name}: sync failed: The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.`,
+    );
+    td120Expect(td120Line(name, { device_id: "d", ok: false, error: "The connection was interrupted." })).toBe(`${name}: sync failed: The connection was interrupted.`);
+  }
+  td120Expect(td120Line("Anna's phone", { device_id: "d", ok: false, error: "Could not connect to Anna's phone." })).toBe("Sync failed: Could not connect to Anna's phone.");
+});
+
+td120Test("TD-120 review r1: shell 'no longer paired' sentence and the held sentence match exactly", () => {
+  td120Expect(td120Line("Anna's phone", { device_id: "d", ok: false, error: "Anna's phone is no longer paired with this device." })).toBe("Sync failed: Anna's phone is no longer paired with this device.");
+  td120Expect(td120Line("Anna", { device_id: "d", ok: true, result: { outcome: { state: "incomplete", needed: 1, received: 0, reason: "held", message: "Waiting on a change from device Anna's phone" } } })).toBe("Anna: Waiting on a change from device Anna's phone");
+  td120Expect(td120Line("Anna", { device_id: "d", ok: true, result: { outcome: { state: "incomplete", needed: 1, received: 0, reason: "held", message: "Waiting on a change from device Anna" } } })).toBe("Waiting on a change from device Anna");
+});

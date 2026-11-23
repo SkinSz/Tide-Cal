@@ -180,6 +180,13 @@ export interface LastSync {
   peer: "complete" | "may_not_have_all" | "unknown";
 }
 
+/**
+ * TD-120: the result record a session made of ITSELF, handed back with the error when that session
+ * fails after its pull was decided. The dial passes it on to Sync now; nothing reads the shared
+ * per-device record (last_sync) and nothing compares times. Keyed by the thrown object.
+ */
+const ownSessionRecord = new WeakMap<object, LastSync>();
+
 /** TD-111: DC-21 D3 refusal, typed so dialers can report the outcome. */
 export class IdentityMismatchError extends Error {
   constructor(message: string) {
@@ -471,10 +478,18 @@ export class SyncManager {
 
   /** Plain-language label of a device (paired name, else short id). */
   private labelOf(deviceId: string): string {
-    const row = this.core.db
-      .prepare("SELECT device_id, display_name, announced_name FROM peers WHERE device_id = ?")
-      .get(deviceId) as { device_id: string; display_name: string; announced_name: string | null } | undefined;
-    return deviceNameViews([row ?? { device_id: deviceId }], this.identity.deviceId)[0]!.label;
+    // TD-120 (review r4): ONE label source with the device list. The label is disambiguated across all
+    // paired devices (P7), so two devices that share a name are told apart here exactly as there.
+    const rows = this.core.db
+      .prepare("SELECT device_id, display_name, announced_name FROM peers WHERE status = 'trusted' ORDER BY paired_at, device_id")
+      .all() as Array<{ device_id: string; display_name: string; announced_name: string | null }>;
+    if (!rows.some((r) => r.device_id === deviceId)) {
+      const own = this.core.db
+        .prepare("SELECT device_id, display_name, announced_name FROM peers WHERE device_id = ?")
+        .get(deviceId) as { device_id: string; display_name: string; announced_name: string | null } | undefined;
+      rows.push(own ?? { device_id: deviceId, display_name: "", announced_name: null });
+    }
+    return deviceNameViews(rows, this.identity.deviceId).find((v) => v.device_id === deviceId)!.label;
   }
 
   /** "device 2ee25c62" / "device Anna's phone": never a doubled "Device Device ...". */
@@ -489,7 +504,7 @@ export class SyncManager {
    */
   plainFailure(err: unknown, peerId: string, inbound = false): string {
     const raw = (e: unknown): string => (e instanceof Error ? e.message : String(e ?? ""));
-    const classify = (text: string, name: string | undefined): string => {
+    const classify = (text: string, name: string | undefined, midSession = true): string => {
       if (/incompatible version/i.test(text)) {
         return "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.";
       }
@@ -500,6 +515,8 @@ export class SyncManager {
         // Only a session WE dialed means "they refused us"; an inbound dialer that hangs up early refused nothing.
         return inbound ? "The connection was interrupted." : "The other device refused the connection.";
       }
+      // TD-120: a reset in the middle of a session is an interrupted connection, not a failed connect.
+      if (midSession && /ECONNRESET/.test(text)) return "The connection was interrupted.";
       if (/Could not connect|ECONN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|connect timed out|did not answer as expected|closed during setup/i.test(text)) {
         return `Could not connect to ${this.labelOf(peerId)}.`;
       }
@@ -510,12 +527,12 @@ export class SyncManager {
     };
     if (err instanceof NoCandidateSyncedError) {
       if (err.attempts.length === 0) return `No address is known for ${this.labelOf(peerId)} yet.`;
-      for (const a of err.attempts) if (/incompatible version/i.test(a.detail ?? "")) return classify(a.detail!, undefined);
+      for (const a of err.attempts) if (/incompatible version/i.test(a.detail ?? "")) return classify(a.detail!, undefined, false);
       if (err.attempts.some((a) => a.outcome === "identity_mismatch")) return classify("", "IdentityMismatchError");
       const session = [...err.attempts].reverse().find((a) => a.outcome === "session_failed");
-      if (session !== undefined) return classify(session.detail ?? "", undefined); // dialed side
+      if (session !== undefined) return classify(session.detail ?? "", undefined, true); // dialed side
       const connect = err.attempts.find((a) => a.detail !== undefined);
-      return connect !== undefined ? classify(connect.detail!, undefined) : `Could not connect to ${this.labelOf(peerId)}.`;
+      return connect !== undefined ? classify(connect.detail!, undefined, false) : `Could not connect to ${this.labelOf(peerId)}.`;
     }
     return classify(raw(err), err instanceof Error ? err.name : undefined);
   }
@@ -551,7 +568,7 @@ export class SyncManager {
   }
 
   /** Remember (and log) how a session with `peerId` ended. */
-  private recordSession(peerId: string, stats: SessionStats | undefined, failure?: unknown, inbound = false): void {
+  private recordSession(peerId: string, stats: SessionStats | undefined, failure?: unknown, inbound = false): LastSync {
     const described = stats === undefined ? undefined : this.describePull(stats, peerId);
     const pull: LastSync["pull"] =
       described ?? {
@@ -595,6 +612,7 @@ export class SyncManager {
         peer === "complete" ? "has everything" : peer === "unknown" ? "unknown" : "may not have received everything"
       }`,
     );
+    return entry;
   }
   /**
    * Run a sync engine session over an authenticated channel.
@@ -702,12 +720,13 @@ export class SyncManager {
           if (err instanceof PeerClosedBeforeHelloError && !inbound) {
             this.refusedBy.add(trustedRemoteId);
           }
-          this.recordSession(
+          const own = this.recordSession(
             trustedRemoteId,
             (err as { sessionStats?: SessionStats } | null)?.sessionStats,
             err,
             inbound,
           );
+          if (typeof err === "object" && err !== null) ownSessionRecord.set(err, own);
           throw err;
         }
         // Appendix C.6 (TD-064 review 5a): local bookkeeping runs BEFORE the
@@ -750,7 +769,8 @@ export class SyncManager {
           } catch (err) {
             session.reset();
             // The device line shows THIS session (failed), never the previous one.
-            this.recordSession(trustedRemoteId, undefined, err, inbound);
+            const own = this.recordSession(trustedRemoteId, undefined, err, inbound);
+            if (typeof err === "object" && err !== null) ownSessionRecord.set(err, own);
             throw err;
           }
         }
@@ -1521,6 +1541,8 @@ export interface DialAttempt extends Candidate {
   outcome: DialOutcome;
   /** Why a session failed after connecting (engine error text), when known. */
   detail?: string;
+  /** TD-120: what that session recorded of itself (its own result), when it got that far. */
+  record?: LastSync;
 }
 
 export class NoCandidateSyncedError extends Error {
@@ -1596,6 +1618,9 @@ export async function dialCandidates(
           err instanceof IdentityMismatchError ? "identity_mismatch" : "session_failed",
         ...(err instanceof Error && !(err instanceof IdentityMismatchError)
           ? { detail: err.message }
+          : {}),
+        ...(typeof err === "object" && err !== null && ownSessionRecord.has(err)
+          ? { record: ownSessionRecord.get(err)! }
           : {}),
       });
     }
@@ -1758,7 +1783,7 @@ export function makeSyncDispatcher(
           (r) => ({
             device_id: deviceId,
             endpoint: r.endpoint,
-            attempts: r.attempts,
+            attempts: r.attempts.map(({ record: _r, ...a }) => a),
             session: r.session,
             outcome: r.session.outcome,
           }),
@@ -1769,6 +1794,21 @@ export function makeSyncDispatcher(
                 .replace(/[\u0000-\u001f\u007f]/g, " ")
                 .slice(0, 400)}`,
             );
+            // TD-120: a session that failed AFTER its pull was decided passes its own result back
+            // (complete / incomplete); Sync now returns that, like the device line shows it.
+            if (err instanceof NoCandidateSyncedError) {
+              // The NEWEST attempt that recorded anything decides, as the device line does: if that record
+              // is a failure, fall through to the plain sentence (never "complete" from an older address).
+              const own = [...err.attempts].reverse().find((a) => a.record !== undefined);
+              if (own !== undefined && own.record!.pull.state !== "failed") {
+                return {
+                  device_id: deviceId,
+                  endpoint: { host: own.host, port: own.port },
+                  attempts: err.attempts.map(({ record: _r, ...a }) => a),
+                  outcome: own.record!.pull,
+                };
+              }
+            }
             throw new Error(sync.plainFailure(err, deviceId));
           },
         );

@@ -172,3 +172,15 @@ describe("minor 3 (r2): a close before HELLO on the LISTENING side is not a refu
     expect(mgr.plainFailure(new Error("protocol violation: expected HELLO, got closed"), peerId, true)).toBe("The connection was interrupted.");
   });
 });
+
+describe("TD-120 item 4: a reset in the middle of a session is an interrupted connection", () => {
+  test("session failure 'read ECONNRESET' reads interrupted; a failed connect still reads could-not-connect", async () => {
+    const { mgr, peerId } = setup(true);
+    const { NoCandidateSyncedError } = await import("../src/persistence/bridges/sidecar_server.ts");
+    const mid = new NoCandidateSyncedError([{ host: "h", port: 1, outcome: "session_failed", detail: "read ECONNRESET" }]);
+    expect(mgr.plainFailure(mid, peerId)).toBe("The connection was interrupted.");
+    expect(mgr.plainFailure(new Error("read ECONNRESET"), peerId, true)).toBe("The connection was interrupted.");
+    const conn = new NoCandidateSyncedError([{ host: "h", port: 1, outcome: "connect_failed", detail: "connect ECONNREFUSED 127.0.0.1:1" }]);
+    expect(mgr.plainFailure(conn, peerId)).toMatch(/^Could not connect to /);
+  });
+});

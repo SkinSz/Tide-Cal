@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "e487e123a69b700de80e802c9b18b310a4ba4679" : "unknown",
+    commit: true ? "3de65362a33dc7c5ec0d7efc4ecebcb3ac0a7d94" : "unknown",
     dirty: true ? true : false,
-    label: true ? "e487e123a69b-dirty" : "unknown"
+    label: true ? "3de65362a33d-dirty" : "unknown"
   };
 }
 
@@ -12459,6 +12459,7 @@ function notifyDataChanged(stats, sink) {
   } catch {
   }
 }
+var ownSessionRecord = /* @__PURE__ */ new WeakMap();
 var IdentityMismatchError = class extends Error {
   constructor(message) {
     super(message);
@@ -12675,8 +12676,12 @@ var SyncManager = class {
   }
   /** Plain-language label of a device (paired name, else short id). */
   labelOf(deviceId) {
-    const row = this.core.db.prepare("SELECT device_id, display_name, announced_name FROM peers WHERE device_id = ?").get(deviceId);
-    return deviceNameViews([row ?? { device_id: deviceId }], this.identity.deviceId)[0].label;
+    const rows = this.core.db.prepare("SELECT device_id, display_name, announced_name FROM peers WHERE status = 'trusted' ORDER BY paired_at, device_id").all();
+    if (!rows.some((r) => r.device_id === deviceId)) {
+      const own = this.core.db.prepare("SELECT device_id, display_name, announced_name FROM peers WHERE device_id = ?").get(deviceId);
+      rows.push(own ?? { device_id: deviceId, display_name: "", announced_name: null });
+    }
+    return deviceNameViews(rows, this.identity.deviceId).find((v) => v.device_id === deviceId).label;
   }
   /** "device 2ee25c62" / "device Anna's phone": never a doubled "Device Device ...". */
   deviceRef(deviceId) {
@@ -12689,7 +12694,7 @@ var SyncManager = class {
    */
   plainFailure(err2, peerId, inbound = false) {
     const raw = (e) => e instanceof Error ? e.message : String(e ?? "");
-    const classify = (text, name) => {
+    const classify = (text, name, midSession = true) => {
       if (/incompatible version/i.test(text)) {
         return "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.";
       }
@@ -12699,6 +12704,7 @@ var SyncManager = class {
       if (name === "PeerClosedBeforeHelloError" || /expected HELLO, got closed/i.test(text)) {
         return inbound ? "The connection was interrupted." : "The other device refused the connection.";
       }
+      if (midSession && /ECONNRESET/.test(text)) return "The connection was interrupted.";
       if (/Could not connect|ECONN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|connect timed out|did not answer as expected|closed during setup/i.test(text)) {
         return `Could not connect to ${this.labelOf(peerId)}.`;
       }
@@ -12709,12 +12715,12 @@ var SyncManager = class {
     };
     if (err2 instanceof NoCandidateSyncedError) {
       if (err2.attempts.length === 0) return `No address is known for ${this.labelOf(peerId)} yet.`;
-      for (const a of err2.attempts) if (/incompatible version/i.test(a.detail ?? "")) return classify(a.detail, void 0);
+      for (const a of err2.attempts) if (/incompatible version/i.test(a.detail ?? "")) return classify(a.detail, void 0, false);
       if (err2.attempts.some((a) => a.outcome === "identity_mismatch")) return classify("", "IdentityMismatchError");
       const session = [...err2.attempts].reverse().find((a) => a.outcome === "session_failed");
-      if (session !== void 0) return classify(session.detail ?? "", void 0);
+      if (session !== void 0) return classify(session.detail ?? "", void 0, true);
       const connect2 = err2.attempts.find((a) => a.detail !== void 0);
-      return connect2 !== void 0 ? classify(connect2.detail, void 0) : `Could not connect to ${this.labelOf(peerId)}.`;
+      return connect2 !== void 0 ? classify(connect2.detail, void 0, false) : `Could not connect to ${this.labelOf(peerId)}.`;
     }
     return classify(raw(err2), err2 instanceof Error ? err2.name : void 0);
   }
@@ -12780,6 +12786,7 @@ var SyncManager = class {
     console.error(
       `[tide] sync with ${shortDeviceId(peerId)}: ${text}; other device ${peer === "complete" ? "has everything" : peer === "unknown" ? "unknown" : "may not have received everything"}`
     );
+    return entry;
   }
   /**
    * Run a sync engine session over an authenticated channel.
@@ -12849,12 +12856,13 @@ var SyncManager = class {
           if (err2 instanceof PeerClosedBeforeHelloError && !inbound) {
             this.refusedBy.add(trustedRemoteId);
           }
-          this.recordSession(
+          const own = this.recordSession(
             trustedRemoteId,
             err2?.sessionStats,
             err2,
             inbound
           );
+          if (typeof err2 === "object" && err2 !== null) ownSessionRecord.set(err2, own);
           throw err2;
         }
         if (session.dialEndpoint !== void 0 && !stats.peerRevoked) {
@@ -12879,7 +12887,8 @@ var SyncManager = class {
             await session.finish();
           } catch (err2) {
             session.reset();
-            this.recordSession(trustedRemoteId, void 0, err2, inbound);
+            const own = this.recordSession(trustedRemoteId, void 0, err2, inbound);
+            if (typeof err2 === "object" && err2 !== null) ownSessionRecord.set(err2, own);
             throw err2;
           }
         }
@@ -13473,7 +13482,8 @@ async function dialCandidates(sync, deviceId, candidates) {
         host,
         port,
         outcome: err2 instanceof IdentityMismatchError ? "identity_mismatch" : "session_failed",
-        ...err2 instanceof Error && !(err2 instanceof IdentityMismatchError) ? { detail: err2.message } : {}
+        ...err2 instanceof Error && !(err2 instanceof IdentityMismatchError) ? { detail: err2.message } : {},
+        ...typeof err2 === "object" && err2 !== null && ownSessionRecord.has(err2) ? { record: ownSessionRecord.get(err2) } : {}
       });
     }
   }
@@ -13592,7 +13602,7 @@ function makeSyncDispatcher(sync, core, endpoints) {
           (r) => ({
             device_id: deviceId,
             endpoint: r.endpoint,
-            attempts: r.attempts,
+            attempts: r.attempts.map(({ record: _r, ...a }) => a),
             session: r.session,
             outcome: r.session.outcome
           }),
@@ -13600,6 +13610,17 @@ function makeSyncDispatcher(sync, core, endpoints) {
             console.error(
               `[tide] sync with ${shortDeviceId(deviceId)} failed: ${(err2 instanceof Error ? err2.message : String(err2)).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 400)}`
             );
+            if (err2 instanceof NoCandidateSyncedError) {
+              const own = [...err2.attempts].reverse().find((a) => a.record !== void 0);
+              if (own !== void 0 && own.record.pull.state !== "failed") {
+                return {
+                  device_id: deviceId,
+                  endpoint: { host: own.host, port: own.port },
+                  attempts: err2.attempts.map(({ record: _r, ...a }) => a),
+                  outcome: own.record.pull
+                };
+              }
+            }
             throw new Error(sync.plainFailure(err2, deviceId));
           }
         );

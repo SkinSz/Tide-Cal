@@ -297,24 +297,41 @@ describe("T5c: a cut after the last batch but before CHANGES_END", () => {
 // --- T5d: the connection is reset once the pull is decided --------------------------------------
 
 describe("T5d: a reset after CHANGES_END", () => {
-  test("the session fails after the pull was decided: Sync now rejects (plain), B holds everything, the device line shows complete", { timeout: 120_000 }, async () => {
-    // ACCEPTED INCONSISTENCY (owner decision, review round 3): Sync now reports ONLY its own outcome, and a
-    // session that fails after its pull was decided is a failed session for Sync now, while the device line
-    // shows the true recorded result (complete). They may differ; a false success is never allowed. The
-    // follow-up that makes them agree without sharing records between sessions is TD-120.
+  test("the session fails after the pull was decided: Sync now returns that session's own record (complete), same as the device line", { timeout: 120_000 }, async () => {
+    // TD-120 (owner design, review round 3): Sync now gets the result record of ITS OWN sync, passed back by
+    // that sync, also when the session fails after its pull was decided. It never reads the shared device
+    // record and never compares times. So Sync now and the device line show the same true result (complete);
+    // a false success is impossible because the record is what the pull really did.
     const { a, b, route } = await convergedViaRoute(mk, relays, "c5d");
     await addEvents(a, 600, "Y");
     route.resetAfterEnd();
     const logStart = b.stderr.length;
     const r = await trySync(b, a, route.port);
-    expect.soft(r.resolved, `Sync now of a failed session rejects: ${JSON.stringify(r).slice(0, 300)}`).toBe(false);
-    if (!r.resolved) expect.soft(r.error, "plain wording").not.toMatch(JARGON);
+    expect.soft(r.resolved, `Sync now returns the own record of the failed session: ${JSON.stringify(r).slice(0, 300)}`).toBe(true);
+    if (r.resolved) expect.soft(r.result?.outcome, "Sync now carries its own record").toMatchObject({ state: "complete", needed: 600, received: 600 });
     // The path: the session itself failed (logged with its raw reason) AFTER the pull completed: all 600 are there.
     await until(async () => b.stderr.slice(logStart).some((l) => /sync with \S+ failed: .*session_failed/.test(l)), "the raw failure in B's log", 10_000).catch(() => undefined);
     expect.soft(b.stderr.slice(logStart).some((l) => /sync with \S+ failed: .*session_failed/.test(l)), "the dial failed through a session failure (not a connect failure)").toBe(true);
     expect.soft((await eventIds(b)).length, "the pull was decided: B holds every change").toBe(600);
     const line = await until(async () => (await lastSyncOf(b, a)) ?? undefined, "B's device line", 10_000).catch(() => undefined);
     expect.soft(line?.pull, "the device line shows the true recorded result").toMatchObject({ state: "complete", needed: 600, received: 600 });
+  });
+});
+
+// --- TD-120 review r1 MINOR-3: several addresses, the newest attempt decides ----------------------
+
+describe("T5e: two addresses, the first ends complete then resets, the second fails before its pull", () => {
+  test("Sync now agrees with the device line (the newest record): never 'complete' from the older address", { timeout: 120_000 }, async () => {
+    const { a, b, route } = await convergedViaRoute(mk, relays, "c5e");
+    const route2 = await relays.route(Number(a.extraEnv.TIDE_SYNC_PORT));
+    await addEvents(a, 600, "Z");
+    route.resetAfterEnd(); // the remembered address is dialed first: its pull completes, then the connection resets
+    route2.resetBeforeHello(); // the announced address is dialed second: fails before any pull is decided
+    const r = await trySync(b, a, route2.port);
+    const line = await until(async () => (await lastSyncOf(b, a)) ?? undefined, "B's device line", 10_000);
+    expect.soft(line.pull.state, "setup: the newest session (second address) recorded a failure").toBe("failed");
+    expect.soft(r.resolved, `Sync now must not report the older address's complete: ${JSON.stringify(r).slice(0, 300)}`).toBe(false);
+    if (!r.resolved) expect.soft(r.error).toBe(line.pull.message);
   });
 });
 
