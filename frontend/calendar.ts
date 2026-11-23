@@ -5,6 +5,7 @@ import { recurrenceBadge, type SeriesInfo } from "./recurrence.ts";
 import { expandOccurrences } from "../src/domain/recurrence_conflicts.ts";
 import { msFromWallId, baseStartWall } from "../src/domain/wall_time.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
+import { uiLocale } from "./device-label.ts";
 
 export type ViewMode = "month" | "week";
 
@@ -321,6 +322,7 @@ function eventChip(
   // edit dialog. Never open on single click. Delete key deletes (with the
   // dialog's two-step confirm), drag moves (week view).
   chip.tabIndex = 0;
+  chip.setAttribute("role", "button");
   chip.addEventListener("click", (e) => {
     e.stopPropagation();
     selectChip(chip);
@@ -335,6 +337,17 @@ function eventChip(
     const key = (e as KeyboardEvent).key;
     if (chip.dataset.deleteArmed === "1" && key !== "Delete" && key !== "Backspace") {
       disarmDelete(chip); // any other key cancels the armed delete
+      return;
+    }
+    // Keyboard equivalent of double-click: Enter/Space select AND open the
+    // appointment (PRODUCT.md: everything doable without a mouse).
+    if (key === "Enter" || key === " ") {
+      e.preventDefault();
+      e.stopPropagation();
+      selectChip(chip);
+      selectedEvent = ev;
+      document.dispatchEvent(new CustomEvent("tide:eventselect", { detail: ev }));
+      onEventClick(ev);
       return;
     }
     if (key !== "Delete" && key !== "Backspace") return;
@@ -635,9 +648,13 @@ function dayColumn(
     list.appendChild(chip);
   }
   col.appendChild(list);
+  wireDayKeyboard(col, cell);
 
   col.addEventListener("click", () => {
     selectedDate = startOfDay(cell.date);
+    // The redraw replaces this element; keep keyboard focus on the clicked
+    // day so the arrow keys continue from where the mouse left off.
+    focusGridAfterRender = true;
     render();
     document.dispatchEvent(
       new CustomEvent("tide:dayclick", { detail: cell.date.toISOString() }),
@@ -672,6 +689,7 @@ export async function render(): Promise<void> {
   // while data loads, so a background refresh never flashes an empty grid
   // or resets the scroll position.
   const cells = mode === "month" ? monthGrid() : weekCells();
+  tabStopDate = chooseTabStop(cells);
   const rangeStart = cells[0]!.date;
   const rangeEnd = addDays(cells[cells.length - 1]!.date, 1);
   const [baseEvents, series] = await Promise.all([
@@ -689,6 +707,12 @@ export async function render(): Promise<void> {
   const scrollBox = root.closest("main");
   const scrollTop = scrollBox?.scrollTop ?? 0;
   selectionSeen = false;
+  // Review r1 M4: a redraw (paging, Today, a sync refresh, Save) replaces the
+  // focused day. If keyboard focus was in the grid, put it back afterwards.
+  const active = typeof document !== "undefined" ? (document as Document).activeElement : null;
+  const wasInGrid =
+    !!active && active !== root && typeof root.contains === "function" && root.contains(active);
+  if (wasInGrid) focusGridAfterRender = true;
 
   root.replaceChildren();
   root.classList.toggle("week", mode === "week");
@@ -724,6 +748,22 @@ export async function render(): Promise<void> {
   // the selection so Delete can't act on a stale event (DC-26 §3.3).
   if (!selectionSeen) selectedEvent = null;
   if (scrollBox) scrollBox.scrollTop = scrollTop;
+  if (focusGridAfterRender) {
+    focusGridAfterRender = false;
+    // Never steal focus from something the user moved to meanwhile (a
+    // toolbar button, a dialog): only take it back when it was lost.
+    const now = typeof document !== "undefined" ? (document as Document).activeElement : null;
+    // Lost = nothing focused, the body, still inside the grid, or the very
+    // element focused before the redraw (it was replaced and is detached).
+    if (
+      !now ||
+      now === (document as Document).body ||
+      (wasInGrid && now === active) || // the focused day itself was replaced
+      (typeof root.contains === "function" && root.contains(now))
+    ) {
+      findTabStopDay(root)?.focus({ preventScroll: true }); // r3 n1: keep the scroll position
+    }
+  }
   // TD-031 / DC-26 TR-8: listeners (conflicts badge) re-read their state
   // on every completed redraw, so a conflict created by a sync or any
   // other path is visible without a restart.
@@ -919,7 +959,12 @@ function weekDayColumn(
   for (let h = 0; h < 24; h++) {
     const band = document.createElement("div");
     band.className = "hour-cell";
-    if (h === clickedHour) band.classList.add("picked-band");
+    // Picked slot: the selected day at the picked hour, once the user has
+    // picked one (click or arrow keys); survives redraws (Left/Right).
+    if (h === clickedHour || (hourPicked && h === weekHour && sameDay(cell.date, selectedDate))) {
+      band.classList.add("picked-band");
+    }
+    if (h === weekHour) band.classList.add("kb-hour"); // keyboard hour (visible while focused)
     band.dataset.hour = String(h);
     const startMin = h * 60;
     band.style.top = `${(startMin / MINUTES_PER_DAY) * 100}%`;
@@ -940,8 +985,16 @@ function weekDayColumn(
     const target = e.target as HTMLElement;
     if (target.closest(".chip")) return; // chip handler owns that click
     selectedDate = startOfDay(cell.date);
+    // No redraw here (it would break double-click), so move the keyboard
+    // tab stop to the clicked day in place and keep focus on it.
+    makeTabStop(col);
     const cellDiv = target.closest(".hour-cell") as HTMLElement | null;
     clickedHour = cellDiv ? Number(cellDiv.dataset.hour) : null;
+    markSelectedInPlace(col);
+    if (clickedHour != null) {
+      hourPicked = true;
+      setWeekHour(col, cell, clickedHour); // keyboard continues here
+    }
     document.dispatchEvent(
       new CustomEvent("tide:dayclick", { detail: cell.date.toISOString() }),
     );
@@ -959,7 +1012,185 @@ function weekDayColumn(
       new CustomEvent("tide:neweventat", { detail: d.toISOString() }),
     );
   });
+  wireDayKeyboard(col, cell); // last: chips must exist to set their tab stops
   return col;
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard model for the grid (PRODUCT.md: everything doable without a
+// mouse). One day is the tab stop: the selected day. Left/Right move one
+// day. Up/Down move one week in month view and one hour in week view; the
+// shown month or week follows when the selection leaves it. Enter/Space
+// start a new appointment on that day (week view: at that hour), like a
+// double-click. Tab from the day goes to that day's
+// appointments only, so the grid is never a long chain of tab stops.
+// ---------------------------------------------------------------------------
+
+let focusGridAfterRender = false;
+/** Week view: the hour the keyboard points at (Up/Down move it, Enter uses it). */
+let weekHour: number = new Date().getHours();
+/** True once an hour was picked (click or Up/Down): the slot stays highlighted. */
+let hourPicked = false;
+/** The day that carries the grid's tab stop in the current render. */
+let tabStopDate: Date = startOfDay(new Date());
+
+/**
+ * The selected day when it is on screen; otherwise today when on screen;
+ * otherwise the first day of the shown month/week. Without this, paging to
+ * another month left NO day reachable by Tab.
+ */
+function chooseTabStop(cells: DayCell[]): Date {
+  const inView = (d: Date) => cells.some((c) => sameDay(c.date, d));
+  if (inView(selectedDate)) return startOfDay(selectedDate);
+  const today = new Date();
+  if (inView(today)) return startOfDay(today);
+  const first = cells.find((c) => c.inMonth) ?? cells[0]!;
+  return startOfDay(first.date);
+}
+
+function dayAriaLabel(d: Date): string {
+  const text = d.toLocaleDateString(uiLocale(), {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+  return sameDay(d, new Date()) ? `${text}, today` : text;
+}
+
+/** Walk an element tree (works on the real DOM and on test doubles). */
+function eachDescendant(el: Element, fn: (child: HTMLElement) => void): void {
+  for (const child of Array.from(el.children ?? []) as HTMLElement[]) {
+    fn(child);
+    eachDescendant(child, fn);
+  }
+}
+
+function findTabStopDay(root: Element): HTMLElement | null {
+  let found: HTMLElement | null = null;
+  eachDescendant(root, (c) => {
+    if (!found && c.classList?.contains("day-col") && c.tabIndex === 0) found = c;
+  });
+  return found;
+}
+
+function wireDayKeyboard(col: HTMLElement, cell: DayCell): void {
+  const isStop = sameDay(cell.date, tabStopDate);
+  col.tabIndex = isStop ? 0 : -1;
+  col.setAttribute("role", "button");
+  col.setAttribute("aria-label", dayLabelFor(cell));
+  // Only the selected day's appointments are in the Tab order.
+  eachDescendant(col, (c) => {
+    if (c.classList?.contains("chip")) c.tabIndex = isStop ? 0 : -1;
+  });
+  col.addEventListener("keydown", (e) => {
+    if (e.target !== col) return; // chips handle their own keys
+    const key = (e as KeyboardEvent).key;
+    // Week view: Up/Down walk the hours of the focused day (no week jump).
+    if (mode === "week" && (key === "ArrowUp" || key === "ArrowDown")) {
+      e.preventDefault();
+      hourPicked = true;
+      setWeekHour(col, cell, Math.min(23, Math.max(0, weekHour + (key === "ArrowUp" ? -1 : 1))));
+      return;
+    }
+    const step =
+      key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : key === "ArrowUp" ? -7 : key === "ArrowDown" ? 7 : 0;
+    if (step !== 0) {
+      e.preventDefault();
+      selectedDate = startOfDay(cell.date); // move from the day that has focus
+      moveSelection(step);
+      return;
+    }
+    if (key === "Enter" || key === " ") {
+      e.preventDefault();
+      const d = new Date(cell.date);
+      // Week view: the appointment starts at the hour the keyboard points at.
+      if (mode === "week") d.setHours(weekHour, 0, 0, 0);
+      document.dispatchEvent(new CustomEvent("tide:neweventat", { detail: d.toISOString() }));
+    }
+  });
+}
+
+function hourLabel(h: number): string {
+  return formatTimeLabel(`${pad(h)}:00`, getTimeFormat());
+}
+
+/** Screen-reader name of a day; in week view it includes the keyboard hour. */
+function dayLabelFor(cell: DayCell): string {
+  return mode === "week" ? `${dayAriaLabel(cell.date)}, ${hourLabel(weekHour)}` : dayAriaLabel(cell.date);
+}
+
+/**
+ * Week view: point the keyboard at hour `h` of `col` in place (no redraw):
+ * moves the .kb-hour band on every column, renames the focused column so a
+ * screen reader announces the new time.
+ */
+function setWeekHour(col: HTMLElement, cell: DayCell, h: number): void {
+  weekHour = h;
+  const grid = col.parentElement;
+  for (const day of (grid ? Array.from(grid.children ?? []) : [col]) as HTMLElement[]) {
+    if (!day.classList?.contains("day-col")) continue;
+    eachDescendant(day, (c) => {
+      if (!c.classList?.contains("hour-cell")) return;
+      const hit = Number(c.dataset.hour) === h;
+      c.classList.toggle("kb-hour", hit);
+      c.classList.toggle("picked-band", hourPicked && hit && day === col);
+    });
+  }
+  col.setAttribute("aria-label", dayLabelFor(cell));
+}
+
+/** Week view click: move the selected-day outline in place (no redraw). */
+function markSelectedInPlace(col: HTMLElement): void {
+  const grid = col.parentElement;
+  for (const day of (grid ? Array.from(grid.children ?? []) : [col]) as HTMLElement[]) {
+    if (day.classList?.contains("day-col")) day.classList.toggle("day-selected", day === col);
+  }
+}
+
+/**
+ * Review r1 M4: when the appointment dialog closes and focus has nowhere to
+ * go (the day that opened it was replaced by a redraw), return it to the
+ * grid's tab stop instead of leaving it on the page body.
+ */
+export function returnFocusToGridIfLost(): void {
+  if (typeof document === "undefined") return;
+  // Review r2 N1: no flag for a later redraw here (a stale flag stole focus
+  // from the toolbar). If focus is lost, take it now; a redraw that follows
+  // a Save then sees focus inside the grid and keeps it there.
+  const active = (document as Document).activeElement;
+  if (active && active !== (document as Document).body) return;
+  const root = document.getElementById("calendar-grid");
+  if (root) findTabStopDay(root)?.focus({ preventScroll: true }); // r3 n1: keep the scroll position
+}
+
+/** Make `col` the grid's only day tab stop without a redraw (week view click). */
+function makeTabStop(col: HTMLElement): void {
+  const grid = col.parentElement;
+  if (grid) {
+    for (const day of Array.from(grid.children ?? []) as HTMLElement[]) {
+      if (!day.classList?.contains("day-col")) continue;
+      const on = day === col;
+      day.tabIndex = on ? 0 : -1;
+      eachDescendant(day, (c) => {
+        if (c.classList?.contains("chip")) c.tabIndex = on ? 0 : -1;
+      });
+    }
+  }
+  col.focus();
+}
+
+function moveSelection(days: number): void {
+  selectedDate = startOfDay(addDays(selectedDate, days));
+  const shown = mode === "month" ? monthGrid() : weekCells();
+  const first = shown[0]!.date;
+  const last = shown[shown.length - 1]!.date;
+  if (selectedDate < startOfDay(first) || selectedDate > startOfDay(last)) {
+    current = mode === "month" ? startOfMonth(selectedDate) : new Date(selectedDate);
+  }
+  focusGridAfterRender = true;
+  void render();
+  document.dispatchEvent(new CustomEvent("tide:dayclick", { detail: selectedDate.toISOString() }));
 }
 
 function weekCells(): DayCell[] {

@@ -68,7 +68,8 @@ import {
 import { replayReminderHistory } from "../reminder_replay.ts";
 import { markDelivered } from "../../application/reminder_engine.ts";
 import { computeDueReminders, formatTickProblem } from "../../application/reminder_tick.ts";
-import { deliverNotification } from "../../application/notification_delivery.ts";
+import { deliverMessage, deliverNotification } from "../../application/notification_delivery.ts";
+import { AttentionNotifier } from "../../application/attention_notifier.ts";
 // Smoke-test fix (2026-09-03): reminders on series events fired against the
 // BASE row's stored instant only — a reminder set on any occurrence chip
 // fired for the series' first occurrence (or, worse, for a re-anchored base
@@ -235,6 +236,15 @@ export class SyncManager {
    * unset in tests unless a test installs a spy.
    */
   onDataChanged: ((applied: number) => void) | undefined;
+  /**
+   * Owner 2026-11-23: called once per finished engine session with what it
+   * applied and set aside, AFTER the applying transactions committed (same
+   * point as onDataChanged). Drives the conflict / sync-error desktop
+   * notification (attention_notifier.ts). Must never throw into the session.
+   */
+  onSessionEnded:
+    | ((stats: { receivedApplied: number; receivedQuarantined: number }) => void)
+    | undefined;
   /**
    * DC-27 §4.6 urgent push (DC-10 §2.3): started once after a local unpair
    * commits. Installed by makeSyncDispatcher (it owns endpoint resolution);
@@ -678,6 +688,11 @@ export class SyncManager {
         // every apply transaction has committed by now. A conflict outcome
         // counts as applied (applyRemoteChange), so new conflicts notify too.
         notifyDataChanged(stats, this.onDataChanged);
+        try {
+          this.onSessionEnded?.(stats);
+        } catch {
+          /* a notification must never fail a completed session */
+        }
         // Appendix C.6 (TD-064 review blocker): FIN only after every queued
         // frame has left. A failed drain is a failed session: reset.
         closed = true;
@@ -1918,6 +1933,30 @@ function main(): void {
   sync.onDataChanged = (applied) => {
     process.stdout.write(dataChangedNoticeLine(applied) + "\n");
   };
+  // Owner 2026-11-23: desktop notification when NEW conflicts or sync errors
+  // arrive. Off switch: general.notify_attention (shell passes it as
+  // TIDE_NOTIFY_ATTENTION at start; update_settings live-applies it).
+  let notifyAttention = process.env.TIDE_NOTIFY_ATTENTION !== "0";
+  const attention = new AttentionNotifier({
+    read: () => ({
+      conflicts: new ConflictsViewModel(core.db, core.selfDeviceId).totalUnresolved(),
+      syncErrors: listQuarantineStats(core.db).active,
+    }),
+    deliver: (summary, body) =>
+      deliverMessage(summary, body, (ok) => {
+        // Counts only in the log; never calendar content.
+        console.error(`[tide] attention notice ${ok ? "shown" : "NOT shown (no notification service)"}`);
+      }),
+    now: () => Date.now(),
+    enabled: () => notifyAttention,
+  });
+  attention.prime();
+  sync.onSessionEnded = (stats) => {
+    if (stats.receivedApplied > 0 || stats.receivedQuarantined > 0) attention.check();
+  };
+  // Review r1 M3: a rise held back by the 15-minute gap must not depend on a
+  // later session applying data; re-check once a minute (two COUNT queries).
+  setInterval(() => attention.check(), 60_000).unref();
   const dispatch = makeDispatcher(core);
   // DC-21 D2: ONE endpoint cache; declared before the sync dispatcher so the
   // sync_endpoints op (bug #1b) resolves against the same cache the
@@ -1948,6 +1987,8 @@ function main(): void {
             }
           }
           schedulerHandle.updateSchedulerSettings(partial);
+          const na = (args as Record<string, unknown>).notify_attention;
+          if (typeof na === "boolean") notifyAttention = na;
           return { applied: true, next_start_only: "max_incremental_backlog" };
         })()
       : op.startsWith("sync_") || op === "device_info" || op === "build_info" ||
@@ -1975,6 +2016,25 @@ function main(): void {
       map.set(instancePrefix(deviceId), deviceId);
     }
     return map;
+  };
+  // Review r1 M3: re-check the attention counts after the user resolves
+  // something, so the baseline drops before the next sync can raise it again
+  // (otherwise resolve-one-then-get-one-new reads as "unchanged").
+  const ATTENTION_OPS = new Set([
+    "resolve_conflict",
+    "retry_quarantine",
+    "delete_quarantine",
+    "dismiss_quarantine_warning",
+  ]);
+  const withAttention: Dispatcher = (op, args) => {
+    const out = combinedWithMdns(op, args);
+    if (ATTENTION_OPS.has(op)) {
+      void Promise.resolve(out).then(
+        () => attention.check(),
+        () => attention.check(),
+      );
+    }
+    return out;
   };
   const combinedWithMdns: Dispatcher = (op, args) => {
     if (op === "mdns_event") {
@@ -2019,7 +2079,7 @@ function main(): void {
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    void handleLine(combinedWithMdns, trimmed).then((out) => {
+    void handleLine(withAttention, trimmed).then((out) => {
       // DC-21 §3.2(a): notifications return "" — write nothing (an empty
       // stdout line would corrupt the request/response id correlation on
       // the Rust reader side).

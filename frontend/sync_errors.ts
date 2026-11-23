@@ -7,6 +7,8 @@
 import { syncOp } from "./devices.ts";
 import {
   fallbackDeviceLabel,
+  ladderPlain,
+  localDateTime,
   resolveDeviceLabel,
   shortId,
   type PairedDeviceEntry,
@@ -301,18 +303,18 @@ export function shapePeerStates(rows: PeerStateRow[]): PeerStateView[] {
     const notable = r.level > 0 || hardBlocked;
     const parts: string[] = [];
     if (r.level > 0 || hardBlocked) {
-      parts.push(`level ${r.level} (${r.ladder_label})`);
+      if (r.level > 0) parts.push(ladderPlain(r.level));
       parts.push(
-        `window: ${r.window_invalid} invalid / ${r.window_total} received` +
+        `${r.window_invalid} of ${r.window_total} recent changes couldn't be used` +
           ` (${Math.round(r.window_ratio * 100)}%)`,
       );
       if (r.dropped_while_throttled > 0) {
-        parts.push(`${r.dropped_while_throttled} dropped while throttled`);
+        parts.push(`${r.dropped_while_throttled} ignored while paused`);
       }
       if (hardBlocked && r.hard_block) {
         parts.push(
-          `HARD BLOCKED since ${new Date(r.hard_block.first_triggered_at).toISOString()}` +
-            ` (triggers: ${r.hard_block.trigger_count})`,
+          `blocked since ${localDateTime(r.hard_block.first_triggered_at)}` +
+            ` (triggered ${r.hard_block.trigger_count} time${r.hard_block.trigger_count === 1 ? "" : "s"})`,
         );
       }
     }
@@ -342,14 +344,14 @@ function renderPeerStates(): void {
     const views = shapePeerStates(rows).filter((v) => v.notable);
     if (views.length === 0) return; // DC-16 §4.1: Level 0 adds nothing
     const heading = document.createElement("h3");
-    heading.textContent = "Peer state";
+    heading.textContent = "Devices sending unusable changes";
     box.appendChild(heading);
     for (const v of views) {
       const row = document.createElement("div");
       row.className = "sync-error-row peer-state-row";
       const name = document.createElement("strong");
       name.textContent = v.display;
-      const state = document.createElement("code");
+      const state = document.createElement("div");
       state.className = "muted";
       state.textContent = v.summary;
       row.append(name, state);
@@ -357,7 +359,7 @@ function renderPeerStates(): void {
         const rec = document.createElement("div");
         rec.className = "muted";
         rec.textContent =
-          "Recommendation: unpair this device (Paired Devices, Unpair...). Nothing happens automatically.";
+          "This device keeps sending changes that can't be used. Consider unpairing it (Paired devices → Unpair...). Nothing happens automatically.";
         // DC-27 §4.1: Level 4 links to the one Unpair button (Paired
         // Devices row); it opens that dialog and never unpairs by itself.
         const open = document.createElement("button");
@@ -391,7 +393,7 @@ interface QuarantineStats {
  * archived diagnostics, not pending problems. Falls back to the pre-TD-005
  * total (list_quarantine) when the stats op is unavailable.
  */
-async function fetchQuarantineStats(): Promise<QuarantineStats> {
+export async function fetchQuarantineStats(): Promise<QuarantineStats> {
   try {
     return await syncOp<QuarantineStats>("quarantine_stats");
   } catch {
@@ -404,6 +406,11 @@ async function fetchQuarantineStats(): Promise<QuarantineStats> {
 /** Update the toolbar badge count (called on init + dialog close + syncs). */
 function setBadgeCount(text: string): void {
   document.getElementById("sync-errors-count")!.textContent = text;
+  // Streamlined toolbar: shown while something needs a look, while the count
+  // is still loading ("…"), and when it can't be read ("?"); hidden at 0.
+  // The menu drawer's "Sync errors…" entry always reaches the dialog.
+  const btn = document.getElementById("btn-sync-errors");
+  if (btn) btn.hidden = text === "0";
 }
 
 /**
@@ -445,6 +452,7 @@ export async function refreshSyncErrorsBadge(attempt = 0): Promise<void> {
   }
   clearTimeout(badgeRetryTimer);
   setBadgeCount(String(stats.active));
+  btn.classList?.toggle("has-sync-errors", stats.active > 0);
   btn.title =
     stats.active > 0
       ? `${stats.active} item${stats.active === 1 ? "" : "s"} couldn't be synced — click to review`
@@ -538,10 +546,11 @@ function renderErrorCard(
   // Owner note (smoke test): id + seq side-by-side read as one jumble —
   // stack them on their own line so they parse as separate facts.
   ctx.textContent = `From: ${label(view.sender)}` + (affected ? ` — “${affected}”` : "");
+  // Record number and sequence are diagnosis aids: they live under
+  // "Technical details" below, not in the card's readable lines.
   const metaIds = document.createElement("div");
   metaIds.className = "muted sync-error-ids";
-  metaIds.textContent = `#${view.quarantine_id}` + (view.seq >= 0 ? ` · seq ${view.seq}` : "");
-  ctx.appendChild(metaIds);
+  metaIds.textContent = `Record #${view.quarantine_id}` + (view.seq >= 0 ? ` · sequence ${view.seq}` : "");
 
   // Technical reason code + raw metadata demoted into a collapsed, contained
   // details block — must never widen the dialog (CSS containment in style.css).
@@ -554,7 +563,7 @@ function renderErrorCard(
   code.textContent = view.reason; // verbatim reason code — never hidden
   const pre = document.createElement("pre");
   pre.textContent = view.raw;
-  details.append(summary, code, pre);
+  details.append(summary, metaIds, code, pre);
 
   card.append(head, ctx, details);
   if (view.resolved) {
@@ -690,7 +699,7 @@ export function retryNote(outcome: string, reasonCode: string): string {
   if (reasonCode === "depends_on_quarantined_change") {
     return "Still blocked: a change it depends on is still set aside.";
   }
-  return "Still invalid — remains quarantined.";
+  return "Still invalid — it stays set aside here.";
 }
 
 /** Reason codes that only warn about an arrival (nothing was left unapplied). */

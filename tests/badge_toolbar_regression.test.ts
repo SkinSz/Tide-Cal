@@ -77,6 +77,7 @@ describe("Sync-Errors toolbar badge (toolbar-scope regression)", () => {
     await refreshSyncErrorsBadge();
 
     expect(elements.get("sync-errors-count")!.textContent).toBe("4");
+    expect(elements.get("btn-sync-errors")!.hidden).toBe(false); // needs a look: shown
     expect(elements.get("btn-sync-errors")!.title).toContain(
       "4 items couldn't be synced — click to review",
     );
@@ -93,6 +94,7 @@ describe("Sync-Errors toolbar badge (toolbar-scope regression)", () => {
     await refreshSyncErrorsBadge();
 
     expect(elements.get("sync-errors-count")!.textContent).toBe("0");
+    expect(elements.get("btn-sync-errors")!.hidden).toBe(true); // calm toolbar at zero
     expect(elements.get("btn-sync-errors")!.title).toBe(
       "No sync problems",
     );
@@ -109,12 +111,14 @@ describe("Sync-Errors toolbar badge (toolbar-scope regression)", () => {
     const done = refreshSyncErrorsBadge();
     await vi.advanceTimersByTimeAsync(0);
     expect(elements.get("sync-errors-count")!.textContent).toBe("…");
+    expect(elements.get("btn-sync-errors")!.hidden).toBe(false); // loading is visible
     let total = 0;
     for (const d of [250, 500, 1000, 2000, 4000, 8000]) total += d;
     await vi.advanceTimersByTimeAsync(total + 10);
     await done;
     vi.useRealTimers();
     expect(elements.get("sync-errors-count")!.textContent).toBe("?");
+    expect(elements.get("btn-sync-errors")!.hidden).toBe(false); // a dead backend can't hide
   });
 
   test("falls back to list_quarantine total when stats op is unavailable", async () => {

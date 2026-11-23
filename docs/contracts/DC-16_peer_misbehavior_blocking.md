@@ -235,7 +235,8 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
       name, paired-since, last-seen, last-sync summary.
     - Per-device: current Tier-1 ladder level (if any) and Tier-2
       hard-block state (if any), with reason and timestamp.
-    - Per-device actions: "Reset peer state" (Tier 1, one click),
+    - Per-device actions: "Accept its changes again" (Tier 1 reset,
+      one click; label amended 2026-11-23, was "Reset peer state"),
       "Unblock" (Tier 2 hard block — see 4.2), "Unpair" (routes into
       the existing DC-10 revocation flow, with its own confirmation).
   Implementation note for scoping: this menu is a DC-05/pairing
@@ -258,9 +259,13 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     line — never one entry per rejected record.
 
 4.2 Recovery (binding)
-  - Tier 1: manual override ALWAYS available at every level —
-    "Reset peer state" clears all bookkeeping for that producer and
-    returns it to Level 0 immediately. One click, no confirmation
+  - Tier 1: manual override available at every level 1-3 —
+    "Accept its changes again" clears all bookkeeping for that
+    producer and returns it to Level 0 immediately. At Level 0 there
+    is nothing to override: the button is shown disabled, with the
+    tooltip "This device is syncing normally" (amended 2026-11-23).
+    While a device is at Level 1+, its row explains in plain words
+    why its changes are held back. One click, no confirmation
     gauntlet, no restart needed. Automatic recovery on normal input
     or restart also applies (self-clearing by design).
   - Tier 2 (HARD BLOCK): deliberately NOT self-clearing (owner

@@ -16,7 +16,13 @@ async function openOptions(): Promise<void> {
   }
 }
 
-function setOpen(next: boolean): void {
+/**
+ * Open/close the drawer. Opening moves keyboard focus into the drawer;
+ * a plain dismissal (Escape, close button, backdrop) returns focus to the
+ * burger button. Action paths (Import, Devices, Options...) do not restore
+ * focus: the dialog or window they open takes it instead.
+ */
+function setOpen(next: boolean, restoreFocus = false): void {
   open = next;
   const drawer = document.getElementById("menu-drawer");
   const backdrop = document.getElementById("menu-backdrop");
@@ -25,15 +31,20 @@ function setOpen(next: boolean): void {
   drawer.hidden = !open;
   backdrop.hidden = !open;
   burger.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    drawer.querySelector<HTMLButtonElement>(".menu-section button:not(:disabled)")?.focus();
+  } else if (restoreFocus) {
+    burger.focus();
+  }
 }
 
 export function initMenu(): void {
   document.getElementById("btn-menu")?.addEventListener("click", () => setOpen(!open));
-  document.getElementById("btn-menu-close")?.addEventListener("click", () => setOpen(false));
-  document.getElementById("menu-backdrop")?.addEventListener("click", () => setOpen(false));
+  document.getElementById("btn-menu-close")?.addEventListener("click", () => setOpen(false, true));
+  document.getElementById("menu-backdrop")?.addEventListener("click", () => setOpen(false, true));
   // Escape closes the drawer (matches the event-dialog's dismissal habit).
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && open) setOpen(false);
+    if (e.key === "Escape" && open) setOpen(false, true);
   });
 
   // Data I/O entries. Export: close the drawer, then run the DC-18 flow.
@@ -50,6 +61,17 @@ export function initMenu(): void {
   // Devices (owner 2026-11-14): devices.ts opens its dialog on this same
   // button; the drawer just gets out of the way first.
   document.getElementById("btn-devices")?.addEventListener("click", () => setOpen(false));
+  // Conflicts / Sync errors: the toolbar buttons hide at zero, so the drawer
+  // is their permanent home. Same dialogs, opened through the same buttons.
+  for (const [entry, target] of [
+    ["menu-conflicts", "btn-conflicts"],
+    ["menu-sync-errors", "btn-sync-errors"],
+  ] as const) {
+    document.getElementById(entry)?.addEventListener("click", () => {
+      setOpen(false);
+      document.getElementById(target)?.click();
+    });
+  }
   // Options: the same window the tray's "Options" entry opens (DC-20 §2).
   document.getElementById("menu-options")?.addEventListener("click", () => {
     setOpen(false);

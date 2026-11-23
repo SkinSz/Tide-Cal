@@ -29,7 +29,7 @@ const deadStrategies = new Set<string>();
 /** Shell-free arg vector for each strategy (no injection surface). */
 function argsFor(
   strategy: string,
-  fire: ScheduledFire,
+  urgent: boolean,
   summary: string,
   body: string,
 ): string[] | null {
@@ -39,7 +39,7 @@ function argsFor(
         "--app-name=Tide",
         "--category=calendar",
         "--expire-time=10000",
-        ...(fire.missed ? ["--urgency=normal"] : []),
+        ...(urgent ? ["--urgency=normal"] : []),
         summary,
         body,
       ];
@@ -184,6 +184,21 @@ export function deliverNotification(
   onResult: (ok: boolean) => void,
 ): void {
   const { summary, body } = renderNotification(fire);
+  deliverMessage(summary, body, onResult, { urgent: fire.missed });
+}
+
+/**
+ * Deliver an arbitrary short message through the same strategy chain
+ * (reminders above; conflict / sync-error attention notices,
+ * attention_notifier.ts). Same callback contract as deliverNotification.
+ */
+export function deliverMessage(
+  summary: string,
+  body: string,
+  onResult: (ok: boolean) => void,
+  opts: { urgent?: boolean } = {},
+): void {
+  const urgent = opts.urgent === true;
   let settled = false;
   const settle = (ok: boolean): void => {
     if (!settled) {
@@ -202,7 +217,7 @@ export function deliverNotification(
   const attempt = (index: number): void => {
     if (index >= STRATEGIES.length) {
       console.error(
-        "[tide] desktop notifications: ALL strategies failed this dispatch; reminder will retry on next rebuild (DC-22 §7.1)",
+        "[tide] desktop notifications: ALL strategies failed this dispatch (a reminder retries on the next rebuild, DC-22 §7.1)",
       );
       settle(false);
       return;
@@ -212,7 +227,7 @@ export function deliverNotification(
       attempt(index + 1);
       return;
     }
-    const args = argsFor(strategy, fire, summary, body);
+    const args = argsFor(strategy, urgent, summary, body);
     if (!args) {
       deadStrategies.add(strategy);
       attempt(index + 1);

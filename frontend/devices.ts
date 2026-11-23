@@ -73,7 +73,7 @@ async function openOwnNameEditor(): Promise<void> {
   try {
     own = await getOwnName();
   } catch (err) {
-    log(`rename unavailable: ${String(err)}`);
+    log(`Renaming isn't available right now: ${String(err)}`);
     return;
   }
   const editor = createNameEditor({
@@ -179,9 +179,9 @@ async function cancelPairingOffer(): Promise<void> {
     await syncOp("cancel_pairing_offer", {});
     stopOfferPoll();
     clearShownCode();
-    log(`Pairing offer cancelled`);
+    log("Pairing code withdrawn.");
   } catch (err) {
-    log(`pairing offer cancel failed: ${String(err)}`);
+    log(`Couldn't withdraw the pairing code: ${String(err)}`);
   } finally {
     setBusy(false);
   }
@@ -203,7 +203,7 @@ async function renderDeviceInfo(): Promise<void> {
       const p = document.createElement("p");
       p.className = "muted";
       p.textContent =
-        "No paired devices yet. Use “Show pairing code” on one device and paste it here on the other.";
+        "No paired devices yet. Press “Create code” on one device and paste the code on the other.";
       list.appendChild(p);
       return;
     }
@@ -220,7 +220,7 @@ async function renderDeviceInfo(): Promise<void> {
     }
   } catch (err) {
     console.warn("[tide] device_info unavailable:", err);
-    el<HTMLElement>("self-device-id").textContent = "(shell unavailable)";
+    el<HTMLElement>("self-device-id").textContent = "unavailable";
   }
 }
 
@@ -231,11 +231,11 @@ async function showPairingCode(): Promise<void> {
     const out = el<HTMLTextAreaElement>("pairing-code-out");
     out.value = res.qr_text;
     setOfferPending(true); // supersede of an older offer keeps it visible
-    log(`pairing offer created — paste the code on the other device.`);
+    log("Pairing code created. Paste it on the other device.");
     scheduleOfferPoll();
   } catch (err) {
     setOfferPending(false);
-    log(`pairing offer failed: ${String(err)}`);
+    log(`Couldn't create a pairing code: ${String(err)}`);
   } finally {
     setBusy(false);
   }
@@ -254,7 +254,7 @@ async function acceptPairing(): Promise<void> {
     // Same human sees both screens on one machine in practice; still verify
     // numbers match when both sides run locally. DC-28 §4.10: the label of
     // the new peer, never a truncated id.
-    log(`paired with ${await peerLabel(res.peer_device_id)} (safety ${res.safety_number})`);
+    log(`Pairing complete: paired with ${await peerLabel(res.peer_device_id)} (safety number ${res.safety_number}).`);
     input.value = "";
     setOfferPending(false); // successful pair closes the offer side too
     await renderDeviceInfo();
@@ -270,7 +270,7 @@ async function acceptPairing(): Promise<void> {
           ? CODE_INVALID_TEXT
           : text.includes(UNREACHABLE_TEXT)
             ? UNREACHABLE_TEXT
-            : `pairing failed: ${text}`,
+            : `Pairing didn't complete: ${text}`,
     );
   } finally {
     setBusy(false);

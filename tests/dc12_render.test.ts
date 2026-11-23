@@ -71,6 +71,13 @@ class DomEl {
   value = "";
   checked = false;
   listeners = new Map<string, Set<Listener>>();
+  attrs: Record<string, string> = {};
+  setAttribute(name: string, value: string): void {
+    this.attrs[name] = String(value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs[name] ?? null;
+  }
 
   constructor(public tagName = "div") {
     this.classList = new ClassList(this);

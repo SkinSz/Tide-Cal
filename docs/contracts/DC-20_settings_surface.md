@@ -205,3 +205,12 @@ D7 (DECIDED, owner 2026-08-31): Window created ON DEMAND via
     times a year — unacceptable footprint bloat (owner: "I hate such
     apps"). Resource-lean lifecycle is a design goal; revisit only if
     real-world open latency is ever complained about.
+
+AMENDMENT 2026-11-23 (owner decision; D3 inventory extension)
+    general.notify_attention  (General category)  default true
+        Desktop notification when new conflicts or sync errors arrive.
+        Plain On/Off radio choice. Persisted in config.toml like the
+        other General keys. Live-applies on Save (passed to the sidecar
+        with the S1-S3 live-apply call) and is read again at every start
+        (passed to the sidecar as TIDE_NOTIFY_ATTENTION). Reminders
+        (DC-22) are not affected by this setting.

@@ -18,6 +18,8 @@ interface TideSettings {
   general_theme: string;
   general_time_format: string;
   general_locale: string;
+  /** Desktop notification for new conflicts / sync errors (owner 2026-11-23). */
+  general_notify_attention: boolean;
 }
 
 const DEFAULTS: TideSettings = {
@@ -28,6 +30,7 @@ const DEFAULTS: TideSettings = {
   general_theme: "dark",
   general_time_format: "24h",
   general_locale: "system",
+  general_notify_attention: true,
 };
 
 /**
@@ -47,6 +50,7 @@ const FLAT_TO_SHELL: Record<string, string> = {
   general_theme: "general.theme",
   general_time_format: "general.time_format",
   general_locale: "general.locale",
+  general_notify_attention: "general.notify_attention",
 };
 
 /** Shell -> frontend: accept the dotted IPC keys (fall back to flat keys). */
@@ -90,28 +94,28 @@ const FIELDS: Array<{
   {
     inputId: "opt-sync-debounce",
     key: "sync_debounce_seconds",
-    label: "Sync debounce",
+    label: "Wait before syncing",
     min: 5,
     max: 120,
   },
   {
     inputId: "opt-sweep-interval",
     key: "sweep_interval_minutes",
-    label: "Sweep interval",
+    label: "Background check interval",
     min: 1,
     max: 1440,
   },
   {
     inputId: "opt-max-concurrent",
     key: "max_concurrent_sessions",
-    label: "Max concurrent sync sessions",
+    label: "Devices synced at once",
     min: 1,
     max: 5,
   },
   {
     inputId: "opt-backlog",
     key: "max_incremental_backlog",
-    label: "Incremental backlog limit",
+    label: "Full re-sync threshold",
     min: 100,
     max: 100000,
     restartNote: true, // restart-scoped for v1
@@ -179,6 +183,12 @@ async function loadSettings(): Promise<void> {
   )) {
     radio.checked = radio.value === locale;
   }
+  const notify = current.general_notify_attention !== false; // default on
+  for (const radio of document.querySelectorAll<HTMLInputElement>(
+    'input[name="opt-notify-attention"]',
+  )) {
+    radio.checked = radio.value === (notify ? "on" : "off");
+  }
 }
 
 /** Read the General radios into the pending settings (defaults if unset). */
@@ -197,6 +207,10 @@ function readGeneral(pending: TideSettings): void {
   pending.general_locale = ["de", "en-GB", "en-US"].includes(locale?.value ?? "")
     ? locale!.value
     : "system";
+  const notify = document.querySelector<HTMLInputElement>(
+    'input[name="opt-notify-attention"]:checked',
+  );
+  pending.general_notify_attention = notify?.value !== "off";
 }
 
 /**

@@ -16,21 +16,22 @@
   <body>
     <header id="toolbar">
       <button id="btn-menu" title="Menu" aria-label="Open menu" aria-expanded="false">☰</button>
-      <button id="btn-prev" title="Previous">‹</button>
-      <button id="btn-today">Today</button>
-      <button id="btn-next" title="Next">›</button>
+      <button id="btn-prev" title="Previous (Page Up)" aria-label="Previous">‹</button>
+      <button id="btn-today" title="Today (T)">Today</button>
+      <button id="btn-next" title="Next (Page Down)" aria-label="Next">›</button>
       <h1 id="cal-label"></h1>
       <span class="spacer"></span>
-      <button id="btn-conflicts" title="No unresolved conflicts">
-        <span class="conflicts-label">⚠ Conflicts (0)</span>
+      <button id="sync-status" class="sync-status" hidden></button>
+      <button id="btn-conflicts" title="No unresolved conflicts" hidden>
+        <span class="conflicts-label">Conflicts</span>
       </button>
-      <button id="btn-sync-errors" title="No sync problems">
-        <span class="sync-errors-label">⛔ Sync errors (<span id="sync-errors-count">0</span>)</span>
+      <button id="btn-sync-errors" title="No sync problems" hidden>
+        <span class="sync-errors-label"><span class="badge-glyph" aria-hidden="true">⛔ </span>Sync errors (<span id="sync-errors-count">0</span>)</span>
       </button>
-      <button id="btn-new">+ New event</button>
+      <button id="btn-new" title="New event (N)">+ New event</button>
       <div class="seg">
-        <button id="btn-month">Month</button>
-        <button id="btn-week">Week</button>
+        <button id="btn-month" aria-pressed="true" title="Month view (M)">Month</button>
+        <button id="btn-week" aria-pressed="false" title="Week view (W)">Week</button>
       </div>
     </header>
 
@@ -55,6 +56,8 @@
       <div class="menu-section">
         <h3>Tide</h3>
         <button id="btn-devices" title="Pairing, paired devices and sync">Devices &amp; sync…</button>
+        <button id="menu-conflicts" title="Appointments changed on two devices at once">Conflicts…</button>
+        <button id="menu-sync-errors" title="Changes that could not be applied">Sync errors…</button>
         <button id="menu-options" title="Open the Options window">Options…</button>
       </div>
     </nav>
@@ -135,13 +138,13 @@
           </div>
           <div id="ev-byday-row" hidden>
             <span class="byday-buttons" id="ev-byday">
-              <button type="button" class="byday-toggle" data-day="MO">M</button>
-              <button type="button" class="byday-toggle" data-day="TU">T</button>
-              <button type="button" class="byday-toggle" data-day="WE">W</button>
-              <button type="button" class="byday-toggle" data-day="TH">T</button>
-              <button type="button" class="byday-toggle" data-day="FR">F</button>
-              <button type="button" class="byday-toggle" data-day="SA">S</button>
-              <button type="button" class="byday-toggle" data-day="SU">S</button>
+              <button type="button" class="byday-toggle" data-day="MO" aria-label="Monday" aria-pressed="false">M</button>
+              <button type="button" class="byday-toggle" data-day="TU" aria-label="Tuesday" aria-pressed="false">T</button>
+              <button type="button" class="byday-toggle" data-day="WE" aria-label="Wednesday" aria-pressed="false">W</button>
+              <button type="button" class="byday-toggle" data-day="TH" aria-label="Thursday" aria-pressed="false">T</button>
+              <button type="button" class="byday-toggle" data-day="FR" aria-label="Friday" aria-pressed="false">F</button>
+              <button type="button" class="byday-toggle" data-day="SA" aria-label="Saturday" aria-pressed="false">S</button>
+              <button type="button" class="byday-toggle" data-day="SU" aria-label="Sunday" aria-pressed="false">S</button>
             </span>
           </div>
           <p id="ev-rule-preview" class="recurrence-info" hidden></p>
@@ -189,11 +192,11 @@
         </div>
         <div class="pairing-grid">
           <fieldset>
-            <legend>Show pairing code</legend>
+            <legend>Pair from this device</legend>
             <button type="button" id="btn-pairing-show" class="primary">Create code</button>
             <div id="pairing-step-show">
               <textarea id="pairing-code-out" rows="8" readonly placeholder="Click “Create code” to generate a pairing code."></textarea>
-              <p class="muted">Paste this into “Enter pairing code” on the other device.</p>
+              <p class="muted">On the other device, open Devices &amp; sync and paste this code under “Enter pairing code”.</p>
               <button type="button" id="btn-pairing-cancel" hidden>Cancel offer</button>
             </div>
           </fieldset>
@@ -241,8 +244,7 @@
       <div class="dlg-body devices-dlg">
         <h2>Paired devices</h2>
         <p class="muted">
-          Devices paired with this one, with their sync-behavior state.
-          Read-only except the explicit actions below.
+          The devices this one syncs with, and how their last sync went.
         </p>
         <div id="paired-devices-list"></div>
         <section id="removed-devices-section" hidden>

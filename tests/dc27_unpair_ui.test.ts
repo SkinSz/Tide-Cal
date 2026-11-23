@@ -184,6 +184,9 @@ describe("TR-4 Unpair needs two clicks; any re-render returns it to idle", () =>
   });
 
   test("TR-4 DOM: Cancel, another row action, and a re-render disarm the panel", async () => {
+    // Level 1: changes held back, so "Accept its changes again" is enabled
+    // and serves as the other row action (it is disabled at level 0).
+    devices = [row({ level: 1, ladder_label: "warn" })];
     await openDialog();
     // Cancel
     byText("Unpair...")!.click();
@@ -194,7 +197,7 @@ describe("TR-4 Unpair needs two clicks; any re-render returns it to idle", () =>
     // other row action
     byText("Unpair...")!.click();
     confirm = byText("Unpair Windows PC")!;
-    byText("Reset peer state")!.click();
+    byText("Accept its changes again")!.click();
     expect(dialog.querySelector(".unpair-panel")).toBeNull();
     confirm.click();
     await flush();
@@ -286,3 +289,30 @@ describe("P1 / P6 / P8 wording", () => {
     expect(html).toContain('id="btn-paired-devices"');
   });
 });
+
+describe("Accept its changes again (owner 2026-11-23; review r1 M5)", () => {
+  test("healthy device: disabled, 'syncing normally'", async () => {
+    devices = [row()];
+    await openDialog();
+    const b = byText("Accept its changes again")! as unknown as { disabled: boolean; title: string };
+    expect(b.disabled).toBe(true);
+    expect(b.title).toBe("This device is syncing normally");
+  });
+
+  test("blocked device at level 0 (after a restart) is never called 'normal'", async () => {
+    devices = [row({ level: 0, hard_block: { first_triggered_at: 1, last_triggered_at: 1, trigger_count: 1 } })];
+    await openDialog();
+    const b = byText("Accept its changes again")! as unknown as { disabled: boolean; title: string };
+    expect(b.disabled).toBe(true);
+    expect(b.title).toBe("This device is blocked, not held back: use Unblock");
+  });
+
+  test("held-back device: enabled, with the plain explanation line", async () => {
+    devices = [row({ level: 2, ladder_label: "throttle" })];
+    await openDialog();
+    const b = byText("Accept its changes again")! as unknown as { disabled: boolean };
+    expect(b.disabled).toBe(false);
+    expect(dialog.all().some((e) => (e.textContent ?? "").startsWith("Tide is holding back changes from this device"))).toBe(true);
+  });
+});
+

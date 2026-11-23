@@ -639,9 +639,9 @@ describe("TD-006 UI shaping (pure layers)", () => {
     const [view] = shapePeerStates([row]);
     expect(view!.notable).toBe(true);
     expect(view!.display).toBe("Device x519dead"); // DC-28 short id, no "…"
-    expect(view!.summary).toContain("level 2 (throttle)");
-    expect(view!.summary).toContain("700 invalid / 900 received (78%)");
-    expect(view!.summary).toContain("1234 dropped while throttled");
+    expect(view!.summary).toContain("(level 2)");
+    expect(view!.summary).toContain("700 of 900 recent changes couldn't be used (78%)");
+    expect(view!.summary).toContain("1234 ignored while paused");
     const [quiet] = shapePeerStates([
       { ...row, level: 0, ladder_label: "observe" },
     ]);
@@ -659,7 +659,8 @@ describe("TD-006 UI shaping (pure layers)", () => {
       },
     ]);
     expect(hard!.notable).toBe(true);
-    expect(hard!.summary).toContain("HARD BLOCKED");
+    expect(hard!.summary).toContain("blocked since");
+    expect(hard!.summary).toContain("triggered 2 times");
     expect(hard!.recommend_unpair).toBe(false);
   });
 
@@ -680,15 +681,17 @@ describe("TD-006 UI shaping (pure layers)", () => {
     expect(v.display).toBe("Device x519dead");
     expect(v.short_id).toBe("x519dead");
     expect(v.hard_blocked).toBe(true);
-    expect(v.hard_block_summary).toContain("2 trigger(s)");
+    expect(v.hard_block_summary).toContain("triggered 2 times");
     // Two-step confirm state machine: idle -> confirm -> execute.
     expect(unblockNextStep("idle")).toBe("confirm");
     expect(unblockNextStep("confirm")).toBe("execute");
     expect(unblockNextStep("execute")).toBe("idle");
     // §4.2 text states why + when + the re-exposure warning.
     const warn = unblockWarningText(v);
-    expect(warn).toContain("flood of invalid sync records");
-    expect(warn).toContain(new Date(T0).toISOString());
-    expect(warn).toContain("re-exposes");
+    expect(warn).toContain("flood of sync data that couldn't be used");
+    expect(warn).toContain(new Date(T0).toLocaleString(undefined, {
+      year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+    }));
+    expect(warn).toContain("lets that flood reach this device again");
   });
 });

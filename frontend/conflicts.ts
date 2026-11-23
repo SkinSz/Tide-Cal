@@ -871,8 +871,13 @@ export async function refreshBadge(): Promise<void> {
     console.warn("[tide] conflicts badge unavailable:", err);
   }
   const label = btn.querySelector(".conflicts-label") as HTMLElement | null;
-  if (label) label.textContent = `⚠ Conflicts (${total})`;
+  // Calm at zero: the warning glyph and count appear only when there is
+  // something to resolve.
+  if (label) label.textContent = total > 0 ? `⚠ Conflicts (${total})` : "Conflicts";
   btn.classList.toggle("has-conflicts", total > 0);
+  // Streamlined toolbar: the button appears only when there is something to
+  // resolve; the menu drawer's "Conflicts…" entry always reaches the dialog.
+  btn.hidden = total === 0;
   btn.title =
     total > 0 ? `${total} unresolved conflict(s)` : "No unresolved conflicts";
 }
@@ -1154,4 +1159,9 @@ export function initConflicts(): void {
   // after a resolution, so a conflict created later showed "(0)".
   document.addEventListener("tide:rendered", () => void refreshBadge());
   void refreshBadge();
+}
+
+/** Open conflict count for the toolbar sync status (sync_status.ts). */
+export async function countUnresolvedConflicts(): Promise<number> {
+  return await store().totalUnresolved();
 }

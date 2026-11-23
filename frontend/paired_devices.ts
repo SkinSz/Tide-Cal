@@ -1,6 +1,6 @@
 // Tide TD-006 / DC-16 §4.0: minimal Paired Devices list (owner decision O4).
 // Read-only display + THREE explicit actions only:
-//   - "Reset peer state" (Tier 1) — one click, no confirmation (§4.2)
+//   - "Accept its changes again" (Tier 1 reset) — one click, no confirmation (§4.2)
 //   - "Unblock" (Tier 2) — TWO-STEP confirmation stating why/when blocked
 //     and warning that unblocking re-exposes the receiver (§4.2)
 //   - "Unpair..." (DC-27) — the DC-05 §7.1 revocation, propagated by DC-10
@@ -11,7 +11,7 @@
 // "user-settable display name").
 // Data + actions ride the existing `sync_op` passthrough (no Rust changes).
 import { syncOp } from "./devices.ts";
-import { fallbackDeviceLabel, shortId } from "./device-label.ts";
+import { fallbackDeviceLabel, ladderPlain, localDateTime, shortId } from "./device-label.ts";
 import { createNameEditor } from "./name_editor.ts";
 import type { PeerStateRow } from "./sync_errors.ts";
 import { syncLine } from "./sync_lines.ts";
@@ -60,8 +60,8 @@ export function shapePairedDevices(rows: PairedDeviceRow[]): PairedDeviceView[] 
     hard_block_summary:
       r.hard_block === null
         ? ""
-        : `blocked ${new Date(r.hard_block.first_triggered_at).toISOString()}` +
-          ` — ${r.hard_block.trigger_count} trigger(s)`,
+        : `Blocked since ${localDateTime(r.hard_block.first_triggered_at)}` +
+          ` (triggered ${r.hard_block.trigger_count} time${r.hard_block.trigger_count === 1 ? "" : "s"})`,
     dropped_while_throttled: r.dropped_while_throttled,
     window_invalid: r.window_invalid,
     window_total: r.window_total,
@@ -174,10 +174,10 @@ export function unblockNextStep(current: UnblockStep): UnblockStep {
 /** The §4.2 confirmation text shown between step 1 and step 2. */
 export function unblockWarningText(view: PairedDeviceView): string {
   return (
-    `Hard block reason: this device sent a flood of invalid sync records ` +
-    `(>5,000 in a 10-minute window). ${view.hard_block_summary}. ` +
-    `Unblocking re-exposes this device to the flood that triggered the ` +
-    `block. Are you sure?`
+    `This device was blocked because it sent a flood of sync data that ` +
+    `couldn't be used (more than 5,000 items in 10 minutes). ` +
+    `${view.hard_block_summary}. Unblocking lets that flood reach this ` +
+    `device again. Click “Confirm unblock” to go ahead.`
   );
 }
 
@@ -286,15 +286,28 @@ function renderDevice(v: PairedDeviceView): HTMLDivElement {
   const id = document.createElement("span");
   id.className = "muted";
   id.textContent = `id ${v.short_id}`;
-  const state = document.createElement("code");
-  state.className = "muted";
-  state.textContent =
-    `Tier-1: L${v.level} ${v.label}` +
-    (v.dropped_while_throttled > 0
-      ? `, ${v.dropped_while_throttled} dropped`
-      : "") +
-    (v.hard_blocked ? " — HARD BLOCKED" : "");
-  row.append(name, id, state);
+  id.title = "Short device ID, to tell devices with the same name apart";
+  row.append(name, id);
+  // DC-16 §4.1: a healthy device (level 0, not blocked) adds no status line.
+  if (v.level > 0 || v.hard_blocked) {
+    const state = document.createElement("div");
+    state.className = "muted paired-device-state";
+    const parts: string[] = [];
+    if (v.level > 0) parts.push(ladderPlain(v.level));
+    if (v.dropped_while_throttled > 0) {
+      parts.push(`${v.dropped_while_throttled.toLocaleString()} changes ignored while paused`);
+    }
+    if (v.hard_blocked) parts.push("Blocked");
+    state.textContent = parts.join(" · ");
+    row.appendChild(state);
+    if (v.level > 0) {
+      const why = document.createElement("div");
+      why.className = "muted paired-device-why";
+      why.textContent =
+        "Tide is holding back changes from this device because it sent data that couldn't be used.";
+      row.appendChild(why);
+    }
+  }
   const last = document.createElement("div");
   last.className = "muted paired-device-sync";
   last.textContent = v.sync_line;
@@ -309,10 +322,21 @@ function renderDevice(v: PairedDeviceView): HTMLDivElement {
   const actions = document.createElement("div");
   actions.className = "paired-device-actions";
 
-  // --- Reset peer state (Tier 1): one click, no confirmation (§4.2) ---
+  // --- Accept its changes again (DC-16 Tier 1 reset): one click, no
+  // confirmation (§4.2). Only meaningful while changes are held back
+  // (level 1+); on a healthy device it is shown disabled (owner 2026-11-23).
   const reset = document.createElement("button");
   reset.type = "button";
-  reset.textContent = "Reset peer state";
+  reset.textContent = "Accept its changes again";
+  reset.disabled = v.level === 0;
+  // The level lives in memory (it resets on restart) but a hard block is
+  // durable, so a blocked device can be at level 0: never call it "normal".
+  reset.title =
+    v.level > 0
+      ? "Stop holding back this device's changes now"
+      : v.hard_blocked
+        ? "This device is blocked, not held back: use Unblock"
+        : "This device is syncing normally";
   reset.addEventListener("click", () => {
     disarmUnpair(); // DC-27 §4.2: other row action -> idle
     closeRename();
@@ -323,8 +347,9 @@ function renderDevice(v: PairedDeviceView): HTMLDivElement {
   // --- Unblock (Tier 2): TWO-STEP confirmation (§4.2) ---
   const unblock = document.createElement("button");
   unblock.type = "button";
-  unblock.textContent = v.hard_blocked ? "Unblock" : "Unblock (not blocked)";
+  unblock.textContent = "Unblock";
   unblock.disabled = !v.hard_blocked;
+  if (!v.hard_blocked) unblock.title = "This device is not blocked";
   if (v.hard_blocked) {
     unblock.addEventListener("click", () => {
       disarmUnpair(); // DC-27 §4.2: other row action -> idle

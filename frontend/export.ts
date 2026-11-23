@@ -20,8 +20,8 @@ export async function exportCalendar(): Promise<void> {
       filters: [{ name: "iCalendar", extensions: ["ics"] }],
     });
     if (!target) return; // user cancelled the save dialog
-    const bytes: number = await invoke("export_ics", { target_path: target });
-    await message(`Exported calendar to ${target} (${bytes} bytes).`, {
+    await invoke("export_ics", { target_path: target });
+    await message(`Calendar exported to ${target}.`, {
       title: "Export complete",
       kind: "info",
     });

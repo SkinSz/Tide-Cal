@@ -43,3 +43,44 @@ export function resolveDeviceLabel(
   if (hit && typeof hit.label === "string" && hit.label.length > 0) return hit.label;
   return fallbackDeviceLabel(deviceId);
 }
+
+/**
+ * Plain-language name of a DC-16 misbehavior level, for user-facing lines.
+ * The level number stays visible in brackets (DC-16 §4.1 requires the
+ * ladder level to be shown); the wording says what it means for the user.
+ * Level 0 is healthy and is never shown (§4.1: "Level 0 adds nothing").
+ */
+export function ladderPlain(level: number): string {
+  switch (level) {
+    case 1:
+      return "Sent changes that couldn't be used (level 1)";
+    case 2:
+      return "Changes from this device paused for a while (level 2)";
+    case 3:
+      return "Changes from this device stopped until Tide restarts (level 3)";
+    default:
+      return "";
+  }
+}
+
+/**
+ * The UI language for dates in our own sentences: the document language
+ * (en-GB, set by theme.ts), so a German OS does not mix German dates into
+ * English text. Outside a page (tests) the runtime default applies.
+ */
+export function uiLocale(): string | undefined {
+  return typeof document !== "undefined" && document.documentElement?.lang
+    ? document.documentElement.lang
+    : undefined;
+}
+
+/** Local, readable date and time for user-facing lines (no ISO strings). */
+export function localDateTime(ms: number): string {
+  return new Date(ms).toLocaleString(uiLocale(), {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}

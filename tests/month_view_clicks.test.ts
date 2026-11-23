@@ -67,6 +67,13 @@ class DomEl {
   shown = false;
   closed = false;
   listeners = new Map<string, Set<Listener>>();
+  attrs: Record<string, string> = {};
+  setAttribute(name: string, value: string): void {
+    this.attrs[name] = String(value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs[name] ?? null;
+  }
 
   constructor(public tagName = "div") {
     this.classList = new ClassList(this);
@@ -124,6 +131,10 @@ class DomEl {
   }
   blur() {}
   focus() {}
+  contains(other: DomEl | null): boolean {
+    for (let el: DomEl | null = other; el; el = el.parentElement) if (el === this) return true;
+    return false;
+  }
 }
 
 function fire(type: string, detail: unknown): void {
@@ -358,3 +369,171 @@ describe("chips: single-click selects, double-click opens (month + week)", () =>
     expect(chips[1]!.classList.contains("chip-selected")).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Keyboard model (owner report 2026-11-23: "keyboard nav doesn't work").
+// One day is the tab stop; arrows move it; Enter creates; Enter on a chip
+// opens it; only the selected day's chips are in the Tab order.
+// ---------------------------------------------------------------------------
+
+function key(el: DomEl, k: string): void {
+  const e = { key: k, target: el, preventDefault() {}, stopPropagation() {} };
+  for (const fn of el.listeners.get("keydown") ?? []) fn(e);
+}
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+};
+function tabStop(grid: DomEl): { col: DomEl; index: number } {
+  const cols = dayColumns(grid);
+  const stops = cols.filter((c) => (c as unknown as { tabIndex: number }).tabIndex === 0);
+  expect(stops).toHaveLength(1); // exactly one day is reachable by Tab
+  return { col: stops[0]!, index: cols.indexOf(stops[0]!) };
+}
+
+describe("keyboard: days and appointments without a mouse", () => {
+  test("exactly one day is the tab stop, and it is a labelled button", async () => {
+    const grid = await renderMonth();
+    const { col } = tabStop(grid);
+    expect(col.getAttribute("role")).toBe("button");
+    expect(col.getAttribute("aria-label")).toMatch(/\d{4}/);
+  });
+
+  test("ArrowRight / ArrowLeft move the tab stop by one day, and focus follows", async () => {
+    const grid = await renderMonth();
+    const before = tabStop(grid);
+    const focused: DomEl[] = [];
+    const orig = DomEl.prototype.focus;
+    DomEl.prototype.focus = function (this: DomEl) { focused.push(this); };
+    try {
+      const dir = before.index < dayColumns(grid).length - 1 ? "ArrowRight" : "ArrowLeft";
+      key(before.col, dir);
+      await settle();
+      const after = tabStop(byId.get("calendar-grid")!);
+      expect(after.index).toBe(before.index + (dir === "ArrowRight" ? 1 : -1));
+      expect(focused.at(-1)).toBe(after.col); // keyboard focus moved with it
+    } finally {
+      DomEl.prototype.focus = orig;
+    }
+  });
+
+  test("Enter on the selected day starts a new appointment on that day", async () => {
+    const grid = await renderMonth();
+    const got = capture(["tide:neweventat"]);
+    const { col } = tabStop(grid);
+    key(col, "Enter");
+    expect(got.get("tide:neweventat")).toHaveLength(1);
+    expect(new Date(got.get("tide:neweventat")![0] as string).toISOString().slice(0, 10)).toBe(col.dataset.date);
+  });
+
+  test("Enter on an appointment opens it; only the selected day's chips are tab stops", async () => {
+    events = [evt("Lunch"), evt("Other", 1)];
+    const grid = await renderMonth();
+    const { col } = tabStop(grid);
+    for (const chip of chipsIn(grid)) {
+      const inStop = chip.closest(".day-col") === col;
+      expect((chip as unknown as { tabIndex: number }).tabIndex).toBe(inStop ? 0 : -1);
+    }
+    const got = capture(["tide:eventclick"]);
+    const chip = chipsIn(grid)[0]!;
+    key(chip, "Enter");
+    expect(got.get("tide:eventclick")).toHaveLength(1);
+  });
+});
+
+describe("keyboard: mouse and paging hand over cleanly (owner report 2026-11-23)", () => {
+  test("clicking a day keeps keyboard focus on it after the redraw", async () => {
+    const grid = await renderMonth();
+    const target = dayColumns(grid)[12]!;
+    const focused: DomEl[] = [];
+    const orig = DomEl.prototype.focus;
+    DomEl.prototype.focus = function (this: DomEl) { focused.push(this); };
+    try {
+      target.dispatch("click");
+      await settle();
+      const stop = tabStop(byId.get("calendar-grid")!);
+      expect(stop.col.dataset.date).toBe(target.dataset.date);
+      expect(focused.at(-1)).toBe(stop.col);
+    } finally {
+      DomEl.prototype.focus = orig;
+    }
+  });
+
+  test("after paging to another month there is still exactly one tab stop", async () => {
+    const { navigate } = await import("../frontend/calendar.ts");
+    await renderMonth();
+    navigate(1);
+    await settle();
+    tabStop(byId.get("calendar-grid")!); // asserts exactly one
+    navigate(-1);
+    await settle();
+  });
+});
+
+describe("keyboard focus survives redraws (review r1 M4)", () => {
+  test("paging while a day has focus keeps keyboard focus in the grid", async () => {
+    const { navigate } = await import("../frontend/calendar.ts");
+    const grid = await renderMonth();
+    const doc = globalThis.document as unknown as { activeElement: unknown; body: unknown };
+    doc.body = new DomEl("body");
+    doc.activeElement = tabStop(grid).col;
+    const focused: DomEl[] = [];
+    const orig = DomEl.prototype.focus;
+    DomEl.prototype.focus = function (this: DomEl) { focused.push(this); };
+    try {
+      navigate(1);
+      await settle();
+      expect(focused.at(-1)).toBe(tabStop(byId.get("calendar-grid")!).col);
+    } finally {
+      DomEl.prototype.focus = orig;
+      navigate(-1);
+      await settle();
+      doc.activeElement = undefined;
+    }
+  });
+
+  test("paging while focus is elsewhere (a toolbar button) does not steal it", async () => {
+    const { navigate } = await import("../frontend/calendar.ts");
+    await renderMonth();
+    const doc = globalThis.document as unknown as { activeElement: unknown; body: unknown };
+    doc.body = new DomEl("body");
+    doc.activeElement = new DomEl("button");
+    const focused: DomEl[] = [];
+    const orig = DomEl.prototype.focus;
+    DomEl.prototype.focus = function (this: DomEl) { focused.push(this); };
+    try {
+      navigate(1);
+      await settle();
+      expect(focused).toHaveLength(0);
+    } finally {
+      DomEl.prototype.focus = orig;
+      navigate(-1);
+      await settle();
+      doc.activeElement = undefined;
+    }
+  });
+
+  test("closing the dialog (Cancel) does not make a later redraw steal toolbar focus (review r2 N1)", async () => {
+    const { navigate, returnFocusToGridIfLost } = await import("../frontend/calendar.ts");
+    await renderMonth();
+    const doc = globalThis.document as unknown as { activeElement: unknown; body: unknown };
+    doc.body = new DomEl("body");
+    const toolbarBtn = new DomEl("button");
+    doc.activeElement = toolbarBtn; // dialog closed, focus went back to a toolbar button
+    returnFocusToGridIfLost();
+    doc.activeElement = new DomEl("button"); // user tabs to "›"
+    const focused: DomEl[] = [];
+    const orig = DomEl.prototype.focus;
+    DomEl.prototype.focus = function (this: DomEl) { focused.push(this); };
+    try {
+      navigate(1); // Enter on "›"
+      await settle();
+      expect(focused).toHaveLength(0);
+    } finally {
+      DomEl.prototype.focus = orig;
+      navigate(-1);
+      await settle();
+      doc.activeElement = undefined;
+    }
+  });
+});
+

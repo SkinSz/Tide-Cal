@@ -7,6 +7,7 @@ import { initDevices } from "./devices.ts";
 import { initSyncErrors } from "./sync_errors.ts";
 import { initMenu } from "./menu.ts";
 import { initPairedDevices } from "./paired_devices.ts";
+import { initSyncStatus } from "./sync_status.ts";
 import { applyTheme, getTheme, setTheme, setTimeFormat, type Theme, type TimeFormat } from "./theme.ts";
 
 applyTheme(getTheme()); // theme layer; the General options own the choice
@@ -81,6 +82,28 @@ function wire(id: string, fn: () => void): void {
 // removed. The fallback surface only matters on tray-less desktops; if we
 // ever detect that case (tray build failure logged by the shell), re-add
 // these two buttons behind that runtime condition.
+// Single-key shortcuts for the calendar. Ignored while typing in a field,
+// with a modifier held, or while a dialog or the menu drawer is open, so they
+// never steal a keystroke meant for something else.
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+  const t = e.target as HTMLElement | null;
+  if (t && (t.closest?.("input, textarea, select, [contenteditable]"))) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (document.getElementById("menu-drawer")?.hidden === false) return;
+  const click = (id: string) => document.getElementById(id)?.click();
+  switch (e.key) {
+    case "t": case "T": click("btn-today"); break;
+    case "n": case "N": click("btn-new"); break;
+    case "m": case "M": click("btn-month"); break;
+    case "w": case "W": click("btn-week"); break;
+    case "PageUp": click("btn-prev"); break;
+    case "PageDown": click("btn-next"); break;
+    default: return;
+  }
+  e.preventDefault();
+});
+
 wire("btn-prev", () => navigate(-1));
 wire("btn-next", () => navigate(1));
 wire("btn-today", () => navigate(0));
@@ -92,8 +115,10 @@ function setMode(m: "month" | "week"): void {
   document
     .getElementById(`btn-${m}`)
     ?.classList.add("active");
+  document.getElementById(`btn-${m}`)?.setAttribute("aria-pressed", "true");
   const other = m === "month" ? "week" : "month";
   document.getElementById(`btn-${other}`)?.classList.remove("active");
+  document.getElementById(`btn-${other}`)?.setAttribute("aria-pressed", "false");
 }
 
 document.addEventListener("tide:refresh", () => void render());
@@ -107,5 +132,6 @@ initDevices();
 initMenu();
 initSyncErrors();
 initPairedDevices();
+initSyncStatus();
 if (getViewMode() === "week") setMode("week");
 else setMode("month");

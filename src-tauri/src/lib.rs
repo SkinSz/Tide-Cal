@@ -206,6 +206,18 @@ struct TideSettings {
     /// live-apply is impossible.
     #[serde(default = "default_general_locale", rename = "general.locale")]
     general_locale: String,
+    /// General category: desktop notification when new conflicts or sync
+    /// errors arrive (owner decision 2026-11-23). Default on. Passed to the
+    /// sidecar at spawn (TIDE_NOTIFY_ATTENTION) and live-applied on Save.
+    #[serde(
+        default = "default_general_notify_attention",
+        rename = "general.notify_attention"
+    )]
+    general_notify_attention: bool,
+}
+
+fn default_general_notify_attention() -> bool {
+    true
 }
 
 fn default_general_locale() -> String {
@@ -231,6 +243,7 @@ impl Default for TideSettings {
             general_theme: "dark".to_string(),
             general_time_format: "24h".to_string(),
             general_locale: "system".to_string(),
+            general_notify_attention: true,
         }
     }
 }
@@ -606,6 +619,7 @@ async fn set_settings(
             "sync_debounce_seconds": clamped.sync_debounce_seconds,
             "sweep_interval_minutes": clamped.sweep_interval_minutes,
             "max_concurrent_sessions": clamped.max_concurrent_sessions,
+            "notify_attention": clamped.general_notify_attention,
         });
         let h = handle.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -1672,6 +1686,15 @@ pub fn run() {
                     // identity key then lives inside the profile's data dir
                     // and a dev instance is a genuinely separate device.
                     cmd.env("TIDE_DATA_DIR", &data_dir);
+                    // Owner 2026-11-23: conflict / sync-error desktop
+                    // notifications on/off (Options > General).
+                    cmd.env(
+                        "TIDE_NOTIFY_ATTENTION",
+                        // load_settings(handle): the same config file the Options
+                        // window writes (app_config_dir, %APPDATA% on Windows);
+                        // load_settings_pub() only knows the Linux XDG path.
+                        if load_settings(app.handle()).general_notify_attention { "1" } else { "0" },
+                    );
                     cmd.arg(&path);
                     // DC-26 §3.2: forward sidecar data notices to the
                     // window. Unknown kinds: debug log, ignored. emit() only
@@ -1999,6 +2022,26 @@ max_incremental_backlog = 1000.0
         let back: TideSettings = toml::from_str(&out).expect("re-parse");
         assert_eq!(back.general_theme, "light");
         assert_eq!(back.general_time_format, "12h");
+    }
+
+    #[test]
+    fn notify_attention_defaults_on_and_round_trips_off() {
+        // An existing config.toml without the key keeps notifications on.
+        let old = r#"
+sync_debounce_seconds = 10.0
+sweep_interval_minutes = 10.0
+max_concurrent_sessions = 3.0
+max_incremental_backlog = 1000.0
+"#;
+        let s: TideSettings = toml::from_str(old).expect("parse");
+        assert!(s.general_notify_attention);
+        assert!(TideSettings::default().general_notify_attention);
+        let mut off = TideSettings::default();
+        off.general_notify_attention = false;
+        let out = toml::to_string_pretty(&off).expect("serialize");
+        assert!(out.contains(r#""general.notify_attention" = false"#));
+        let back: TideSettings = toml::from_str(&out).expect("re-parse");
+        assert!(!back.general_notify_attention);
     }
 
     #[test]

@@ -20,7 +20,7 @@ import {
   type EventInput,
   type SeriesRow,
 } from "./store.ts";
-import { getSelectedDate } from "./calendar.ts";
+import { getSelectedDate, returnFocusToGridIfLost } from "./calendar.ts";
 import { dialogRecurrenceLine, describeRule } from "./recurrence.ts";
 import {
   buildRRule,
@@ -243,6 +243,7 @@ function clearRuleDraft(): void {
   field<HTMLInputElement>("ev-until").value = "";
   for (const btn of dlg().querySelectorAll<HTMLButtonElement>(".byday-toggle")) {
     btn.classList.remove("picked");
+    btn.setAttribute("aria-pressed", "false");
   }
 }
 
@@ -321,7 +322,9 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
   // starts empty and Save asks for an end date before writing.
   field<HTMLInputElement>("ev-until").value = draft.until ?? "";
   for (const btn of dlg().querySelectorAll<HTMLButtonElement>(".byday-toggle")) {
-    btn.classList.toggle("picked", draft.byDay.includes(btn.dataset.day!));
+    const on = draft.byDay.includes(btn.dataset.day!);
+    btn.classList.toggle("picked", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
   void existing;
   syncRepeatVisibility();
@@ -640,14 +643,14 @@ function readInput(): EventInput | null {
     const s = normalizeTime(sRaw);
     if (s === null) {
       field<HTMLInputElement>("ev-start-t").focus();
-      showInlineError("Start time must be a valid 24h time (HH:MM, e.g. 09:15).");
+      showInlineError("Enter a valid start time, for example 09:15.");
       return null;
     }
     field<HTMLInputElement>("ev-start-t").value = s;
     let e = eRaw.trim() ? normalizeTime(eRaw) : null;
     if (eRaw.trim() && e === null) {
       field<HTMLInputElement>("ev-end-t").focus();
-      showInlineError("End time must be a valid 24h time (HH:MM, e.g. 10:00).");
+      showInlineError("Enter a valid end time, for example 10:00.");
       return null;
     }
     startMs = localMs(day, s);
@@ -666,6 +669,9 @@ function readInput(): EventInput | null {
 }
 
 export function initDialog(): void {
+  // Review r1 M4: after Save/Cancel/Delete the grid keeps keyboard focus.
+  dlg()?.addEventListener?.("close", () => setTimeout(returnFocusToGridIfLost, 0));
+
   // New-event button: uses the currently selected day.
   document.getElementById("btn-new")?.addEventListener("click", () => {
     openFor(getSelectedDate());
@@ -718,7 +724,8 @@ export function initDialog(): void {
     dlg().querySelectorAll<HTMLButtonElement>(".byday-toggle"),
   )) {
     btn.addEventListener("click", () => {
-      btn.classList.toggle("picked");
+      const on = btn.classList.toggle("picked");
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
       syncRepeatVisibility();
     });
   }

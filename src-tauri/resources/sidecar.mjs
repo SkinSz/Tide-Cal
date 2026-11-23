@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "5c136ea845c42deb2e53cc1a943eac5c223f8990" : "unknown",
+    commit: true ? "474f660fa791cf23d17592ab4bf9d221b4079cfe" : "unknown",
     dirty: true ? true : false,
-    label: true ? "5c136ea845c4-dirty" : "unknown"
+    label: true ? "474f660fa791-dirty" : "unknown"
   };
 }
 
@@ -11652,14 +11652,14 @@ function computeDueReminders(db, nowMs, lastTickMs, delivered, onProblem) {
 // src/application/notification_delivery.ts
 import { spawn } from "node:child_process";
 var deadStrategies = /* @__PURE__ */ new Set();
-function argsFor(strategy, fire, summary, body) {
+function argsFor(strategy, urgent, summary, body) {
   switch (strategy) {
     case "notify-send":
       return [
         "--app-name=Tide",
         "--category=calendar",
         "--expire-time=10000",
-        ...fire.missed ? ["--urgency=normal"] : [],
+        ...urgent ? ["--urgency=normal"] : [],
         summary,
         body
       ];
@@ -11738,6 +11738,10 @@ var STRATEGIES_WINDOWS = ["powershell-toast", "powershell-messagebox"];
 var STRATEGIES = process.platform === "win32" ? STRATEGIES_WINDOWS : STRATEGIES_LINUX;
 function deliverNotification(fire, onResult) {
   const { summary, body } = renderNotification(fire);
+  deliverMessage(summary, body, onResult, { urgent: fire.missed });
+}
+function deliverMessage(summary, body, onResult, opts = {}) {
+  const urgent = opts.urgent === true;
   let settled = false;
   const settle = (ok) => {
     if (!settled) {
@@ -11748,7 +11752,7 @@ function deliverNotification(fire, onResult) {
   const attempt = (index) => {
     if (index >= STRATEGIES.length) {
       console.error(
-        "[tide] desktop notifications: ALL strategies failed this dispatch; reminder will retry on next rebuild (DC-22 \xA77.1)"
+        "[tide] desktop notifications: ALL strategies failed this dispatch (a reminder retries on the next rebuild, DC-22 \xA77.1)"
       );
       settle(false);
       return;
@@ -11758,7 +11762,7 @@ function deliverNotification(fire, onResult) {
       attempt(index + 1);
       return;
     }
-    const args = argsFor(strategy, fire, summary, body);
+    const args = argsFor(strategy, urgent, summary, body);
     if (!args) {
       deadStrategies.add(strategy);
       attempt(index + 1);
@@ -11797,6 +11801,75 @@ function deliverNotification(fire, onResult) {
   };
   attempt(0);
 }
+
+// src/application/attention_notifier.ts
+var MIN_GAP_MS = 15 * 6e4;
+function attentionMessage(kind, count) {
+  const s = count === 1 ? "" : "s";
+  if (kind === "conflicts") {
+    return {
+      summary: "Tide: appointments need a decision",
+      body: `${count} appointment${s} changed on two devices at the same time. Open Tide to choose which version to keep.`
+    };
+  }
+  return {
+    summary: "Tide: some changes couldn't be applied",
+    body: `${count} change${s} from your other devices couldn't be applied. Open Tide and review them under Sync errors.`
+  };
+}
+var AttentionNotifier = class {
+  constructor(deps) {
+    this.deps = deps;
+  }
+  deps;
+  known = null;
+  lastSent = { conflicts: -Infinity, syncErrors: -Infinity };
+  /**
+   * Startup: take the current counts as the baseline (no notification).
+   * If they can't be read, start from zero (review r1 M3-C): notifying about
+   * an item that already existed beats silently swallowing a new one.
+   */
+  prime() {
+    this.known = this.safeRead() ?? { conflicts: 0, syncErrors: 0 };
+  }
+  /** After a sync session: notify for each kind whose count rose. */
+  check() {
+    const cur = this.safeRead();
+    if (cur === null) return;
+    if (this.known === null) {
+      this.known = cur;
+      return;
+    }
+    for (const kind of ["conflicts", "syncErrors"]) {
+      const before = this.known[kind];
+      const now = cur[kind];
+      if (now < before) {
+        this.known[kind] = now;
+        continue;
+      }
+      if (now === before) continue;
+      if (!this.deps.enabled()) {
+        this.known[kind] = now;
+        continue;
+      }
+      if (this.deps.now() - this.lastSent[kind] < MIN_GAP_MS) continue;
+      const { summary, body } = attentionMessage(kind, now);
+      try {
+        this.deps.deliver(summary, body);
+      } catch {
+      }
+      this.lastSent[kind] = this.deps.now();
+      this.known[kind] = now;
+    }
+  }
+  safeRead() {
+    try {
+      return this.deps.read();
+    } catch {
+      return null;
+    }
+  }
+};
 
 // src/application/conflicts_ui.ts
 var ConflictCommandError = class extends Error {
@@ -12314,6 +12387,13 @@ var SyncManager = class {
    */
   onDataChanged;
   /**
+   * Owner 2026-11-23: called once per finished engine session with what it
+   * applied and set aside, AFTER the applying transactions committed (same
+   * point as onDataChanged). Drives the conflict / sync-error desktop
+   * notification (attention_notifier.ts). Must never throw into the session.
+   */
+  onSessionEnded;
+  /**
    * DC-27 §4.6 urgent push (DC-10 §2.3): started once after a local unpair
    * commits. Installed by makeSyncDispatcher (it owns endpoint resolution);
    * tests may install a spy. Fire-and-forget: never awaited by the RPC.
@@ -12631,6 +12711,10 @@ var SyncManager = class {
           );
         }
         notifyDataChanged(stats, this.onDataChanged);
+        try {
+          this.onSessionEnded?.(stats);
+        } catch {
+        }
         closed = true;
         if (stats.connectionEnded === true) {
           session.done();
@@ -13527,6 +13611,23 @@ function main() {
   sync.onDataChanged = (applied) => {
     process.stdout.write(dataChangedNoticeLine(applied) + "\n");
   };
+  let notifyAttention = process.env.TIDE_NOTIFY_ATTENTION !== "0";
+  const attention = new AttentionNotifier({
+    read: () => ({
+      conflicts: new ConflictsViewModel(core.db, core.selfDeviceId).totalUnresolved(),
+      syncErrors: listQuarantineStats(core.db).active
+    }),
+    deliver: (summary, body) => deliverMessage(summary, body, (ok) => {
+      console.error(`[tide] attention notice ${ok ? "shown" : "NOT shown (no notification service)"}`);
+    }),
+    now: () => Date.now(),
+    enabled: () => notifyAttention
+  });
+  attention.prime();
+  sync.onSessionEnded = (stats) => {
+    if (stats.receivedApplied > 0 || stats.receivedQuarantined > 0) attention.check();
+  };
+  setInterval(() => attention.check(), 6e4).unref();
   const dispatch = makeDispatcher(core);
   const endpointCache = new EndpointCache();
   const syncDispatch = makeSyncDispatcher(sync, core, { endpointCache });
@@ -13547,6 +13648,8 @@ function main() {
       }
     }
     schedulerHandle.updateSchedulerSettings(partial);
+    const na = args.notify_attention;
+    if (typeof na === "boolean") notifyAttention = na;
     return { applied: true, next_start_only: "max_incremental_backlog" };
   })() : op.startsWith("sync_") || op === "device_info" || op === "build_info" || op === "pairing_offer" || op === "pairing_accept" || op === "cancel_pairing_offer" || op === "pairing_offer_status" || op === "list_quarantine" || op === "quarantine_stats" || op === "retry_quarantine" || op === "delete_quarantine" || op === "dismiss_quarantine_warning" || op === "peer_state" || op === "list_paired_devices" || op === "reset_peer_state" || op === "unblock_peer" || op === "unpair_device" || op === "list_removed_devices" || // DC-28: own name (shell-only) + local nickname
   op === "set_device_name" || op === "set_peer_nickname" ? syncDispatch(op, args) : dispatch(op, args);
@@ -13557,6 +13660,22 @@ function main() {
       map.set(instancePrefix(deviceId), deviceId);
     }
     return map;
+  };
+  const ATTENTION_OPS = /* @__PURE__ */ new Set([
+    "resolve_conflict",
+    "retry_quarantine",
+    "delete_quarantine",
+    "dismiss_quarantine_warning"
+  ]);
+  const withAttention = (op, args) => {
+    const out = combinedWithMdns(op, args);
+    if (ATTENTION_OPS.has(op)) {
+      void Promise.resolve(out).then(
+        () => attention.check(),
+        () => attention.check()
+      );
+    }
+    return out;
   };
   const combinedWithMdns = (op, args) => {
     if (op === "mdns_event") {
@@ -13586,7 +13705,7 @@ function main() {
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    void handleLine(combinedWithMdns, trimmed).then((out) => {
+    void handleLine(withAttention, trimmed).then((out) => {
       if (out !== "") process.stdout.write(out + "\n");
     });
   });

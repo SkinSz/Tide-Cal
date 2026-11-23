@@ -83,6 +83,12 @@ html {
   width: 140px;
 }
 .opt-field input:focus { outline: 1px solid var(--accent); }
+.options-nav-item:focus-visible,
+.options-footer button:focus-visible,
+.opt-radio input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .opt-hint { font-size: 0.72rem; color: var(--muted); line-height: 1.45; max-width: 460px; }
 
 /* Footer: error + Save/Cancel */
@@ -107,7 +113,7 @@ html {
 .options-footer button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #08131c;
+  color: var(--on-accent);
   font-weight: 600;
 }
 .options-footer button:hover { filter: brightness(1.15); }

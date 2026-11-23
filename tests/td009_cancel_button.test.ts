@@ -126,7 +126,7 @@ describe("TD-009: pairing offer cancel button", () => {
     await initAndCreateOffer();
     await clickCancel();
     expect(byId.get("btn-pairing-cancel")!.hidden).toBe(true);
-    expect(logText()).toContain("Pairing offer cancelled");
+    expect(logText()).toContain("Pairing code withdrawn.");
   });
 
   test("cancel click with backend error keeps button and logs inline", async () => {
@@ -134,7 +134,7 @@ describe("TD-009: pairing offer cancel button", () => {
     mockInvoke.mockRejectedValue(new Error("sidecar gone"));
     await clickCancel();
     expect(byId.get("btn-pairing-cancel")!.hidden).toBe(false);
-    expect(logText()).toContain("pairing offer cancel failed");
+    expect(logText()).toContain("Couldn't withdraw the pairing code");
   });
 
   test("dialog close event hides the cancel button", async () => {
