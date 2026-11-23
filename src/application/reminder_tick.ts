@@ -45,6 +45,7 @@ export function buildTickSchedule(
   nowMs: number,
   lastTickMs: number | null,
   onProblem?: (p: TickProblem) => void,
+  onTimeFromMs?: number,
 ): ScheduledFire[] {
   // Real events schema: timed events carry utc_start_ms/utc_end_ms (the
   // authoritative INSTANT, tz_id-resolved) plus a TIME-ONLY start_wall
@@ -149,7 +150,7 @@ export function buildTickSchedule(
     if (occ === undefined) reminders.push(rem);
     else for (const id of occ) reminders.push({ ...rem, entity_id: id });
   }
-  return rebuildSchedule(events, reminders, nowMs, lastTickMs);
+  return rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs);
 }
 
 /**
@@ -163,8 +164,9 @@ export function computeDueReminders(
   lastTickMs: number | null,
   delivered: Set<string>,
   onProblem?: (p: TickProblem) => void,
+  onTimeFromMs?: number,
 ): ScheduledFire[] {
-  const schedule = buildTickSchedule(db, nowMs, lastTickMs, onProblem);
+  const schedule = buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs);
   // FUTURE fires (fire_at_ms > now) stay in the schedule and fire on a later
   // tick; only fires that are DUE NOW are delivered (smoke-test bug 2026-09-04).
   return filterDelivered(schedule, delivered).filter((f) => f.fire_at_ms <= nowMs);

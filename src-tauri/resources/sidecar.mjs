@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "474f660fa791cf23d17592ab4bf9d221b4079cfe" : "unknown",
+    commit: true ? "e487e123a69b700de80e802c9b18b310a4ba4679" : "unknown",
     dirty: true ? true : false,
-    label: true ? "474f660fa791-dirty" : "unknown"
+    label: true ? "e487e123a69b-dirty" : "unknown"
   };
 }
 
@@ -20,7 +20,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 
 // src/persistence/schema.ts
-var SCHEMA_VERSION = 11;
+var SCHEMA_VERSION = 12;
 var DDL = `
 CREATE TABLE calendars (
     calendar_id   TEXT PRIMARY KEY,
@@ -277,6 +277,29 @@ CREATE TABLE held_changes (
     sessions_held      INTEGER NOT NULL CHECK (sessions_held > 0),
     first_held_at      INTEGER NOT NULL,
     PRIMARY KEY (producer_device_id, local_seq)
+);
+
+-- LOCAL-ONLY TABLES (DC-07 C.1): describe this device only. Never part of a change record, never
+-- sent, exported or included in a full-state copy.
+-- Reminders whose delivery was confirmed (DC-22 B.1): one row per OCCURRENCE; removed once the
+-- occurrence has ended or its appointment is deleted.
+CREATE TABLE delivered_reminders (
+    schedule_key    TEXT PRIMARY KEY,
+    event_id        TEXT NOT NULL,
+    ends_at_ms      INTEGER NOT NULL,
+    delivered_at_ms INTEGER NOT NULL
+);
+
+-- Last sync outcome per paired device (TD-117), so the device line is right after a restart.
+CREATE TABLE peer_last_sync (
+    device_id  TEXT PRIMARY KEY,
+    at_ms      INTEGER NOT NULL,
+    pull_state TEXT NOT NULL CHECK (pull_state IN ('complete','incomplete','failed')),
+    needed     INTEGER,
+    received   INTEGER,
+    reason     TEXT,
+    message    TEXT,
+    peer_state TEXT NOT NULL CHECK (peer_state IN ('complete','may_not_have_all','unknown'))
 );
 
 -- TD-006 / DC-16 \xA72.4 Tier 2: DURABLE hard block (NOT self-clearing).
@@ -2388,6 +2411,7 @@ function initializeSchema(db) {
     db.transaction(() => ensureRevocationSchemaV9(db))();
     db.transaction(() => ensurePeerNamesSchemaV10(db))();
     db.transaction(() => ensureHeldChangesSchema(db))();
+    db.transaction(() => ensureLocalOnlyTablesV12(db))();
   } else if (row.version < SCHEMA_VERSION) {
     const tx = db.transaction(() => {
       if (row.version < 2) {
@@ -2473,10 +2497,29 @@ function initializeSchema(db) {
       if (row.version < 11) {
         ensureHeldChangesSchema(db);
       }
+      if (row.version < 12) {
+        ensureLocalOnlyTablesV12(db);
+      }
       db.prepare("UPDATE schema_version SET version = ?").run(SCHEMA_VERSION);
     });
     tx();
   }
+}
+function ensureLocalOnlyTablesV12(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS delivered_reminders (
+    schedule_key    TEXT PRIMARY KEY,
+    event_id        TEXT NOT NULL,
+    ends_at_ms      INTEGER NOT NULL,
+    delivered_at_ms INTEGER NOT NULL)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS peer_last_sync (
+    device_id  TEXT PRIMARY KEY,
+    at_ms      INTEGER NOT NULL,
+    pull_state TEXT NOT NULL CHECK (pull_state IN ('complete','incomplete','failed')),
+    needed     INTEGER,
+    received   INTEGER,
+    reason     TEXT,
+    message    TEXT,
+    peer_state TEXT NOT NULL CHECK (peer_state IN ('complete','may_not_have_all','unknown')))`);
 }
 function ensureHeldChangesSchema(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS held_changes (
@@ -11284,7 +11327,7 @@ function startSchedulerRuntime(deps) {
 }
 
 // src/application/reminder_engine.ts
-function rebuildSchedule(events, reminders, nowMs, lastTickMs) {
+function rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs) {
   const out = [];
   const byEntity = new Map(events.map((e) => [e.entity_id, e]));
   for (const rem of reminders) {
@@ -11302,28 +11345,28 @@ function rebuildSchedule(events, reminders, nowMs, lastTickMs) {
       );
       if (!Number.isFinite(fireAt)) continue;
       if (fireAt > nowMs) {
-        out.push(makeFire(rem, ev, fireAt, false));
+        out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 864e5)));
       } else {
         const endMs2 = endMsFor(startMs + 864e5);
-        if (endMs2 > nowMs) out.push(makeFire(rem, ev, fireAt, true));
+        if (endMs2 > nowMs) out.push(makeFire(rem, ev, fireAt, onTimeFromMs !== void 0 ? fireAt < onTimeFromMs : true, endMs2));
       }
       continue;
     }
     fireAt = startMs - rem.minutes_before * 6e4;
     if (fireAt > nowMs) {
-      out.push(makeFire(rem, ev, fireAt, false));
+      out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 36e5)));
       continue;
     }
     if (rem.updated_hlc_ms != null && rem.updated_hlc_ms > fireAt) continue;
     const endMs = endMsFor(startMs + 36e5);
     if (endMs > nowMs) {
-      const onTime = lastTickMs != null && lastTickMs < fireAt;
-      out.push(makeFire(rem, ev, fireAt, !onTime));
+      const onTime = onTimeFromMs !== void 0 ? fireAt >= onTimeFromMs : lastTickMs != null && lastTickMs < fireAt;
+      out.push(makeFire(rem, ev, fireAt, !onTime, endMs));
     }
   }
   return out.sort((a, b) => a.fire_at_ms - b.fire_at_ms);
 }
-function makeFire(rem, ev, fireAtMs, missed) {
+function makeFire(rem, ev, fireAtMs, missed, eventEndMs) {
   return {
     key: `${rem.member_id}|${rem.entity_id}|${fireAtMs}`,
     member_id: rem.member_id,
@@ -11333,7 +11376,8 @@ function makeFire(rem, ev, fireAtMs, missed) {
     // the DAY, not a fabricated "00:00".
     event_start_label: ev.all_day === 1 ? ev.start_wall.replace("T", " ").slice(0, "YYYY-MM-DD".length) : ev.start_wall.replace("T", " "),
     fire_at_ms: fireAtMs,
-    missed
+    missed,
+    event_end_ms: eventEndMs
   };
 }
 function wallToMs(wall) {
@@ -11355,9 +11399,6 @@ function isoDate(d) {
 }
 function filterDelivered(schedule, delivered) {
   return schedule.filter((f) => !delivered.has(f.key));
-}
-function markDelivered(delivered, fires) {
-  for (const f of fires) delivered.add(f.key);
 }
 function renderNotification(f) {
   return f.missed ? {
@@ -11554,7 +11595,7 @@ function baseStartWall(ms) {
 function formatTickProblem(p) {
   return `[tide] reminder schedule: recurring event not expanded (${p.errorName}); only its first occurrence can fire: series=${p.seriesId} event=${p.eventId}`;
 }
-function buildTickSchedule(db, nowMs, lastTickMs, onProblem) {
+function buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs) {
   const baseEvents = db.prepare(
     `SELECT e.event_id AS entity_id, e.title,
               e.utc_start_ms, e.utc_end_ms,
@@ -11642,15 +11683,85 @@ function buildTickSchedule(db, nowMs, lastTickMs, onProblem) {
     if (occ === void 0) reminders.push(rem);
     else for (const id of occ) reminders.push({ ...rem, entity_id: id });
   }
-  return rebuildSchedule(events, reminders, nowMs, lastTickMs);
+  return rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs);
 }
-function computeDueReminders(db, nowMs, lastTickMs, delivered, onProblem) {
-  const schedule = buildTickSchedule(db, nowMs, lastTickMs, onProblem);
+function computeDueReminders(db, nowMs, lastTickMs, delivered, onProblem, onTimeFromMs) {
+  const schedule = buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs);
   return filterDelivered(schedule, delivered).filter((f) => f.fire_at_ms <= nowMs);
+}
+
+// src/application/reminder_runtime.ts
+var REMINDER_CHECK_INTERVAL_MS = 3e4;
+function createReminderRuntime(deps) {
+  const { db, now } = deps;
+  const log = deps.log ?? ((line) => console.error(line));
+  const startedAtMs = now();
+  const guard = new Set(
+    db.prepare("SELECT schedule_key FROM delivered_reminders").all().map(
+      (r) => r.schedule_key
+    )
+  );
+  const inFlight = /* @__PURE__ */ new Set();
+  const reportedProblems = /* @__PURE__ */ new Set();
+  const insert = db.prepare(
+    "INSERT OR REPLACE INTO delivered_reminders (schedule_key, event_id, ends_at_ms, delivered_at_ms) VALUES (?,?,?,?)"
+  );
+  const removeObsolete = (nowMs) => {
+    const rows = db.prepare("SELECT schedule_key, event_id, ends_at_ms FROM delivered_reminders").all();
+    const exists = db.prepare("SELECT 1 FROM events WHERE event_id = ?");
+    const del = db.prepare("DELETE FROM delivered_reminders WHERE schedule_key = ?");
+    for (const r of rows) {
+      if (r.ends_at_ms <= nowMs || exists.get(r.event_id) === void 0) {
+        del.run(r.schedule_key);
+        guard.delete(r.schedule_key);
+      }
+    }
+  };
+  const tick = () => {
+    try {
+      const nowMs = now();
+      removeObsolete(nowMs);
+      const due = computeDueReminders(
+        db,
+        nowMs,
+        null,
+        guard,
+        (p) => {
+          if (reportedProblems.has(p.seriesId)) return;
+          reportedProblems.add(p.seriesId);
+          log(formatTickProblem(p));
+        },
+        Math.max(startedAtMs, nowMs - REMINDER_CHECK_INTERVAL_MS)
+      );
+      for (const fire of due) {
+        if (inFlight.has(fire.key)) continue;
+        inFlight.add(fire.key);
+        log(`[tide] reminder dispatch: key=${fire.key} missed=${fire.missed}`);
+        deps.deliver(fire, (ok) => {
+          inFlight.delete(fire.key);
+          if (!ok) {
+            log(`[tide] reminder delivery FAILED (will retry next tick): key=${fire.key}`);
+            return;
+          }
+          try {
+            guard.add(fire.key);
+            insert.run(fire.key, fire.entity_id.split("#")[0], fire.event_end_ms ?? nowMs, now());
+            log(`[tide] reminder delivered: key=${fire.key}`);
+          } catch (err2) {
+            log(`[tide] reminder record not stored: ${err2 instanceof Error ? err2.name : "error"}`);
+          }
+        });
+      }
+    } catch (err2) {
+      log(`[tide] reminder rebuild failed (will retry): ${err2 instanceof Error ? err2.name : "error"}`);
+    }
+  };
+  return { tick, startedAtMs };
 }
 
 // src/application/notification_delivery.ts
 import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
 var deadStrategies = /* @__PURE__ */ new Set();
 function argsFor(strategy, urgent, summary, body) {
   switch (strategy) {
@@ -11742,6 +11853,17 @@ function deliverNotification(fire, onResult) {
 }
 function deliverMessage(summary, body, onResult, opts = {}) {
   const urgent = opts.urgent === true;
+  const notifyFile = process.env.TIDE_NOTIFY_FILE;
+  if (notifyFile !== void 0 && notifyFile !== "") {
+    try {
+      appendFileSync(notifyFile, `${summary}	${body}
+`);
+      onResult(true);
+    } catch {
+      onResult(false);
+    }
+    return;
+  }
   let settled = false;
   const settle = (ok) => {
     if (!settled) {
@@ -11768,7 +11890,7 @@ function deliverMessage(summary, body, onResult, opts = {}) {
       attempt(index + 1);
       return;
     }
-    console.log(`[tide] notify via ${strategy}`);
+    console.error(`[tide] notify via ${strategy}`);
     try {
       const [exe, spawnArgs] = strategy === "powershell-toast" || strategy === "powershell-messagebox" ? ["powershell.exe", args] : [strategy, args];
       const child = spawn(exe, spawnArgs, { stdio: "ignore" });
@@ -12369,6 +12491,7 @@ var SyncManager = class {
     this.identity = identity ?? loadOrCreateIdentity(
       dataDir ?? core.dbPath.replace(/[/\\][^/\\]+$/, "") ?? "."
     );
+    this.loadLastSync();
   }
   core;
   identity;
@@ -12449,6 +12572,20 @@ var SyncManager = class {
     if (info.changes === 0) throw new Error("This device is not paired.");
     const row = this.core.db.prepare("SELECT device_id, display_name, announced_name FROM peers WHERE device_id = ?").get(deviceId);
     return deviceNameViews([row], this.identity.deviceId)[0];
+  }
+  /** TD-117 (DC-07 C.3): the stored last outcome per device, read once at start-up. */
+  loadLastSync() {
+    const rows = this.core.db.prepare("SELECT device_id, at_ms, pull_state, needed, received, reason, message, peer_state FROM peer_last_sync").all();
+    for (const r of rows) {
+      const pull = r.pull_state === "failed" ? { state: "failed", message: r.message ?? "" } : {
+        state: r.pull_state,
+        needed: r.needed ?? 0,
+        received: r.received ?? 0,
+        ...r.reason != null ? { reason: r.reason } : {},
+        ...r.message != null ? { message: r.message } : {}
+      };
+      this.lastSync.set(r.device_id, { at_ms: r.at_ms, pull, peer: r.peer_state });
+    }
   }
   get deviceId() {
     return this.identity.deviceId;
@@ -12619,7 +12756,26 @@ var SyncManager = class {
     };
     const rawText = failure instanceof Error ? failure.message : String(failure ?? "the sync did not run");
     const peer = stats?.outcome === void 0 ? "unknown" : stats.peerReceived ?? "may_not_have_all";
-    this.lastSync.set(peerId, { at_ms: Date.now(), pull, peer });
+    const entry = { at_ms: Date.now(), pull, peer };
+    this.lastSync.set(peerId, entry);
+    try {
+      this.core.db.prepare(
+        `INSERT OR REPLACE INTO peer_last_sync
+             (device_id, at_ms, pull_state, needed, received, reason, message, peer_state)
+           VALUES (?,?,?,?,?,?,?,?)`
+      ).run(
+        peerId,
+        entry.at_ms,
+        pull.state,
+        pull.state === "failed" ? null : pull.needed,
+        pull.state === "failed" ? null : pull.received,
+        pull.state === "failed" ? null : pull.reason ?? null,
+        pull.message ?? null,
+        peer
+      );
+    } catch (err2) {
+      console.error("[tide] last sync outcome not stored:", err2 instanceof Error ? err2.name : "error");
+    }
     const text = pull.state === "failed" ? `failed: ${rawText.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200)}` : pull.state === "complete" ? `complete (${pull.received} of ${pull.needed})` : `incomplete (${pull.received} of ${pull.needed}, ${pull.reason ?? "unknown"})`;
     console.error(
       `[tide] sync with ${shortDeviceId(peerId)}: ${text}; other device ${peer === "complete" ? "has everything" : peer === "unknown" ? "unknown" : "may not have received everything"}`
@@ -12799,6 +12955,11 @@ var SyncManager = class {
   afterPeerRevoked(deviceId) {
     this.misbehavior.forget(deviceId);
     this.refusedBy.delete(deviceId);
+    this.lastSync.delete(deviceId);
+    try {
+      this.core.db.prepare("DELETE FROM peer_last_sync WHERE device_id = ?").run(deviceId);
+    } catch {
+    }
     for (const s of this.liveSessions.get(deviceId) ?? []) {
       try {
         s.done();
@@ -13709,60 +13870,17 @@ function main() {
       if (out !== "") process.stdout.write(out + "\n");
     });
   });
-  const deliveredReminderKeys = /* @__PURE__ */ new Set();
-  const reportedTickProblems = /* @__PURE__ */ new Set();
-  let lastTickMs = null;
-  const deliveredPrune = () => {
-    const cutoff = Date.now() - 25 * 36e5;
-    for (const key of deliveredReminderKeys) {
-      const ms = Number(key.split("|")[2]);
-      if (Number.isFinite(ms) && ms < cutoff) deliveredReminderKeys.delete(key);
-    }
-  };
-  const reminderTick = () => {
-    try {
-      deliveredPrune();
-      const due = computeDueReminders(
-        core.db,
-        Date.now(),
-        lastTickMs,
-        deliveredReminderKeys,
-        (p) => {
-          if (reportedTickProblems.has(p.seriesId)) return;
-          reportedTickProblems.add(p.seriesId);
-          console.error(formatTickProblem(p));
-        }
-      );
-      for (const fire of due) {
-        console.log(
-          // No title: logs persist on disk in release builds and travel in
-          // diagnostics; calendar content must never be written to them.
-          `[tide] reminder dispatch: key=${fire.key} missed=${fire.missed}`
-        );
-        deliverNotification(fire, (ok) => {
-          if (ok) {
-            markDelivered(deliveredReminderKeys, [fire]);
-            console.log(`[tide] reminder delivered: key=${fire.key}`);
-          } else {
-            console.warn(
-              `[tide] reminder delivery FAILED (will retry next tick): key=${fire.key}`
-            );
-          }
-        });
-      }
-    } catch (err2) {
-      console.error(
-        "[tide] reminder rebuild failed (will retry):",
-        err2 instanceof Error ? err2.message : String(err2)
-      );
-    }
-  };
-  reminderTick();
-  const reminderTimer = setInterval(() => {
-    const started = Date.now();
-    reminderTick();
-    lastTickMs = started;
-  }, 3e4);
+  const reminderRuntime = createReminderRuntime({
+    db: core.db,
+    now: Date.now,
+    deliver: deliverNotification
+  });
+  reminderRuntime.tick();
+  const tickOverride = Number(process.env.TIDE_REMINDER_TICK_MS);
+  const reminderTimer = setInterval(
+    () => reminderRuntime.tick(),
+    Number.isFinite(tickOverride) && tickOverride > 0 ? tickOverride : REMINDER_CHECK_INTERVAL_MS
+  );
   void reminderTimer;
   const schedulerRuntime = startSchedulerRuntime({
     now: () => Date.now(),

@@ -72,6 +72,8 @@ function initializeSchema(db: Database.Database): void {
     db.transaction(() => ensurePeerNamesSchemaV10(db))();
     // held_changes (hold counter): additive, idempotent repair.
     db.transaction(() => ensureHeldChangesSchema(db))();
+    // v12 local-only tables: additive, idempotent repair.
+    db.transaction(() => ensureLocalOnlyTablesV12(db))();
   } else if (row.version < SCHEMA_VERSION) {
     // Forward migrations (run oldest-first, inside one transaction).
     const tx = db.transaction(() => {
@@ -219,10 +221,32 @@ function initializeSchema(db: Database.Database): void {
         // v11: held_changes (hold counter for the waiting notice): additive.
         ensureHeldChangesSchema(db);
       }
+      if (row!.version < 12) {
+        // v12: local-only tables delivered_reminders + peer_last_sync (DC-07 C.1): additive.
+        ensureLocalOnlyTablesV12(db);
+      }
       db.prepare("UPDATE schema_version SET version = ?").run(SCHEMA_VERSION);
     });
     tx();
   }
+}
+
+/** DC-07 C.1-C.3 local-only tables (same DDL as schema.ts): additive, idempotent. */
+function ensureLocalOnlyTablesV12(db: Database.Database): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS delivered_reminders (
+    schedule_key    TEXT PRIMARY KEY,
+    event_id        TEXT NOT NULL,
+    ends_at_ms      INTEGER NOT NULL,
+    delivered_at_ms INTEGER NOT NULL)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS peer_last_sync (
+    device_id  TEXT PRIMARY KEY,
+    at_ms      INTEGER NOT NULL,
+    pull_state TEXT NOT NULL CHECK (pull_state IN ('complete','incomplete','failed')),
+    needed     INTEGER,
+    received   INTEGER,
+    reason     TEXT,
+    message    TEXT,
+    peer_state TEXT NOT NULL CHECK (peer_state IN ('complete','may_not_have_all','unknown')))`);
 }
 
 /** held_changes (hold counter for the "waiting" notice): additive, idempotent. */

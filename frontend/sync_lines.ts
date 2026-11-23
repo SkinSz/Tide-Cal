@@ -60,6 +60,8 @@ export function manualSyncLine(deviceName: string, entry: ManualSyncEntry): stri
     const err = entry.error ?? "unknown reason";
     // The shell's own "no address yet" text is already a full sentence about what to do.
     if (err.startsWith("No address known for ")) return err;
+    // DC-13 A.6: an outage ends the sync with exactly this sentence, never "sync failed".
+    if (err === "Background service not responding") return err;
     return names(err, deviceName) ? `Sync failed: ${err}` : `${deviceName}: sync failed: ${err}`;
   }
   const outcome = (entry.result as { outcome?: PullOutcomeRow } | undefined)?.outcome;

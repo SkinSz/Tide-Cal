@@ -32,9 +32,12 @@
 
 mod logfile;
 mod sidecar;
+mod supervisor;
 // Step A (TD-113) test wiring only: compiled just with --features supervision_tests.
 #[cfg(all(test, feature = "supervision_tests"))]
 mod supervisor_tests;
+#[cfg(all(test, feature = "supervision_tests"))]
+mod supervisor_listener_tests;
 mod mdns_service;
 // DC-24 §6 (2026-10-11): Windows firewall ruleset check/create. Windows-only
 // module (cfg(windows) inside); check_rules() runs at startup, create_rules()
@@ -130,7 +133,7 @@ impl EventInput {
 /// Managed sidecar handle (None when the sidecar could not be spawned).
 /// Mutex<Option<_>> so Quit can TAKE the handle and Drop it (clean stdin-EOF
 /// shutdown) before app.exit().
-struct SidecarState(Mutex<Option<Arc<sidecar::Sidecar>>>);
+struct SidecarState(Mutex<Option<Arc<supervisor::Supervisor>>>);
 
 /// Whether a sync session (manual trigger) is currently in flight. Drives
 /// the "Sync now" disabled state (DC-19 §4.2) and the SYNCING tooltip.
@@ -145,6 +148,94 @@ impl SyncFlight {
             .map(|_| ())
             .map_err(|_| "sync already in flight".to_string())
     }
+}
+
+/// Per-device entry of a manual Sync now (DC-13 A.6). An outage of the background service reads
+/// exactly "Background service not responding" - never a "sync failed" style sentence.
+fn device_sync_result(device_id: &str, name: &str, r: Result<serde_json::Value, String>) -> serde_json::Value {
+    match r {
+        Ok(v) => json!({ "device_id": device_id, "name": name, "ok": true, "result": v }),
+        Err(e) if e == supervisor::NOT_RESPONDING => {
+            json!({ "device_id": device_id, "name": name, "ok": false, "error": supervisor::NOT_RESPONDING })
+        }
+        Err(e) => json!({ "device_id": device_id, "name": name, "ok": false, "error": plain_sync_error(&e, name) }),
+    }
+}
+
+/// One result per paired device for a Sync now that met a service outage (DC-13 A.6).
+fn sync_outage_results(peers: &[(String, String)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        peers
+            .iter()
+            .map(|(id, name)| device_sync_result(id, name, Err(supervisor::NOT_RESPONDING.to_string())))
+            .collect(),
+    )
+}
+
+/// (device_id, label) of every trusted paired device, read straight from the database file; used
+/// only while the service cannot answer. Label as the service shows it: nickname, else the name
+/// the device announced, else "Device <short id>".
+fn paired_devices_from_db(db_path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut st) = conn.prepare(
+        "SELECT device_id, display_name, announced_name FROM peers WHERE status = 'trusted' ORDER BY paired_at",
+    ) else {
+        return Vec::new();
+    };
+    let rows = st.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+    });
+    let Ok(rows) = rows else { return Vec::new() };
+    rows.filter_map(|r| r.ok())
+        .map(|(id, nick, announced)| {
+            let label = if !nick.is_empty() {
+                nick
+            } else if let Some(a) = announced.filter(|a| !a.is_empty()) {
+                a
+            } else {
+                format!("Device {}", id.chars().take(8).collect::<String>())
+            };
+            (id, label)
+        })
+        .collect()
+}
+
+/// Path of the domain database (same derivation as setup).
+fn app_db_path(app: &AppHandle) -> std::path::PathBuf {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|d| d.parent().map(|p| p.join(profile_id())))
+        .unwrap_or_default();
+    dir.join("tide-domain.db")
+}
+
+/// Releases the Sync now gate on every exit path, including a panic.
+struct FlightRelease<'a>(&'a SyncFlight);
+impl Drop for FlightRelease<'_> {
+    fn drop(&mut self) {
+        self.0 .0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Take the Sync now gate and hand back the guard that releases it on drop.
+fn take_flight(gate: &SyncFlight) -> Result<FlightRelease<'_>, String> {
+    gate.try_begin()?;
+    Ok(FlightRelease(gate))
+}
+
+/// Run `body` while holding the Sync now gate (DC-13 A.6). Err when a pass is already in flight.
+/// (Used by the tests; production takes the gate with take_flight and hands it to the worker.)
+#[cfg_attr(not(test), allow(dead_code))]
+fn run_under_flight<T>(gate: &SyncFlight, body: impl FnOnce() -> T) -> Result<T, String> {
+    let _release = take_flight(gate)?;
+    Ok(body())
 }
 
 /// What a manual "Sync now" says for a paired device that has no address yet.
@@ -390,18 +481,20 @@ fn load_settings_pub() -> TideSettings {
         .clamped()
 }
 
-fn persist_settings(app: &tauri::AppHandle, s: &TideSettings) -> Result<(), String> {
-    save_settings_file(&config_path(app)?, s)
-}
-
 /// DC-28 V4: the Options window Save-all and the Devices dialog Rename both
 /// write config.toml. One lock serializes the two read-modify-write cycles,
 /// and Save-all carries "device_name" over from the file, so neither writer
 /// clobbers the other's key.
+#[cfg(test)]
 fn save_settings_file(path: &std::path::Path, s: &TideSettings) -> Result<(), String> {
     let _guard = CONFIG_WRITE_LOCK
         .lock()
         .map_err(|_| "config lock poisoned".to_string())?;
+    save_settings_file_locked(path, s)
+}
+
+/// The write itself; the caller holds CONFIG_WRITE_LOCK (the lock is not re-entrant).
+fn save_settings_file_locked(path: &std::path::Path, s: &TideSettings) -> Result<(), String> {
     let existing = std::fs::read_to_string(path).ok();
     let text = settings_text_keeping_device_name(existing.as_deref(), s)?;
     write_config_atomic(path, &text)
@@ -517,7 +610,7 @@ fn os_family_suggestion() -> &'static str {
 
 /// Push a raw own name to the sidecar (its §4.8 validator) and return the
 /// normalized value it now holds; None = no name. Invalid -> Err(sentence).
-fn sidecar_set_device_name(sc: &sidecar::Sidecar, raw: Option<&str>) -> Result<Option<String>, String> {
+fn sidecar_set_device_name(sc: &supervisor::Supervisor, raw: Option<&str>) -> Result<Option<String>, String> {
     let v = proxy(sc, "set_device_name", json!({ "name": raw.unwrap_or("") }))?;
     Ok(v["device_name"].as_str().map(str::to_string))
 }
@@ -525,7 +618,7 @@ fn sidecar_set_device_name(sc: &sidecar::Sidecar, raw: Option<&str>) -> Result<O
 /// Startup / re-sync: hand the SAVED own name to the sidecar so pairing can
 /// send it (P3). An invalid hand-edited value is ignored (not sent, not
 /// shown); the log line never carries the text.
-fn push_saved_device_name(app: &tauri::AppHandle, sc: &sidecar::Sidecar) -> Option<String> {
+fn push_saved_device_name(app: &tauri::AppHandle, sc: &supervisor::Supervisor) -> Option<String> {
     // Same lock as the writers: never push a value a concurrent Rename is
     // replacing (the sidecar would end up holding the old one).
     let _guard = CONFIG_WRITE_LOCK.lock().ok()?;
@@ -607,6 +700,45 @@ fn get_settings(app: tauri::AppHandle) -> Result<TideSettings, String> {
 /// read per decision pass through the scheduler's updateSettings; S4 is
 /// next-start per DC-20 §7.2). The sidecar is notified so its scheduler
 /// runtime re-reads immediately (live-apply for S1-S3).
+/// The live-apply payload of the scheduler settings (S1-S3) and the attention-notice switch.
+fn settings_args(s: &TideSettings) -> serde_json::Value {
+    json!({
+        "sync_debounce_seconds": s.sync_debounce_seconds,
+        "sweep_interval_minutes": s.sweep_interval_minutes,
+        "max_concurrent_sessions": s.max_concurrent_sessions,
+        "notify_attention": s.general_notify_attention,
+    })
+}
+
+/// Push the CURRENT saved settings to a (re)started service: at launch and after every automatic
+/// restart (review r1 MINOR-1).
+fn push_current_settings(app: &AppHandle, sc: &supervisor::Supervisor) {
+    // Same lock as set_settings: load and send are one step, never interleaved with a save.
+    let _guard = CONFIG_WRITE_LOCK.lock().ok();
+    let args = settings_args(&load_settings(app).clamped());
+    if let Err(e) = sc.notify_settings(args) {
+        log::warn!("settings push to the background service failed: {e}");
+    }
+}
+
+/// Start-up command of the background service: the same for the first start and every restart.
+fn service_command(
+    node: &str,
+    path: &std::path::Path,
+    db_path: &std::path::Path,
+    data_dir: &std::path::Path,
+    notify_attention: bool,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(node);
+    cmd.env("TIDE_DB_PATH", db_path);
+    // Dev-profile isolation (2026-09-07): TIDE_DATA_DIR explicit so the identity key lives inside
+    // the profile's data dir.
+    cmd.env("TIDE_DATA_DIR", data_dir);
+    cmd.env("TIDE_NOTIFY_ATTENTION", if notify_attention { "1" } else { "0" });
+    cmd.arg(path);
+    cmd
+}
+
 #[tauri::command]
 async fn set_settings(
     app: tauri::AppHandle,
@@ -614,23 +746,26 @@ async fn set_settings(
     settings: TideSettings,
 ) -> Result<TideSettings, String> {
     let clamped = settings.clamped();
-    persist_settings(&app, &clamped)?;
-    // Live-apply (DC-20 §7.1): notify the sidecar so its scheduler runtime
-    // updateSettings() runs immediately (S1-S3). S4 is next-start (§7.2).
-    if let Ok(handle) = sidecar_handle(&sc) {
-        let args = json!({
-            "sync_debounce_seconds": clamped.sync_debounce_seconds,
-            "sweep_interval_minutes": clamped.sweep_interval_minutes,
-            "max_concurrent_sessions": clamped.max_concurrent_sessions,
-            "notify_attention": clamped.general_notify_attention,
-        });
-        let h = handle.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            if let Err(e) = h.notify_settings(args) {
+    // Save and send happen under CONFIG_WRITE_LOCK (as push_saved_device_name does), so a restart
+    // replay can never push an older value over a newer save. The lock is taken once here and the
+    // write below does not take it again. The sidecar call never waits on this lock.
+    let handle = sidecar_handle(&sc).ok();
+    let (app2, c2) = (app.clone(), clamped.clone());
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let _guard = CONFIG_WRITE_LOCK
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        save_settings_file_locked(&config_path(&app2)?, &c2)?;
+        // Live-apply (DC-20 §7.1): S1-S3 now; S4 is next-start (§7.2).
+        if let Some(h) = handle {
+            if let Err(e) = h.notify_settings(settings_args(&c2)) {
                 log::warn!("settings live-apply notify failed: {e}");
             }
-        });
-    }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("join settings task: {e}"))??;
     Ok(clamped)
 }
 
@@ -639,7 +774,7 @@ async fn set_settings(
 // ---------------------------------------------------------------------------
 
 fn proxy(
-    sc: &sidecar::Sidecar,
+    sc: &supervisor::Supervisor,
     op: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -654,7 +789,7 @@ fn proxy(
 /// used only where the call is already order-independent or inside a
 /// spawn_blocking worker).
 fn spawn_blocking_sidecar_call(
-    sc: &Arc<sidecar::Sidecar>,
+    sc: &Arc<supervisor::Supervisor>,
     op: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -1009,7 +1144,7 @@ async fn sync_op(
 // scope note travels with the implementation: mdns_browse/pairing ops get
 // the same gate when they gain a reachable AppHandle seam.
 
-fn sidecar_handle(sc: &SidecarState) -> Result<Arc<sidecar::Sidecar>, String> {
+fn sidecar_handle(sc: &SidecarState) -> Result<Arc<supervisor::Supervisor>, String> {
     sc.0
         .lock()
         .map_err(|_| "sidecar state lock poisoned".to_string())?
@@ -1167,11 +1302,12 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
         sidecar_handle(&state)?
     };
     let flight = app.state::<SyncFlight>();
-    flight.try_begin()?;
+    // The gate is held by this guard until the background pass takes it over (forget below); every
+    // early return AND a panic before that point (firewall check, device_info) release it.
+    let flight_guard = take_flight(&flight)?;
     let start = |ok: bool, msg: &str| -> Result<serde_json::Value, String> {
         if !ok {
-            flight.0.store(false, Ordering::SeqCst);
-            return Err(msg.to_string());
+            return Err(msg.to_string()); // flight_guard releases the gate on return
         }
         set_sync_enabled(app, false);
         let _ = app.emit("tide://sync-state", false);
@@ -1198,6 +1334,13 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
         });
     let peers = match peers {
         Ok(p) => p,
+        Err(e) if e == supervisor::NOT_RESPONDING => {
+            // DC-13 A.6: the service is down or restarting; every paired device reads the sentence.
+            // The paired devices come from the database file (the service cannot be asked).
+            let down = sync_outage_results(&paired_devices_from_db(&app_db_path(app)));
+            let _ = app.emit("tide://sync-results", &down);
+            return start(false, supervisor::NOT_RESPONDING);
+        }
         Err(e) => return start(false, &format!("device_info failed: {e}")),
     };
     if peers.is_empty() {
@@ -1234,11 +1377,19 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
     // keep load and log output predictable; resolution runs on the worker,
     // never on the tray/menu thread.
     let app2 = app.clone();
+    // The worker owns the gate from here: it stores false after the pass (even if the pass panics,
+    // the join error is handled and the store still runs).
+    std::mem::forget(flight_guard);
     tauri::async_runtime::spawn(async move {
         let result = tauri::async_runtime::spawn_blocking(move || {
             let mut results: Vec<serde_json::Value> = Vec::new();
             let resolved = match resolve_sync_endpoints(&sc) {
                 Ok(r) => r,
+                Err(e) if e == supervisor::NOT_RESPONDING => {
+                    // The service died after device_info: still one outage line per device.
+                    log::warn!("manual sync_now: background service not responding");
+                    return sync_outage_results(&peers);
+                }
                 Err(e) => {
                     log::warn!("manual sync_now: sync_endpoints failed: {e}");
                     Vec::new()
@@ -1274,23 +1425,16 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
                     .find(|(id, _)| id == device_id)
                     .map(|(_, n)| n.clone())
                     .unwrap_or_else(|| device_id.clone());
-                match sc
+                let r = sc
                     .call_until_answered("sync_now", json!({ "device_id": device_id }))
                     .map_err(|e| {
-                        log::warn!("sidecar sync_now failed: {e}");
-                        e
-                    })
-                {
-                    Ok(v) => {
-                        log::info!("manual sync_now {device_id} finished: {v}");
-                        results.push(json!({ "device_id": device_id, "name": name, "ok": true, "result": v }));
-                    }
-                    Err(e) => {
                         log::warn!("manual sync_now {device_id} failed: {e}");
-                        let plain = plain_sync_error(&e, &name);
-                        results.push(json!({ "device_id": device_id, "name": name, "ok": false, "error": plain }));
-                    }
+                        e
+                    });
+                if let Ok(v) = &r {
+                    log::info!("manual sync_now {device_id} finished: {v}");
                 }
+                results.push(device_sync_result(device_id, &name, r));
             }
             serde_json::to_value(results).unwrap_or(serde_json::Value::Null)
         })
@@ -1313,7 +1457,7 @@ fn trigger_sync_now(app: &AppHandle) -> Result<serde_json::Value, String> {
 /// sync_endpoints -> [(device_id, ["host:port", ...])] for every paired
 /// device; the list is empty for a device with no address yet.
 fn resolve_sync_endpoints(
-    sc: &sidecar::Sidecar,
+    sc: &supervisor::Supervisor,
 ) -> Result<Vec<(String, Vec<String>)>, String> {
     proxy(sc, "sync_endpoints", json!({}))
         .and_then(|v| {
@@ -1355,6 +1499,74 @@ async fn quit_tide(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// After a restart the service is announced again only when it listens on another port than the
+/// one last registered.
+fn mdns_reregister_needed(registered: u16, reported: u16) -> bool {
+    reported != 0 && reported != registered
+}
+
+/// (instance name, port, TXT records) out of a device_info answer; None without port/instance.
+#[cfg_attr(not(feature = "mdns"), allow(dead_code))]
+fn mdns_registration_from_info(
+    info: &serde_json::Value,
+) -> Option<(String, u16, std::collections::HashMap<String, String>)> {
+    let port = info["listening_port"].as_u64().unwrap_or(0) as u16;
+    let instance = info["instance_name"].as_str().unwrap_or("").to_string();
+    if port == 0 || instance.is_empty() {
+        return None;
+    }
+    let mut txt = std::collections::HashMap::new();
+    if let Some(obj) = info["txt"].as_object() {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                txt.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    Some((instance, port, txt))
+}
+
+/// A freshly started service binds its sync listener only when device_info runs. Returns the info.
+fn bring_listener_back(sc: &supervisor::Supervisor) -> Result<serde_json::Value, String> {
+    proxy(sc, "device_info", json!({}))
+}
+
+/// Port the mDNS service was last registered with (0 = never); a restart that lands on another
+/// port re-registers.
+#[cfg(feature = "mdns")]
+static REGISTERED_MDNS_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// DC-21 §6.3 / DC-28: hand a restarted service the saved own name and the current browse snapshot.
+fn replay_after_restart(app: &AppHandle) {
+    let Some(state) = app.try_state::<SidecarState>() else { return };
+    let Ok(sc) = sidecar_handle(&state) else { return };
+    // A fresh service binds its sync listener only when device_info runs (ensureListener), so ask
+    // for it now: peers can connect again at once. If the port changed, announce the new one.
+    match bring_listener_back(&sc) {
+        Ok(info) => {
+            let port = info["listening_port"].as_u64().unwrap_or(0) as u16;
+            #[cfg(feature = "mdns")]
+            if mdns_reregister_needed(REGISTERED_MDNS_PORT.load(Ordering::SeqCst), port) {
+                if let Some((instance, port, txt)) = mdns_registration_from_info(&info) {
+                    let host_label = tide_discovery::host_label_for(&instance);
+                    match mdns_register_shared(app, &instance, port, &txt, &host_label) {
+                        Ok(()) => REGISTERED_MDNS_PORT.store(port, Ordering::SeqCst),
+                        Err(e) => log::warn!("mdns re-registration after restart failed: {e}"),
+                    }
+                }
+            }
+            #[cfg(not(feature = "mdns"))]
+            let _ = port;
+        }
+        Err(e) => log::warn!("device_info after restart failed: {e}"),
+    }
+    let _ = push_saved_device_name(app, &sc);
+    push_current_settings(app, &sc);
+    if let Some(svc) = app.try_state::<mdns_service::BrowseService>() {
+        svc.push_snapshot(Arc::new(mdns_service::PingSink { sc: Arc::clone(&sc) }));
+    }
+}
+
 /// DC-19 §4.4 Quit: close window, drop the sidecar handle (stdin-EOF clean
 /// shutdown — sidecar.rs Drop waits for exit, kill only as last resort),
 /// then exit. No confirmation dialog.
@@ -1365,7 +1577,8 @@ fn quit_app(app: &AppHandle) {
     if let Some(state) = app.try_state::<SidecarState>() {
         if let Ok(mut guard) = state.0.lock() {
             if let Some(sc) = guard.take() {
-                // Dropping the last Arc runs Sidecar::drop → stdin EOF.
+                // Stop supervising, then stdin EOF (clean shutdown, DC-19 §4.4).
+                sc.shutdown();
                 drop(sc);
             }
         }
@@ -1680,25 +1893,20 @@ pub fn run() {
                     // Windows; system node stays the Linux/dev path.
                     let node = resolve_node_command(app.handle());
                     log::info!("sidecar node runtime: {node}");
-                    let mut cmd = std::process::Command::new(&node);
-                    cmd.env("TIDE_DB_PATH", &db_path);
-                    // Dev-profile isolation (2026-09-07): set TIDE_DATA_DIR
-                    // explicitly so the sidecar's identity bootstrap
-                    // (loadOrCreateIdentity, sidecar_server.ts) uses THIS dir
-                    // rather than inferring it from the DB path — the device
-                    // identity key then lives inside the profile's data dir
-                    // and a dev instance is a genuinely separate device.
-                    cmd.env("TIDE_DATA_DIR", &data_dir);
-                    // Owner 2026-11-23: conflict / sync-error desktop
-                    // notifications on/off (Options > General).
-                    cmd.env(
-                        "TIDE_NOTIFY_ATTENTION",
-                        // load_settings(handle): the same config file the Options
-                        // window writes (app_config_dir, %APPDATA% on Windows);
-                        // load_settings_pub() only knows the Linux XDG path.
-                        if load_settings(app.handle()).general_notify_attention { "1" } else { "0" },
-                    );
-                    cmd.arg(&path);
+                    // DC-13 A.4: the SAME start-up for the first start and every automatic restart.
+                    // Owner 2026-11-23: conflict / sync-error desktop notifications on/off
+                    // (Options > General); load_settings(handle) reads the file the Options
+                    // window writes (app_config_dir, %APPDATA% on Windows).
+                    // The value is read at EVERY start, so a restart uses the current setting.
+                    let spawn: Arc<dyn Fn() -> std::process::Command + Send + Sync> = {
+                        let (node, db_path, data_dir, path) =
+                            (node.clone(), db_path.clone(), data_dir.clone(), path.clone());
+                        let settings_app = app.handle().clone();
+                        Arc::new(move || {
+                            let notify = load_settings(&settings_app).general_notify_attention;
+                            service_command(&node, &path, &db_path, &data_dir, notify)
+                        })
+                    };
                     // DC-26 §3.2: forward sidecar data notices to the
                     // window. Unknown kinds: debug log, ignored. emit() only
                     // queues, so the reader thread never blocks here.
@@ -1722,7 +1930,32 @@ pub fn run() {
                             other => log::debug!("sidecar notice ignored: {other:?}"),
                         }
                     });
-                    match sidecar::Sidecar::spawn_with_notices(cmd, notices) {
+                    // DC-13 A.5: what the window is told; DC-21 §6.3: a restarted service gets
+                    // the saved device name and the browse snapshot again.
+                    let events_app = app.handle().clone();
+                    let events: Arc<dyn Fn(supervisor::SupervisorEvent) + Send + Sync> =
+                        Arc::new(move |ev| match ev {
+                            supervisor::SupervisorEvent::Restarted { count } => {
+                                let _ = events_app.emit("tide://service-restarted", json!({ "count": count }));
+                                let app3 = events_app.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("tide-service-replay".into())
+                                    .spawn(move || replay_after_restart(&app3));
+                            }
+                            supervisor::SupervisorEvent::RestartsExhausted => {
+                                let _ = events_app.emit("tide://service-exhausted", json!({}));
+                            }
+                        });
+                    let cfg = supervisor::SupervisorConfig {
+                        spawn,
+                        log_dir: log_dir(app.handle()).unwrap_or_else(|| data_dir.clone()),
+                        ping_interval: std::time::Duration::from_secs(10),
+                        freeze_threshold: std::time::Duration::from_secs(30),
+                        terminate_grace: std::time::Duration::from_secs(5),
+                        max_restarts: 3,
+                        restart_window: std::time::Duration::from_secs(600),
+                    };
+                    match supervisor::Supervisor::start(cfg, notices, events) {
                         Ok(sc) => {
                             match sc.ping() {
                                 Ok(_) => log::info!(
@@ -1742,7 +1975,7 @@ pub fn run() {
                             // recorded observation as an mdns_event push.
                             // BrowseService is managed earlier in setup (F1).
                             {
-                                let sc_arc = Arc::new(sc);
+                                let sc_arc = sc;
                                 let svc = app.state::<mdns_service::BrowseService>();
                                 svc.push_snapshot(Arc::new(mdns_service::PingSink { sc: Arc::clone(&sc_arc) }));
                                 app.manage(SidecarState(Mutex::new(Some(Arc::clone(&sc_arc)))));
@@ -1754,6 +1987,7 @@ pub fn run() {
                                     let sc2 = Arc::clone(&sc_arc);
                                     let _ = tauri::async_runtime::spawn_blocking(move || {
                                         let _ = push_saved_device_name(&app2, &sc2);
+                                        push_current_settings(&app2, &sc2);
                                     });
                                 }
 
@@ -1798,6 +2032,8 @@ pub fn run() {
                                     ) {
                                         log::warn!("mdns service registration failed: {e} (browsing still active; peers must have a last-known endpoint to reach us)");
                                     } else {
+                                        #[cfg(feature = "mdns")]
+                                        REGISTERED_MDNS_PORT.store(port, Ordering::SeqCst);
                                         log::info!("mdns service registered: {instance} on port {port}");
                                     }
                                 }
@@ -1844,7 +2080,7 @@ pub fn run() {
             #[cfg(feature = "mdns")]
             {
                 struct SidecarEventSink {
-                    sc: Arc<sidecar::Sidecar>,
+                    sc: Arc<supervisor::Supervisor>,
                 }
                 impl mdns_service::EventSink for SidecarEventSink {
                     fn push_event(&self, event: mdns_service::MdnsEvent) {
@@ -2309,5 +2545,138 @@ mod dc28_device_name_config_tests {
         let src = include_str!("lib.rs");
         assert!(src.contains(".call_until_answered(\"sync_now\""));
         assert!(!src.contains("proxy(&sc, \"sync_now\""));
+    }
+}
+
+#[cfg(test)]
+mod stepa_review_fix_tests {
+    use super::*;
+
+    /// MINOR-1: the start-up command carries the CURRENT notice switch each time it is built.
+    #[test]
+    fn service_command_uses_the_notify_attention_value_it_is_given() {
+        let env_of = |on: bool| {
+            let c = service_command("node", std::path::Path::new("s.mjs"), std::path::Path::new("d.db"), std::path::Path::new("dir"), on);
+            c.get_envs()
+                .find(|(k, _)| *k == "TIDE_NOTIFY_ATTENTION")
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env_of(true).as_deref(), Some("1"));
+        assert_eq!(env_of(false).as_deref(), Some("0"));
+    }
+
+    /// MINOR-1: what launch and replay push is exactly the saved scheduler settings plus the switch.
+    #[test]
+    fn settings_args_carry_s1_to_s3_and_the_attention_switch() {
+        let mut s = TideSettings::default();
+        s.sync_debounce_seconds = 7.0;
+        s.sweep_interval_minutes = 9.0;
+        s.max_concurrent_sessions = 2.0;
+        s.general_notify_attention = false;
+        let a = settings_args(&s.clamped());
+        assert_eq!(a["sync_debounce_seconds"], 7.0);
+        assert_eq!(a["sweep_interval_minutes"], 9.0);
+        assert_eq!(a["max_concurrent_sessions"], 2.0);
+        assert_eq!(a["notify_attention"], false);
+        let replay = fn_body("fn replay_after_restart");
+        assert!(replay.contains("push_current_settings(app, &sc)"), "replay pushes settings");
+        assert!(replay.contains("bring_listener_back(&sc)"), "replay brings the listener back");
+        assert!(replay.contains("push_saved_device_name(app, &sc)"), "replay pushes the device name");
+        assert!(code_only(include_str!("lib.rs")).contains("push_current_settings(&app2, &sc2)"), "launch pushes settings");
+        assert!(fn_body("fn push_current_settings").contains("CONFIG_WRITE_LOCK"), "load+send under the config lock");
+    }
+
+    /// Source with comment-only lines removed, so a commented-out call cannot satisfy a guard.
+    fn code_only(src: &str) -> String {
+        src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Body of the named function in lib.rs (comment lines removed), up to its closing brace.
+    fn fn_body(sig: &str) -> String {
+        let code = code_only(include_str!("lib.rs"));
+        let start = code.find(&format!("\n{sig}")).expect(sig);
+        let rest = &code[start + 1..];
+        rest[..rest.find("\n}\n").expect("end of fn")].to_string()
+    }
+
+    /// MINOR-B (review r2): the gate guard releases on a panic after it was taken, and the hand-over
+    /// keeps it held; trigger_sync_now really uses both.
+    #[test]
+    fn sync_gate_guard_releases_on_panic_and_handover_keeps_it_held() {
+        let gate = SyncFlight(AtomicBool::new(false));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = take_flight(&gate).unwrap();
+            panic!("firewall check blew up");
+        }));
+        assert!(r.is_err());
+        assert!(!gate.0.load(Ordering::SeqCst), "released by the guard on panic");
+        let g = take_flight(&gate).unwrap();
+        assert!(take_flight(&gate).is_err(), "second press refused while held");
+        std::mem::forget(g); // the worker owns the gate
+        assert!(gate.0.load(Ordering::SeqCst), "still held after the hand-over");
+        let body = fn_body("fn trigger_sync_now");
+        assert!(body.contains("take_flight(&flight)?"), "trigger_sync_now takes the gate through the guard");
+        assert!(body.contains("std::mem::forget(flight_guard)"), "and hands it to the worker");
+        assert!(!body.contains("flight.try_begin()"), "no unguarded take");
+    }
+
+    /// MINOR-2: an outage gives every paired device exactly the sentence.
+    #[test]
+    fn outage_results_name_every_device_with_the_bare_sentence() {
+        let r = sync_outage_results(&[("d1".into(), "Anna's laptop".into()), ("d2".into(), "Device d2".into())]);
+        let a = r.as_array().unwrap();
+        assert_eq!(a.len(), 2);
+        for (i, id) in ["d1", "d2"].iter().enumerate() {
+            assert_eq!(a[i]["device_id"], *id);
+            assert_eq!(a[i]["ok"], false);
+            assert_eq!(a[i]["error"], "Background service not responding");
+        }
+    }
+
+    /// MINOR-2: with the service down the paired devices are read from the database file.
+    #[test]
+    fn paired_devices_are_read_from_the_database_while_the_service_is_down() {
+        let dir = std::env::temp_dir().join(format!("tide-relA-peers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.db");
+        {
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE peers (device_id TEXT PRIMARY KEY, public_key BLOB, display_name TEXT NOT NULL, paired_at INTEGER, status TEXT, announced_name TEXT);
+                 INSERT INTO peers VALUES ('aaaaaaaa11','k','Nick',1,'trusted','Announced');
+                 INSERT INTO peers VALUES ('bbbbbbbb22','k','',2,'trusted','Announced');
+                 INSERT INTO peers VALUES ('cccccccc33','k','',3,'trusted',NULL);
+                 INSERT INTO peers VALUES ('dddddddd44','k','Gone',4,'revoked',NULL);",
+            )
+            .unwrap();
+        }
+        let got = paired_devices_from_db(&p);
+        assert_eq!(
+            got,
+            vec![
+                ("aaaaaaaa11".to_string(), "Nick".to_string()),
+                ("bbbbbbbb22".to_string(), "Announced".to_string()),
+                ("cccccccc33".to_string(), "Device cccccccc".to_string()),
+            ]
+        );
+        assert!(paired_devices_from_db(&dir.join("missing.db")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bring_listener_back re-registration decision and payload (the mDNS daemon itself needs a
+    /// network and is not started here).
+    #[test]
+    fn mdns_reregistration_decision_and_payload() {
+        assert!(!mdns_reregister_needed(47471, 47471), "same port: no re-registration");
+        assert!(mdns_reregister_needed(47471, 47472), "new port: re-register");
+        assert!(mdns_reregister_needed(0, 47471), "never registered: register");
+        assert!(!mdns_reregister_needed(47471, 0), "no port reported: nothing to announce");
+        let info = serde_json::json!({ "listening_port": 47472, "instance_name": "tide-abc", "txt": { "v": "1", "n": 5 } });
+        let (inst, port, txt) = mdns_registration_from_info(&info).unwrap();
+        assert_eq!((inst.as_str(), port), ("tide-abc", 47472));
+        assert_eq!(txt.get("v").map(String::as_str), Some("1"));
+        assert!(!txt.contains_key("n"), "non-string TXT values are skipped as at launch");
+        assert!(mdns_registration_from_info(&serde_json::json!({ "listening_port": 0, "instance_name": "x" })).is_none());
+        assert!(mdns_registration_from_info(&serde_json::json!({ "listening_port": 1, "instance_name": "" })).is_none());
     }
 }

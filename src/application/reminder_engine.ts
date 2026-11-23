@@ -73,6 +73,8 @@ export interface ScheduledFire {
   fire_at_ms: number;
   /** True when this is a missed-while-not-running surface (D1). */
   missed: boolean;
+  /** End of the appointment occurrence (epoch ms); the delivered ledger removes the key then. */
+  event_end_ms?: number;
 }
 
 /**
@@ -99,6 +101,11 @@ export function rebuildSchedule(
    * a delayed/overrun tick never mislabels a live-fire as missed.
    */
   lastTickMs?: number | null,
+  /**
+   * DC-22 B.3: when given, replaces the lastTickMs test: a fire is MISSED exactly when its fire
+   * time is earlier than this cutoff, the later of (service start) and (now - 30 s).
+   */
+  onTimeFromMs?: number,
 ): ScheduledFire[] {
   const out: ScheduledFire[] = [];
   const byEntity = new Map(events.map((e) => [e.entity_id, e]));
@@ -134,18 +141,18 @@ export function rebuildSchedule(
       // §5.4 edge: all-day event created for TODAY, day-before moment
       // already passed → fires immediately as missed (D1).
       if (fireAt > nowMs) {
-        out.push(makeFire(rem, ev, fireAt, false));
+        out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 86_400_000)));
       } else {
         // Missed unless the event itself has already ended (D1 discard rule).
         const endMs = endMsFor(startMs + 86_400_000);
-        if (endMs > nowMs) out.push(makeFire(rem, ev, fireAt, true));
+        if (endMs > nowMs) out.push(makeFire(rem, ev, fireAt, onTimeFromMs !== undefined ? fireAt < onTimeFromMs : true, endMs));
       }
       continue;
     }
 
     fireAt = startMs - rem.minutes_before * 60_000;
     if (fireAt > nowMs) {
-      out.push(makeFire(rem, ev, fireAt, false));
+      out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 3_600_000)));
       continue;
     }
     // Missed path (D1): fire_at passed while not running. Show-on-launch
@@ -165,8 +172,9 @@ export function rebuildSchedule(
     if (rem.updated_hlc_ms != null && rem.updated_hlc_ms > fireAt) continue;
     const endMs = endMsFor(startMs + 3_600_000);
     if (endMs > nowMs) {
-      const onTime = lastTickMs != null && lastTickMs < fireAt;
-      out.push(makeFire(rem, ev, fireAt, !onTime));
+      const onTime =
+        onTimeFromMs !== undefined ? fireAt >= onTimeFromMs : lastTickMs != null && lastTickMs < fireAt;
+      out.push(makeFire(rem, ev, fireAt, !onTime, endMs));
     }
   }
   return out.sort((a, b) => a.fire_at_ms - b.fire_at_ms);
@@ -177,6 +185,7 @@ function makeFire(
   ev: EventRow,
   fireAtMs: number,
   missed: boolean,
+  eventEndMs: number,
 ): ScheduledFire {
   return {
     key: `${rem.member_id}|${rem.entity_id}|${fireAtMs}`,
@@ -190,6 +199,7 @@ function makeFire(
       : ev.start_wall.replace("T", " "),
     fire_at_ms: fireAtMs,
     missed,
+    event_end_ms: eventEndMs,
   };
 }
 

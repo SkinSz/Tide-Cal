@@ -14,10 +14,10 @@
 //   the frontend degrades to its localStorage fallback.
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +32,9 @@ const MAX_LOGGED_LINE_BYTES: usize = 2048;
 /// Raw stdout lines logged on protocol errors may carry calendar payloads;
 /// keep only a short prefix for diagnosis.
 const MAX_LOGGED_STDOUT_BYTES: usize = 200;
+
+/// How many of the service's last stderr lines are kept for a crash record (DC-13 A.3).
+pub const STDERR_TAIL_LINES: usize = 200;
 
 type PendingTx = Sender<Result<Value, String>>;
 
@@ -53,6 +56,10 @@ pub struct Sidecar {
     inner: Mutex<Inner>,
     pending: Arc<Mutex<HashMap<u64, PendingTx>>>,
     child: Mutex<Child>,
+    /// Last STDERR_TAIL_LINES stderr lines (crash record, DC-13 A.3).
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    /// Set when the stderr pipe reached EOF (the process is gone).
+    stderr_done: Arc<AtomicBool>,
 }
 
 impl Sidecar {
@@ -89,10 +96,16 @@ impl Sidecar {
             .ok_or_else(|| "sidecar: no stdout".to_string())?;
         // Drain stderr into the app log. Previously piped but never read:
         // a full pipe would block the sidecar, and its diagnostics were lost.
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_done = Arc::new(AtomicBool::new(false));
         if let Some(stderr) = child.stderr.take() {
+            let (tail, done) = (Arc::clone(&stderr_tail), Arc::clone(&stderr_done));
             std::thread::Builder::new()
                 .name("tide-sidecar-stderr".into())
-                .spawn(move || drain_stderr(stderr))
+                .spawn(move || {
+                    drain_stderr(stderr, &tail);
+                    done.store(true, Ordering::SeqCst);
+                })
                 .map_err(|e| format!("spawn stderr thread: {e}"))?;
         }
 
@@ -110,7 +123,60 @@ impl Sidecar {
             inner: Mutex::new(Inner { stdin: Some(stdin) }),
             pending,
             child: Mutex::new(child),
+            stderr_tail,
+            stderr_done,
         })
+    }
+
+    /// OS process id of the service.
+    pub fn pid(&self) -> u32 {
+        self.child.lock().unwrap().id()
+    }
+
+    /// Some(description) once the process has exited (reaps it), None while it runs.
+    pub fn exit_description(&self) -> Option<String> {
+        match self.child.lock().unwrap().try_wait() {
+            Ok(Some(status)) => Some(format!("exited with {status}")),
+            Ok(None) => None,
+            Err(e) => Some(format!("exited (status unknown: {e})")),
+        }
+    }
+
+    /// DC-13 A.2: stop a frozen service. Terminate, wait up to `grace`, then kill; always reaps.
+    pub fn stop(&self, grace: Duration) {
+        #[cfg(unix)]
+        {
+            let c = self.child.lock().unwrap();
+            let pid = c.id();
+            // Alive and not yet reaped (we hold the lock), so the pid is still ours.
+            let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.lock().unwrap().kill();
+        }
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            if !matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut c = self.child.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    /// The last stderr lines; waits briefly for the pipe to reach EOF so the final lines are in.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        let end = std::time::Instant::now() + Duration::from_millis(500);
+        while !self.stderr_done.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.stderr_tail.lock().map(|t| t.iter().cloned().collect()).unwrap_or_default()
     }
 
     /// Send one request line and await the correlated response.
@@ -163,6 +229,7 @@ impl Sidecar {
         }
     }
 
+    #[cfg(test)]
     pub fn ping(&self) -> Result<Value, String> {
         self.call("ping", json!({}))
     }
@@ -201,24 +268,17 @@ impl Sidecar {
         .to_string();
         writeln!(stdin, "{line}").and_then(|_| stdin.flush()).map_err(|e| format!("sidecar write: {e}"))
     }
-
-    /// True while the child process is still running (no exit reported).
-    /// Used by the DC-21 mdns browse sink (feature-gated consumers only).
-    #[cfg_attr(not(feature = "mdns"), allow(dead_code))]
-    pub fn is_alive(&self) -> bool {
-        matches!(self.child.lock().unwrap().try_wait(), Ok(None))
-    }
-
-    /// DC-20 §7.1 live-apply: push new scheduler settings to the sidecar.
-    /// Fire-and-forget from the caller's perspective (errors logged there);
-    /// the sidecar's update_settings op applies them to its scheduler runtime.
-    pub fn notify_settings(&self, settings: Value) -> Result<(), String> {
-        self.call("update_settings", settings).map(|_| ())
-    }
 }
 
 impl Drop for Sidecar {
     fn drop(&mut self) {
+        self.shutdown_clean();
+    }
+}
+
+impl Sidecar {
+    /// Clean shutdown (idempotent); also callable while other Arc clones are alive.
+    pub fn shutdown_clean(&self) {
         // DC-19 §4.4 clean shutdown: close stdin (EOF) so the sidecar runs
         // its own closeListener + exit path — NOT kill(). Fall back to kill
         // only if the child ignores EOF for SHUTDOWN_GRACE.
@@ -301,13 +361,19 @@ fn read_loop(
 /// Forward each stderr line to the log (target "sidecar"). Lines longer
 /// than MAX_LOGGED_LINE_BYTES keep their head; the rest of that line is
 /// discarded and counted, so memory and log volume stay bounded.
-fn drain_stderr(stderr: ChildStderr) {
+fn drain_stderr(stderr: ChildStderr, tail: &Mutex<VecDeque<String>>) {
     let mut reader = BufReader::new(stderr);
     while let Some((head, dropped)) = read_bounded_line(&mut reader, MAX_LOGGED_LINE_BYTES) {
         let text = String::from_utf8_lossy(&head);
         let line = text.trim_end();
         if line.is_empty() && dropped == 0 {
             continue;
+        }
+        if let Ok(mut t) = tail.lock() {
+            if t.len() >= STDERR_TAIL_LINES {
+                t.pop_front();
+            }
+            t.push_back(line.to_string());
         }
         if dropped > 0 {
             log::info!(target: "sidecar", "{line}… [clipped {dropped} bytes]");

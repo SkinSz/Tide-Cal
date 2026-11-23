@@ -2,7 +2,7 @@
 // One source of truth for table creation. Encryption-at-rest is applied at
 // connection level (SQLCipher key pragma) by the caller, not here.
 
-export const SCHEMA_VERSION = 11; // v2: TD-001 skipped_seqs; v3: TD-005 quarantine lifecycle (resolved_at_hlc, resolved_reason); v4: TD-006/DC-16 hard_blocks + peer_invalid_tally; v5: TD-005 quarantine_prune_stats (retention-cap bookkeeping); v6: Pkg1 entity_versions (durable per-entity version vectors, compaction-proof snapshots); v7: DC-21 peers.last_endpoint_host/port/seen (non-authoritative last-known endpoints); v8: GATE-2026-09-22 all-day end_date repair (exclusive-ms -> inclusive date, DC-07 'inclusive' semantics restored; no DDL change, data-only); v9: DC-27 revocation_records.revoked_after_seq (DC-05 Appendix A cutoff) + revocation_acks (DC-07 Appendix X.1 persisted ACK store); v10: DC-28 peers.announced_name (the name a peer announced at pairing; display_name becomes the local nickname, "" = none); v11: held_changes (hold counter for the "waiting on a change" notice)
+export const SCHEMA_VERSION = 12; // v2: TD-001 skipped_seqs; v3: TD-005 quarantine lifecycle (resolved_at_hlc, resolved_reason); v4: TD-006/DC-16 hard_blocks + peer_invalid_tally; v5: TD-005 quarantine_prune_stats (retention-cap bookkeeping); v6: Pkg1 entity_versions (durable per-entity version vectors, compaction-proof snapshots); v7: DC-21 peers.last_endpoint_host/port/seen (non-authoritative last-known endpoints); v8: GATE-2026-09-22 all-day end_date repair (exclusive-ms -> inclusive date, DC-07 'inclusive' semantics restored; no DDL change, data-only); v9: DC-27 revocation_records.revoked_after_seq (DC-05 Appendix A cutoff) + revocation_acks (DC-07 Appendix X.1 persisted ACK store); v10: DC-28 peers.announced_name (the name a peer announced at pairing; display_name becomes the local nickname, "" = none); v11: held_changes (hold counter for the "waiting on a change" notice); v12: LOCAL-ONLY tables delivered_reminders + peer_last_sync (DC-07 C.1-C.3)
 
 export const DDL = `
 CREATE TABLE calendars (
@@ -260,6 +260,29 @@ CREATE TABLE held_changes (
     sessions_held      INTEGER NOT NULL CHECK (sessions_held > 0),
     first_held_at      INTEGER NOT NULL,
     PRIMARY KEY (producer_device_id, local_seq)
+);
+
+-- LOCAL-ONLY TABLES (DC-07 C.1): describe this device only. Never part of a change record, never
+-- sent, exported or included in a full-state copy.
+-- Reminders whose delivery was confirmed (DC-22 B.1): one row per OCCURRENCE; removed once the
+-- occurrence has ended or its appointment is deleted.
+CREATE TABLE delivered_reminders (
+    schedule_key    TEXT PRIMARY KEY,
+    event_id        TEXT NOT NULL,
+    ends_at_ms      INTEGER NOT NULL,
+    delivered_at_ms INTEGER NOT NULL
+);
+
+-- Last sync outcome per paired device (TD-117), so the device line is right after a restart.
+CREATE TABLE peer_last_sync (
+    device_id  TEXT PRIMARY KEY,
+    at_ms      INTEGER NOT NULL,
+    pull_state TEXT NOT NULL CHECK (pull_state IN ('complete','incomplete','failed')),
+    needed     INTEGER,
+    received   INTEGER,
+    reason     TEXT,
+    message    TEXT,
+    peer_state TEXT NOT NULL CHECK (peer_state IN ('complete','may_not_have_all','unknown'))
 );
 
 -- TD-006 / DC-16 §2.4 Tier 2: DURABLE hard block (NOT self-clearing).

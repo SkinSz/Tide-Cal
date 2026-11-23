@@ -66,8 +66,7 @@ import {
   makeSessionOpener,
 } from "../../application/scheduler_runtime.ts";
 import { replayReminderHistory } from "../reminder_replay.ts";
-import { markDelivered } from "../../application/reminder_engine.ts";
-import { computeDueReminders, formatTickProblem } from "../../application/reminder_tick.ts";
+import { createReminderRuntime, REMINDER_CHECK_INTERVAL_MS } from "../../application/reminder_runtime.ts";
 import { deliverMessage, deliverNotification } from "../../application/notification_delivery.ts";
 import { AttentionNotifier } from "../../application/attention_notifier.ts";
 // Smoke-test fix (2026-09-03): reminders on series events fired against the
@@ -321,6 +320,31 @@ export class SyncManager {
       loadOrCreateIdentity(
         dataDir ?? core.dbPath.replace(/[/\\][^/\\]+$/, "") ?? ".",
       );
+    this.loadLastSync();
+  }
+
+  /** TD-117 (DC-07 C.3): the stored last outcome per device, read once at start-up. */
+  private loadLastSync(): void {
+    const rows = this.core.db
+      .prepare("SELECT device_id, at_ms, pull_state, needed, received, reason, message, peer_state FROM peer_last_sync")
+      .all() as Array<{
+      device_id: string; at_ms: number; pull_state: "complete" | "incomplete" | "failed";
+      needed: number | null; received: number | null; reason: SyncOutcome["reason"] | null;
+      message: string | null; peer_state: LastSync["peer"];
+    }>;
+    for (const r of rows) {
+      const pull: LastSync["pull"] =
+        r.pull_state === "failed"
+          ? { state: "failed", message: r.message ?? "" }
+          : {
+              state: r.pull_state,
+              needed: r.needed ?? 0,
+              received: r.received ?? 0,
+              ...(r.reason != null ? { reason: r.reason } : {}),
+              ...(r.message != null ? { message: r.message } : {}),
+            };
+      this.lastSync.set(r.device_id, { at_ms: r.at_ms, pull, peer: r.peer_state });
+    }
   }
 
   get deviceId(): string {
@@ -538,7 +562,27 @@ export class SyncManager {
     const rawText = failure instanceof Error ? failure.message : String(failure ?? "the sync did not run");
     const peer: LastSync["peer"] =
       stats?.outcome === undefined ? "unknown" : (stats.peerReceived ?? "may_not_have_all");
-    this.lastSync.set(peerId, { at_ms: Date.now(), pull, peer });
+    const entry: LastSync = { at_ms: Date.now(), pull, peer };
+    this.lastSync.set(peerId, entry);
+    try {
+      // DC-07 C.3: written at the same moment as the in-memory outcome; one row per device.
+      this.core.db
+        .prepare(
+          `INSERT OR REPLACE INTO peer_last_sync
+             (device_id, at_ms, pull_state, needed, received, reason, message, peer_state)
+           VALUES (?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          peerId, entry.at_ms, pull.state,
+          pull.state === "failed" ? null : pull.needed,
+          pull.state === "failed" ? null : pull.received,
+          pull.state === "failed" ? null : (pull.reason ?? null),
+          pull.message ?? null,
+          peer,
+        );
+    } catch (err) {
+      console.error("[tide] last sync outcome not stored:", err instanceof Error ? err.name : "error");
+    }
     // Logs carry the short id only (DC-28 TR-8: no device name in a log line).
     const text =
       pull.state === "failed"
@@ -803,6 +847,13 @@ export class SyncManager {
   private afterPeerRevoked(deviceId: string): void {
     this.misbehavior.forget(deviceId); // Tier-1 state dropped (DC-27 §4.3, DC-16 §2.4)
     this.refusedBy.delete(deviceId);
+    // DC-07 C.3: the stored last outcome goes with the pairing.
+    this.lastSync.delete(deviceId);
+    try {
+      this.core.db.prepare("DELETE FROM peer_last_sync WHERE device_id = ?").run(deviceId);
+    } catch {
+      /* best effort: the row is local-only and the device is no longer listed */
+    }
     for (const s of this.liveSessions.get(deviceId) ?? []) {
       try {
         s.done();
@@ -2098,89 +2149,22 @@ function main(): void {
   // delivery via the OS desktop notification service (D7), Tier-1 degraded
   // failures (§7.1/D11). Delivery is an EPHEMERAL LOCAL SIDE EFFECT (D9) —
   // nothing here ever enters the changelog.
-  const deliveredReminderKeys = new Set<string>();
-  const reportedTickProblems = new Set<string>();
-  // D1 on-time decision context (owner question 2026-09-04): epoch ms of the
-  // previous tick, null until the second tick runs. rebuildSchedule uses it
-  // to distinguish "fire moment passed while we were ticking" (on-time) from
-  // "passed while down/suspended" (missed) — exact under arbitrary tick
-  // delay, no grace constant. setInterval hands its callback no args, so the
-  // timestamp is captured here before each tick runs.
-  let lastTickMs: number | null = null;
-  // pkg10 F5: bound the delivered set — prune keys older than 25h (no live
-  // reminder key can predate that: future keys aren't in the set until
-  // fired, and a fired key more than a day old can only re-derive if the
-  // clock jumps BACKWARD more than a day, which D12's rebuild policy treats
-  // as a fresh missed-surface anyway).
-  const deliveredPrune = (): void => {
-    const cutoff = Date.now() - 25 * 3_600_000;
-    for (const key of deliveredReminderKeys) {
-      const ms = Number(key.split("|")[2]);
-      if (Number.isFinite(ms) && ms < cutoff) deliveredReminderKeys.delete(key);
-    }
-  };
-  const reminderTick = (): void => {
-    try {
-      // The per-tick schedule logic lives in application/reminder_tick.ts
-      // (shared with the tests); dispatch and logging stay here.
-      deliveredPrune();
-      const due = computeDueReminders(
-        core.db,
-        Date.now(),
-        lastTickMs,
-        deliveredReminderKeys,
-        (p) => {
-          // Once per series per process (the tick runs every 30 s); ids only.
-          if (reportedTickProblems.has(p.seriesId)) return;
-          reportedTickProblems.add(p.seriesId);
-          console.error(formatTickProblem(p));
-        },
-      );
-      for (const fire of due) {
-        // pkg10 F1: mark delivered ONLY on confirmed dispatch. A failed
-        // delivery stays unmarked → §7.1 retry on the next rebuild tick.
-        // Deleg_25c67eca recommendation: log every delivery outcome with the
-        // schedule key — success AND failure. The eager-fire bug above was
-        // undiagnosable for a day because delivery was fire-and-forget
-        // silent; one observability line per dispatch makes the pipeline
-        // auditable from the dev log alone.
-        console.log(
-          // No title: logs persist on disk in release builds and travel in
-          // diagnostics; calendar content must never be written to them.
-          `[tide] reminder dispatch: key=${fire.key} missed=${fire.missed}`,
-        );
-        deliverNotification(fire, (ok) => {
-          if (ok) {
-            markDelivered(deliveredReminderKeys, [fire]);
-            console.log(`[tide] reminder delivered: key=${fire.key}`);
-          } else {
-            console.warn(
-              `[tide] reminder delivery FAILED (will retry next tick): key=${fire.key}`,
-            );
-          }
-        });
-      }
-    } catch (err) {
-      // §7.4/D11: rebuild error logs, keeps previous state, retries next tick.
-      console.error(
-        "[tide] reminder rebuild failed (will retry):",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  };
-  // §3.2: initial rebuild immediately at start (missed policy D1 applies —
-  // lastTickMs is null here, so anything already past its moment is by
-  // definition "passed while not running" unless configured late).
-  reminderTick();
-  const reminderTimer = setInterval(() => {
-    const started = Date.now();
-    reminderTick();
-    // Record THIS tick's start as the next tick's "previous tick" context.
-    // (Started, not ended: a tick that overruns past a fire moment still
-    // proves the engine was alive at that moment — the on-time test wants
-    // the last moment we KNOW we were ticking, and tick start is exactly it.)
-    lastTickMs = started;
-  }, 30_000);
+  // DC-22 B (TD-080): the runtime lives in application/reminder_runtime.ts (shared with the tests);
+  // the delivered-once guard is the local table delivered_reminders, so it survives a restart.
+  // TIDE_REMINDER_TICK_MS overrides ONLY the check interval (test seam); the label rule keeps its
+  // fixed 30 s window.
+  const reminderRuntime = createReminderRuntime({
+    db: core.db,
+    now: Date.now,
+    deliver: deliverNotification,
+  });
+  // §3.2: initial check immediately at start.
+  reminderRuntime.tick();
+  const tickOverride = Number(process.env.TIDE_REMINDER_TICK_MS);
+  const reminderTimer = setInterval(
+    () => reminderRuntime.tick(),
+    Number.isFinite(tickOverride) && tickOverride > 0 ? tickOverride : REMINDER_CHECK_INTERVAL_MS,
+  );
   void reminderTimer; // cleared implicitly at process exit
 
   const schedulerRuntime = startSchedulerRuntime({

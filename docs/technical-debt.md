@@ -113,7 +113,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-077 | When one (device, seq) exists with two contents, the first copy to arrive is stored | OPEN | TD-079 |
 | TD-078 | Revalidation allow-list matches invalid-record reasons by text prefix | OPEN | - |
 | TD-079 | A device restored from an older backup reuses sequence numbers (silent divergence) | OPEN | TD-077 |
-| TD-080 | Reminders can fire twice after a restart; two labels wrong | OPEN | - |
+| TD-080 | Reminders can fire twice after a restart; two labels wrong | FIXED | - |
 | TD-081 | All-day reminders never fire | OPEN | - |
 | TD-082 | Fresh worktree has no dist/sidecar.mjs; one test depends on another having built it | OPEN | - |
 | TD-083 | Applying a full-state snapshot deletes events but not their reminders | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052 |
@@ -146,11 +146,11 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-110 | Test suite inventory: levels, stand-ins, duplicates, transport coverage | OPEN | TD-109 |
 | TD-111 | Windows dials a paired device at an unreachable IPv6 link-local address first; sync fails silently | FIXED | TD-105 |
 | TD-112 | Reminder notification text should read "<event> starts in <time>" | OPEN | - |
-| TD-113 | The app window does not notice when its sidecar dies | OPEN | TD-105 |
+| TD-113 | The app window does not notice when its sidecar dies | FIXED | TD-105 |
 | TD-114 | Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded | OPEN | TD-082 |
 | TD-115 | After a peer restarts, an older network answer can win over the newer one for up to 2 minutes | OPEN | TD-111 |
 | TD-116 | A connection attempt that hits its time limit is not cancelled; its socket stays open | OPEN | TD-111 |
-| TD-117 | The last-sync line per device is kept in memory only; after a restart it reads "No sync yet" | OPEN | TD-064 |
+| TD-117 | The last-sync line per device is kept in memory only; after a restart it reads "No sync yet" | FIXED | TD-064 |
 | TD-118 | A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device | NEEDS DECISION | TD-064 |
 | TD-119 | A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording | OPEN | TD-064 |
 | TD-120 | Small batch after TD-064: each Sync now gets the result of its own sync; Sync now and the device line agree; two wording nits | OPEN | TD-064, TD-117 |
@@ -891,7 +891,7 @@ Count per status:
 - **ID:** TD-080
 - **Title:** The list of reminders already delivered lives in memory only. After a restart (or the sidecar being restarted) a reminder that already fired, whose event has not ended yet, fires again, labelled "missed". Two labels are also wrong: a reminder whose time falls in the first 30 seconds after the app started is labelled "missed" although the app was running (the first interval check still has no previous check), and a reminder whose time passed while the timer was paused is delivered late but labelled "on time". Nothing is skipped in any of these cases while the event has not ended. Reproduction: run the alarm check with a simulated clock, once with the fire time inside the first 30 seconds after start, once with a gap in the checks that spans the fire time, and once with a restart after the reminder fired.
 - **Priority:** 3/10 — LOW (duplicate or mislabelled notification; nothing lost)
-- **Status:** OPEN. Fix direction: persist the delivered keys (or the last check time) locally.
+- **Status:** FIXED (2026-11-23, branch fix/reliability-a, DC-22 amendment). Delivered reminders are stored per occurrence in the local table delivered_reminders (schema 12) and removed when the occurrence ends or the appointment is deleted; a reminder is labelled "missed" exactly when its fire time is before max(service start, now - 30 s), so one due during an automatic restart is labelled missed (accepted). PROVEN with real backend processes by tests/reliability_a_reminders.test.ts (R1-R6) and the supervisor test T5 (restart during a running appointment does not repeat the reminder). Check on the running app pending. Earlier status: OPEN. Fix direction: persist the delivered keys (or the last check time) locally.
 
 ## TD-081 — All-day reminders never fire
 - **ID:** TD-081
@@ -1096,7 +1096,7 @@ Count per status:
 - **ID:** TD-113
 - **Title:** When the sidecar process exits (observed: SIGSEGV on 2026-11-20), the app window keeps running without a backend: no sync, no reminders, no log line from the shell and no message to the user. The listener on the sync port is gone, so other devices cannot reach this one either. Required: detect the exit, log it, tell the user plainly, and restart the sidecar (or offer to). Since TD-111 the shell waits for the sidecar's final answer to a manual sync (the sidecar owns the timeouts). Any future watchdog must report "backend not responding", never "sync failed", and must stop the sidecar's work.
 - **Priority:** 7/10 — HIGH (silent loss of sync and reminders until the user restarts the app)
-- **Status:** OPEN (OBSERVED: app process alive, sidecar process gone, last log line 26 s before the crash)
+- **Status:** FIXED (2026-11-23, branch fix/reliability-a, DC-13 supervision amendment). The shell supervises the background service: an exit is noticed within 2 s; a service whose ping is unanswered for 30 s is stopped (terminate, kill after 5 s) and reaped before a new one starts; at most 3 automatic restarts in 10 minutes, then a persistent notice; one crash record per death (newest 50 kept, no calendar content); a pending Sync now reports exactly "Background service not responding" and the sync lock is released, also on a panic; after a restart the sync listener, device name, settings and network announcement are restored; Quit during a restart starts nothing. Measured longest main-loop block in the 6,000-change sync test: 134-144 ms (freeze threshold 30 s). PROVEN with real processes by src-tauri/src/supervisor_tests.rs (T1-T6, T3b) and supervisor_listener_tests.rs; the restart routine as a whole and the window notices are checked by reading and unit tests only. Not tested: re-binding the sync port on Windows right after a restart. Check on the running app pending. Earlier status: OPEN (OBSERVED: app process alive, sidecar process gone, last log line 26 s before the crash)
 
 ## TD-114 — Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded
 - **ID:** TD-114
@@ -1121,7 +1121,7 @@ Count per status:
 - **ID:** TD-117
 - **Title:** The per-device sync outcome ("Last sync 14:02: complete", progress, reason) is held in the running sidecar only. After an app restart every device reads "No sync yet" until its next sync. Required: store the last outcome per device on disk (needs a schema change and migration).
 - **Priority:** 3/10 — LOW (honest but forgetful after a restart)
-- **Status:** OPEN
+- **Status:** FIXED (2026-11-23, branch fix/reliability-a, DC-07 amendment). The last outcome per device is stored in the local table peer_last_sync (schema 12), written together with the in-memory outcome, read at start and deleted on unpair. PROVEN with real backend processes by tests/reliability_a_local_tables.test.ts (L1). Check on the running app pending. Earlier status: OPEN
 
 ## TD-118 — A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device
 - **ID:** TD-118

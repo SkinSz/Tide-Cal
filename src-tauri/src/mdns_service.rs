@@ -53,7 +53,7 @@ pub type MdnsAdapterImpl = crate::tide_discovery::TideMdns;
 /// can be pushed to a freshly (re)started sidecar. push_event routes to the
 /// sidecar's mdns_event notification path.
 pub struct PingSink {
-    pub sc: Arc<crate::sidecar::Sidecar>,
+    pub sc: Arc<crate::supervisor::Supervisor>,
 }
 
 impl EventSink for PingSink {

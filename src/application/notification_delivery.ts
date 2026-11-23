@@ -21,6 +21,7 @@
 // leaves the schedule key unmarked → §7.1 retry on next rebuild.
 
 import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import { renderNotification, type ScheduledFire } from "./reminder_engine.ts";
 
 /** Delivery strategies that failed this session; skipped thereafter. */
@@ -199,6 +200,18 @@ export function deliverMessage(
   opts: { urgent?: boolean } = {},
 ): void {
   const urgent = opts.urgent === true;
+  // Test seam (SEAMS S-N): with TIDE_NOTIFY_FILE set, deliveries are appended to that file and no
+  // desktop tool is run.
+  const notifyFile = process.env.TIDE_NOTIFY_FILE;
+  if (notifyFile !== undefined && notifyFile !== "") {
+    try {
+      appendFileSync(notifyFile, `${summary}\t${body}\n`);
+      onResult(true);
+    } catch {
+      onResult(false);
+    }
+    return;
+  }
   let settled = false;
   const settle = (ok: boolean): void => {
     if (!settled) {
@@ -235,7 +248,7 @@ export function deliverMessage(
     }
     // Telemetry (TD-022/deleg_25c67eca): one line per dispatch naming the
     // strategy being attempted — the pipeline stays auditable from the log.
-    console.log(`[tide] notify via ${strategy}`);
+    console.error(`[tide] notify via ${strategy}`);
     try {
       // DC-24 §4.5: the Windows strategy runs powershell.exe (the spawn
       // executable), not a bare command name; other strategies spawn

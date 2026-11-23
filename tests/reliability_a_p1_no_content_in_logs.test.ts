@@ -9,7 +9,7 @@
 // TIDE_NOTIFY_FILE (seam, see SEAMS.md) redirects deliveries to a file once implemented.
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import Database from "better-sqlite3";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -200,11 +200,14 @@ describe("P1: no calendar content in the backend's error output (real processes)
     await startAgain(a);
     // the initial reminder check runs at start; wait for its dispatch line
     const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline && !a.stderr.slice(reminderMark).some((l) => l.includes("reminder delivery FAILED")) && !stdoutText.some((l) => l.includes("reminder dispatch"))) {
+    while (Date.now() < deadline && !a.stderr.slice(reminderMark).some((l) => l.includes("reminder delivered: key=")) && !stdoutText.some((l) => l.includes("reminder dispatch"))) {
       await new Promise((res) => setTimeout(res, 200));
     }
     await new Promise((res) => setTimeout(res, 1500));
-    expect(a.stderr.slice(reminderMark).some((l) => l.includes("reminder delivery FAILED")), "precondition: the reminder path really ran (delivery failed: no notification service)").toBe(true);
+    expect(a.stderr.slice(reminderMark).some((l) => l.includes("reminder delivered: key=")), "precondition: the reminder path really ran (delivered via the TIDE_NOTIFY_FILE seam)").toBe(true);
+    // the notify file is the delivery channel (not a log): content there is expected, so it is NOT part of the leak checks
+    const notifyPath = join(scratch, "notifications.log");
+    expect(existsSync(notifyPath) && readFileSync(notifyPath, "utf8").trim().length > 0, "precondition: the seam wrote a line to the notify file").toBe(true);
 
     expect(stdoutText.some((l) => l.includes("reminder dispatch")) || a.stderr.some((l) => l.includes("reminder dispatch")), "precondition: the reminder dispatch line appeared (on stderr or stdout)").toBe(true);
     const everythingOut = stdoutText.join("\n");

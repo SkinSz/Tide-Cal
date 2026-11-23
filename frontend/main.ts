@@ -67,6 +67,37 @@ if ("__TAURI_INTERNALS__" in globalThis) {
     .catch((err) => console.warn("[tide] event listen unavailable:", err));
 }
 
+// DC-13 A.5: what the window says when the background service was restarted, or keeps stopping.
+{
+  const box = document.getElementById("service-notice");
+  const text = document.getElementById("service-notice-text");
+  const dismiss = document.getElementById("service-notice-dismiss");
+  const show = (msg: string, dismissible: boolean): void => {
+    if (!box || !text) return;
+    text.textContent = msg;
+    if (dismiss) dismiss.hidden = !dismissible;
+    box.hidden = false;
+  };
+  dismiss?.addEventListener("click", () => {
+    if (box) box.hidden = true;
+  });
+  if ("__TAURI_INTERNALS__" in globalThis) {
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => {
+        void listen("tide://service-restarted", () =>
+          show("Tide's background service stopped and was restarted.", true),
+        );
+        void listen("tide://service-exhausted", () =>
+          show(
+            "Tide's background service keeps stopping. Please restart Tide. Sync and reminders are not working until then.",
+            false,
+          ),
+        );
+      })
+      .catch((err) => console.warn("[tide] service notice listen unavailable:", err));
+  }
+}
+
 // DC-26: redraw the current view after a sync changed local data. The
 // conflicts badge re-reads itself after every render (tide:rendered).
 initDataRefresh(() => render(), isDragging);

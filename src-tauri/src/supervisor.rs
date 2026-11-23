@@ -1,0 +1,327 @@
+// Supervision of the background service (DC-13 amendment A.1-A.6, TD-113).
+//
+// The shell owns ONE Supervisor; it owns the current service process (`Sidecar`). A monitor
+// thread notices death (process exit, within ~100 ms of the next poll) and freezing (a ping
+// unanswered for `freeze_threshold`), stops a frozen process (terminate, kill after
+// `terminate_grace`, reap), writes a crash record, and only then starts a new process through
+// `cfg.spawn` (never two at once). At most `max_restarts` automatic restarts per
+// `restart_window`; then the persistent notice and no further restart.
+//
+// While no process is current, `call` / `call_until_answered` fail at once with NOT_RESPONDING.
+// A request in flight when the process is found dead also ends with exactly NOT_RESPONDING.
+
+use crate::sidecar::{NoticeSink, Sidecar};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const NOT_RESPONDING: &str = "Background service not responding";
+/// DC-13 A.3: keep only the newest records.
+const MAX_CRASH_RECORDS: usize = 50;
+/// How often the monitor looks at the process (death is noticed within this, far below 2 s).
+const POLL: Duration = Duration::from_millis(100);
+
+pub struct SupervisorConfig {
+    pub spawn: Arc<dyn Fn() -> Command + Send + Sync>,
+    pub log_dir: PathBuf,
+    pub ping_interval: Duration,
+    pub freeze_threshold: Duration,
+    pub terminate_grace: Duration,
+    pub max_restarts: u32,
+    pub restart_window: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub enum SupervisorEvent {
+    Restarted { count: u32 },
+    RestartsExhausted,
+}
+
+struct Shared {
+    cfg: SupervisorConfig,
+    notices: NoticeSink,
+    events: Arc<dyn Fn(SupervisorEvent) + Send + Sync>,
+    current: Mutex<Option<Arc<Sidecar>>>,
+    shutdown: AtomicBool,
+}
+
+pub struct Supervisor {
+    shared: Arc<Shared>,
+}
+
+impl Supervisor {
+    pub fn start(
+        cfg: SupervisorConfig,
+        notices: NoticeSink,
+        events: Arc<dyn Fn(SupervisorEvent) + Send + Sync>,
+    ) -> Result<Arc<Supervisor>, String> {
+        let first = Sidecar::spawn_with_notices((cfg.spawn)(), Arc::clone(&notices))?;
+        let shared = Arc::new(Shared {
+            cfg,
+            notices,
+            events,
+            current: Mutex::new(Some(Arc::new(first))),
+            shutdown: AtomicBool::new(false),
+        });
+        let monitor = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("tide-supervisor".into())
+            .spawn(move || monitor_loop(monitor))
+            .map_err(|e| format!("spawn supervisor thread: {e}"))?;
+        Ok(Arc::new(Supervisor { shared }))
+    }
+
+    fn current(&self) -> Option<Arc<Sidecar>> {
+        self.shared.current.lock().unwrap().clone()
+    }
+
+    fn run(&self, op: &str, args: Value, unbounded: bool) -> Result<Value, String> {
+        let Some(sc) = self.current() else {
+            return Err(NOT_RESPONDING.to_string());
+        };
+        let r = if unbounded { sc.call_until_answered(op, args) } else { sc.call(op, args) };
+        match r {
+            Err(e) if self.went_down(&sc, &e) => Err(NOT_RESPONDING.to_string()),
+            other => other,
+        }
+    }
+
+    /// True when the service this call used is no longer the current one, has exited, or the error
+    /// is the transport's own "the process is gone" text.
+    fn went_down(&self, sc: &Arc<Sidecar>, e: &str) -> bool {
+        let still_current = self.current().map(|c| Arc::ptr_eq(&c, sc)).unwrap_or(false);
+        !still_current
+            || sc.exit_description().is_some()
+            || ["sidecar terminated", "reader died", "sidecar exited", "sidecar write", "stdin closed"]
+                .iter()
+                .any(|m| e.contains(m))
+    }
+
+    pub fn call(&self, op: &str, args: Value) -> Result<Value, String> {
+        self.run(op, args, false)
+    }
+
+    pub fn call_until_answered(&self, op: &str, args: Value) -> Result<Value, String> {
+        self.run(op, args, true)
+    }
+
+    pub fn ping(&self) -> Result<Value, String> {
+        self.call("ping", json!({}))
+    }
+
+    pub fn notify_settings(&self, settings: Value) -> Result<(), String> {
+        self.call("update_settings", settings).map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_mdns_event(
+        &self,
+        kind: &str,
+        instance_name: &str,
+        hosts: &[String],
+        port: u16,
+        observed_at: u64,
+        ttl_ms: u64,
+    ) -> Result<(), String> {
+        match self.current() {
+            Some(sc) => sc.notify_mdns_event(kind, instance_name, hosts, port, observed_at, ttl_ms),
+            None => Err(NOT_RESPONDING.to_string()),
+        }
+    }
+
+    /// True while a service process is current and running.
+    #[cfg_attr(not(feature = "mdns"), allow(dead_code))]
+    pub fn is_alive(&self) -> bool {
+        self.current().map(|sc| sc.exit_description().is_none()).unwrap_or(false)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// Pid of the current service process; None while down / restarting / exhausted.
+    pub fn pid(&self) -> Option<u32> {
+        self.current().map(|sc| sc.pid())
+    }
+
+    /// App quit: stop supervising, then the clean stdin-EOF shutdown of the service (DC-19 §4.4).
+    pub fn shutdown(&self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        let sc = self.shared.current.lock().unwrap().take();
+        if let Some(sc) = sc {
+            sc.shutdown_clean();
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn monitor_loop(sh: Arc<Shared>) {
+    let mut restarts: VecDeque<Instant> = VecDeque::new();
+    // Ping bookkeeping for the current service.
+    let mut watched: Option<Arc<Sidecar>> = None;
+    let mut last_ping_sent = Instant::now();
+    let outstanding: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None)); // send time of the unanswered ping
+    loop {
+        std::thread::sleep(POLL);
+        if sh.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(sc) = sh.current.lock().unwrap().clone() else {
+            return; // exhausted: nothing left to supervise
+        };
+        if !watched.as_ref().map(|w| Arc::ptr_eq(w, &sc)).unwrap_or(false) {
+            watched = Some(Arc::clone(&sc));
+            last_ping_sent = Instant::now();
+            *outstanding.lock().unwrap() = None;
+        }
+        let cause = if let Some(c) = sc.exit_description() {
+            Some(c)
+        } else {
+            // Liveness (A.1b): one ping at a time, sent every ping_interval, answered by the main loop.
+            let now = Instant::now();
+            let sent = *outstanding.lock().unwrap();
+            match sent {
+                Some(t) if now.duration_since(t) >= sh.cfg.freeze_threshold => {
+                    Some(format!("not responding for {} s", now.duration_since(t).as_secs()))
+                }
+                Some(_) => None,
+                None => {
+                    if now.duration_since(last_ping_sent) >= sh.cfg.ping_interval {
+                        last_ping_sent = now;
+                        *outstanding.lock().unwrap() = Some(now);
+                        let (s2, out2) = (Arc::clone(&sc), Arc::clone(&outstanding));
+                        let _ = std::thread::Builder::new().name("tide-supervisor-ping".into()).spawn(move || {
+                            if s2.call_until_answered("ping", json!({})).is_ok() {
+                                *out2.lock().unwrap() = None;
+                            }
+                        });
+                    }
+                    None
+                }
+            }
+        };
+        let Some(cause) = cause else { continue };
+        if !handle_death(&sh, sc, cause, &mut restarts) {
+            return;
+        }
+    }
+}
+
+/// One death: take the service out of use, stop it if needed, record, restart or give up.
+/// Returns false when supervision ended (exhausted or shut down).
+fn handle_death(sh: &Arc<Shared>, dead: Arc<Sidecar>, mut cause: String, restarts: &mut VecDeque<Instant>) -> bool {
+    loop {
+        // Out of use first: new and in-flight requests now answer NOT_RESPONDING.
+        {
+            let mut cur = sh.current.lock().unwrap();
+            if sh.shutdown.load(Ordering::SeqCst) {
+                return false;
+            }
+            *cur = None;
+        }
+        // A.2: stop it (no-op for an already exited process), reap, before any new start.
+        if dead.exit_description().is_none() {
+            dead.stop(sh.cfg.terminate_grace);
+        }
+        // A quit during the stop window is not a death "found" by the supervisor (DC-13 A.3): no record.
+        if sh.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = Instant::now();
+        while restarts.front().map(|t| now.duration_since(*t) > sh.cfg.restart_window).unwrap_or(false) {
+            restarts.pop_front();
+        }
+        let will_restart = (restarts.len() as u32) < sh.cfg.max_restarts;
+        write_crash_record(&sh.cfg.log_dir, &cause, &dead.stderr_tail(), restarts.len() as u32, sh.cfg.max_restarts, will_restart);
+        if !will_restart {
+            log::error!("background service stopped ({cause}); automatic restarts used up");
+            (sh.events)(SupervisorEvent::RestartsExhausted);
+            return false;
+        }
+        restarts.push_back(now);
+        log::warn!("background service stopped ({cause}); restarting");
+        // The shutdown flag is re-checked under the `current` lock right before the spawn: a quit
+        // that arrives during the stop window must not start a new service (shutdown() sets the
+        // flag, then takes this same lock, so it either is seen here or waits for the install below).
+        let spawned = {
+            let mut cur = sh.current.lock().unwrap();
+            if sh.shutdown.load(Ordering::SeqCst) {
+                return false;
+            }
+            Sidecar::spawn_with_notices((sh.cfg.spawn)(), Arc::clone(&sh.notices)).map(|fresh| {
+                *cur = Some(Arc::new(fresh));
+            })
+        };
+        match spawned {
+            Ok(_) => {
+                (sh.events)(SupervisorEvent::Restarted { count: restarts.len() as u32 });
+                return true;
+            }
+            Err(e) => {
+                // A failed start counts as a restart attempt and as a death of its own.
+                cause = format!("could not be started: {e}");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        }
+    }
+}
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn utc_stamp(secs: u64) -> (String, String) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    (
+        format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"),
+        format!("{y:04}{m:02}{d:02}T{h:02}{mi:02}{s:02}Z"),
+    )
+}
+
+/// DC-13 A.3: one record per death; contains the UTC time, the cause, the service's own last stderr
+/// lines (audited to hold no calendar content) and the restart count. Keeps the newest 50 files.
+fn write_crash_record(dir: &std::path::Path, cause: &str, stderr: &[String], restarts_so_far: u32, max: u32, will_restart: bool) {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (iso, compact) = utc_stamp(dur.as_secs());
+    let mut text = format!(
+        "Tide background service stopped\ntime (UTC): {iso}\ncause: {cause}\nautomatic restarts in the current window: {restarts_so_far} of {max} used; {}\n\nlast {} lines of the service's error output:\n",
+        if will_restart { "restarting now" } else { "no further automatic restart" },
+        stderr.len(),
+    );
+    for l in stderr {
+        text.push_str(l);
+        text.push('\n');
+    }
+    let _ = std::fs::create_dir_all(dir);
+    // Unique name even for several deaths within one second.
+    let name = format!("sidecar-crash-{compact}-{:03}.log", dur.subsec_millis());
+    if let Err(e) = std::fs::write(dir.join(&name), text) {
+        log::warn!("could not write crash record {name}: {e}");
+        return;
+    }
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_else(|_| Vec::<String>::new());
+    files.retain(|n| n.starts_with("sidecar-crash-"));
+    files.sort();
+    while files.len() > MAX_CRASH_RECORDS {
+        let oldest = files.remove(0);
+        let _ = std::fs::remove_file(dir.join(oldest));
+    }
+}
