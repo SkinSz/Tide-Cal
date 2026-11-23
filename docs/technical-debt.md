@@ -59,7 +59,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-022 | Notification delivery portability | FIXED | - |
 | TD-023 | Dev-launch taskbar icon depends on binary-stem app_id | FIXED | - |
 | TD-024 | Damaged series data from pre-fix re-anchoring bug | FIXED | - |
-| TD-025 | Sidecar SIGSEGV during pairing-code creation on Debian | OPEN | - |
+| TD-025 | Sidecar SIGSEGV during pairing-code creation on Debian | CLOSED BY DECISION | - |
 | TD-026 | All-day end_date stored exclusive, violating DC-07 | FIXED | - |
 | TD-027 | ics interchange conformance sweep candidates | OPEN | - |
 | TD-028 | UI unresponsive while the Windows firewall UAC prompt is open | CLOSED BY DECISION | - |
@@ -154,7 +154,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-118 | A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device | NEEDS DECISION | TD-064 |
 | TD-119 | A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording | OPEN | TD-064 |
 | TD-120 | Small batch after TD-064: each Sync now gets the result of its own sync; Sync now and the device line agree; two wording nits | OPEN | TD-064, TD-117 |
-| TD-121 | Dev backend crashes (SIGSEGV) under Node.js v26.7.0; decide the supported Node version on Linux | OPEN | — |
+| TD-121 | Dev backend crashes (SIGSEGV) under Node.js v26.7.0; decide the supported Node version on Linux | MERGED | TD-114 |
 
 Count per status:
 
@@ -489,7 +489,7 @@ Count per status:
 - **ID:** TD-025
 - **Title:** DEB install on stock Debian: sidecar exits with SIGSEGV when creating a pairing code
 - **Priority:** 6/10 — MEDIUM-HIGH (first external-user install broken at a core feature)
-- **Status:** RESOLVED-PENDING-VERIFICATION (2026-09-08): fix applied (better-sqlite3 12.11.1 + extra vendored deps); awaiting friend's confirmation on the rebuilt DEB.
+- **Status:** CLOSED BY DECISION (2026-11-23): dropped; the report came from a very old build (before v0.1.1). Earlier history: RESOLVED-PENDING-VERIFICATION (2026-09-08): fix applied (better-sqlite3 12.11.1 + extra vendored deps); awaiting friend's confirmation on the rebuilt DEB.
 - **CLOSING STATUS UPDATE (2026-09-23):** v0.1.1 packages built from commit ae61943
   (`Tide-0.1.1-1.x86_64.rpm` + `Tide_0.1.1_amd64.deb`, payload verified: sidecar md5
   a8357e8a… with conformRRule present, better-sqlite3 12.11.1 + bindings +
@@ -1101,6 +1101,7 @@ Count per status:
 ## TD-114 — Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded
 - **ID:** TD-114
 - **Title:** The shell's build script copies the sidecar's resources (including the native database module) into src-tauri/target/debug/ in place. Rebuilding the shell while a dev instance runs from that folder (for example a running `tauri dev` reacting to a source change, plus another build in the same checkout) overwrites a native module the running sidecar has loaded, which crashes it with SIGSEGV. Observed 2026-11-20 (timestamps: edit 02:08:30, app restart 02:08:31, sidecar start 02:08:36, module rewritten 02:08:39, crash 02:09:01); earlier sidecar crashes on 2026-11-13/14 fit the same pattern (INFERRED). Development only; installed builds are not affected. Mitigation in use: never build in the checkout a dev instance runs from; use a separate worktree.
+  2026-11-23 (absorbed TD-121): three more crashes in one evening, each while something built in the worktree the dev instance ran from: `tauri dev` rebuilding after a Rust edit, and `cargo test --lib` / `cargo check` run in the same folder (they rewrite target/debug as well). The mitigation therefore covers ANY cargo command (build, test, check) in that folder, not only a second dev build. Also recorded: 15 core dumps since 2026-09-04 (node v26.7.0, the `node` first on PATH); the crashing addresses lie in generated code, not in a named library; the system Node v22 cannot load the native module built for Node 26 (module version 147 vs 127). A real fix: copy resources to a new file and rename (atomic replace), or skip copying unchanged files. See also TD-113 (the window does not notice the dead sidecar).
 - **Priority:** 3/10 — LOW (development only)
 - **Status:** OPEN
 
@@ -1144,5 +1145,5 @@ Count per status:
 - **ID:** TD-121
 - **Title:** On the Linux development machine the backend process (`dist/sidecar.mjs`) crashes with a segmentation fault every few minutes to hours while the app keeps running without it (window open, no sync, no data). OBSERVED: 15 recorded core dumps since 2026-09-04, all of `node` v26.7.0 (the runtime first on the user's PATH), both from the main checkout and from worktrees; three on 2026-11-23 within 30 minutes. The crash stack ends in generated machine code / WebAssembly (no shared library owns the crashing addresses; the database module is ruled out) right after a stream read. HYPOTHESIS: a fault in Node v26.7.0 (code generator or WebAssembly) while running the Noise encryption module (`noise-c.wasm`) or other JIT-compiled code. Constraint found: the installed native database module is compiled for Node 26 (module version 147); the system Node v22 refuses to load it, so switching runtimes needs a rebuild of native modules. To do: (1) decide which Node version Tide supports on Linux (development and installed builds both use the `node` found on PATH); (2) rebuild native modules for it; (3) reproduce on v26 vs the chosen version with the same workload to confirm the cause; (4) consider whether the shell should restart a crashed backend instead of leaving a window without one.
 - **Priority:** 6/10 — HIGH for development and testing (the app silently stops syncing); impact on installed builds depends on the user's Node version (UNVERIFIED)
-- **Status:** OPEN
+- **Status:** MERGED into TD-114 (2026-11-23). Correction: the Node v26 hypothesis above is most likely wrong. All three crashes of 2026-11-23 (02:20, 02:27, 02:49) coincide with builds in the folder the dev instance ran from (a `tauri dev` rebuild after a Rust edit; `cargo test --lib` and `cargo check`), which is the TD-114 mechanism (INFERRED from timing). The finding that the system Node v22 cannot load the native module built for Node 26 stays valid and is recorded under TD-114.
 
