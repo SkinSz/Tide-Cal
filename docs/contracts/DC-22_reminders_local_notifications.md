@@ -323,7 +323,7 @@ spirit): a lost notification loses nothing replicated.
      - Repeated scheduling converges on exactly ONE local schedule
        per (reminder, fire time).
 
-8.2  DELIVERED-ONCE GUARD (DECIDED)
+8.2  DELIVERED-ONCE GUARD (DECIDED; SUPERSEDED 2026-11-23 by the amendment at the end of this contract)
 
      Within one sidecar session, a schedule key that has FIRED is
      marked delivered and cannot fire again even if a rebuild
@@ -449,3 +449,42 @@ D12. Clock jumps and DST: rebuild on discontinuity; bounded missed
      events in this release. Saving a whole-day event leaves any
      existing reminder unchanged and writes no reminder change. All-day
      reminders do not fire yet; see docs/technical-debt.md (TD-081).
+
+==================================================
+AMENDMENT 2026-11-23 (approved by project owner) — REMINDERS FIRE ONCE; MISSED LABELS (TD-080). Replaces §8.2 and the missed decision rule.
+==================================================
+
+B.1 Replaces §8.2 (delivered-once guard). A reminder whose delivery was confirmed (existing rule:
+    marked only after the notification service confirmed it) is recorded in the local table
+    `delivered_reminders` (DC-07 amendment C.2) with its schedule key and the end time of its
+    appointment occurrence. The key always identifies ONE occurrence: for a recurring appointment
+    it includes the occurrence (never the plain event id alone), so a delivered reminder of one
+    occurrence never suppresses the reminder of another occurrence of the same series. At start-up the service loads this table into the guard, so a reminder
+    that already fired does not fire again after a restart of the service or of the app — for as
+    long as its appointment has not ended.
+
+B.2 Removal. A record is removed once its appointment occurrence has ended (checked at every
+    schedule rebuild), and when the appointment is deleted. Nothing in this table is synced,
+    exported or included in a full-state copy.
+
+B.3 Labels (replaces the "missed" decision rule; §3.3 D1 policy unchanged otherwise). With "now" the
+    time of the check, "start" the time the service started, and 30 s the check interval of §10.6:
+    a reminder is labelled MISSED exactly when its fire time is earlier than the later of (start)
+    and (now − 30 s); otherwise it is ON TIME. Consequences:
+    - fire time after start and within the first check: ON TIME (fixes the first mislabel);
+    - fire time that passed while checks were paused (sleep, suspended timer) and is delivered more
+      than 30 s late: MISSED, with its original time (fixes the second mislabel);
+    - fire time before the service started: MISSED (D1, unchanged).
+    - ACCEPTED BEHAVIOUR: a reminder due during the seconds of an automatic restart of the service
+      (DC-13 amendment A.4) is labelled MISSED, even if it is delivered only seconds late, because
+      its fire time lies before the new service's start.
+
+B.4 Testable requirements (simulated clock is enough here; T5 in A.7 covers the real restart):
+    R1  restart after a reminder fired, appointment still running -> no second notification;
+    R2  restart after the appointment ended -> record removed, nothing fires;
+    R3  fire time 10 s after start, first check at 30 s -> ON TIME;
+    R4  checks paused from 13:58 to 14:05, fire time 14:00 -> delivered once, MISSED, shows 14:00;
+    R5  appointment deleted -> its record removed.
+    R6  recurring appointment: occurrence 1's reminder delivered -> occurrence 2's reminder still
+        fires; a restart between the two changes nothing (occurrence 1 does not fire again,
+        occurrence 2 fires once).

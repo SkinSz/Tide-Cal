@@ -413,3 +413,65 @@ TR-10 CONFIGURED INTERVALS RESPECTED: parameterized test sweeping
   implementation, bounded by TR-8.
 - Mobile scheduler substitution behind the platform interface ->
   future mobile platform contract.
+
+==================================================
+AMENDMENT 2026-11-23 (approved by project owner) — SUPERVISION OF THE BACKGROUND SERVICE (TD-113)
+==================================================
+
+A.1 What "dead" means. The shell treats the background service as dead when EITHER
+    a) its process has exited (any exit status or signal), detected within 2 s; OR
+    b) it is alive but not responding: the shell sends a liveness request ("ping") every 10 s; the background service answers it from its main loop (the same loop that handles all
+       other requests, so an answer proves that loop is running). If a ping has had no answer for
+       30 s, the service counts as frozen. The build measures the longest time the main loop is
+       blocked in the existing 6,000-change sync test and reports it; 30 s stands only if it is at
+       least 3x that time, otherwise the owner decides again (no threshold chosen just to make
+       symptoms go away).
+
+A.2 Stopping a frozen service. A frozen service is stopped (terminate, then kill after 5 s if it
+    is still there) before a new one starts, so two services never hold the same database or sync
+    port at the same time.
+
+A.3 Crash record. Every time the service is found dead, the shell writes one record file in the log
+    folder of the app data directory: time (UTC), cause ("exited with status/signal X" or "not
+    responding for N s"), the last 200 lines the service wrote to its error output, and the restart
+    count in the current window. Records are never deleted automatically except the oldest beyond
+    the newest 50. Records contain no calendar content. This is PROVEN, not asserted: the service's
+    error output was audited (46 log calls, none writes a title, description, location or raw
+    record), and test P1 runs a real service whose appointments carry unique marker words in title,
+    description and location through every logging path (create, edit, delete, sync, conflict,
+    quarantine/sync errors, reminders, import) including failure paths, and asserts that no marker
+    appears in the error output. Any future log line that leaks content fails P1.
+
+A.4 Restart. The shell restarts the service automatically with the same start-up as at launch (same
+    environment and settings; the network discovery state is replayed per DC-21 §6.3). At most 3
+    automatic restarts within 10 minutes. A further failure inside that window ends automatic
+    restarts until the app is restarted.
+
+A.5 What the user sees.
+    - After an automatic restart: a short, dismissible notice in the window: "Tide's background
+      service stopped and was restarted."
+    - When automatic restarts are used up: a notice that stays until the app restarts: "Tide's
+      background service keeps stopping. Please restart Tide." Sync and reminders are not working
+      in this state and the notice says so in plain words.
+    - While the service is down or restarting, requests from the window fail at once with
+      "Background service not responding" (no 15 s wait per request); the Sync errors badge shows
+      "?" as today.
+
+A.6 Sync now during an outage. A "Sync now" that is in flight when the service is found dead ends
+    with "Background service not responding" for every device it was waiting on — never "sync
+    failed" and never a per-device failure reason. The Sync now lock is released and the tray item
+    re-enabled, so the next Sync now can run once the service is back. A Sync now started while the
+    service is down or restarting reports the same sentence immediately.
+
+A.7 Testable requirements (proven with real processes, not in-process stand-ins):
+    T1  The service process is killed: within the detection time it is restarted, the notice
+        appears, one crash record exists, and the app works again (a calendar request succeeds).
+    T2  The service process is frozen (stopped by the operating system): it is detected within
+        ping interval + threshold, stopped, restarted; crash record cause "not responding".
+    T3  A Sync now is in flight when the service freezes: its result reads "Background service not
+        responding", the lock is released, and a second Sync now after the restart runs normally.
+    T4  4 deaths within 10 minutes: exactly 3 restarts, then the persistent notice, no 4th restart.
+    T5  (with DC-22 amendment) The service is restarted automatically while an appointment is
+        running whose reminder already fired: the reminder does not fire again.
+    T6  A frozen service is always stopped before the new one starts (no two services at once).
+    P1  No calendar content in the error output (see A.3), real service, marker words.

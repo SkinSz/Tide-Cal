@@ -695,3 +695,29 @@ X.2  DC-28 P9: peers.announced_name TEXT NULL holds the name a peer
      local user's label (nickname). Migration moves existing values
      into announced_name and clears id-prefix placeholders.
 
+==================================================
+AMENDMENT 2026-11-23 (approved by project owner) — LOCAL-ONLY TABLES, SCHEMA VERSION 12 (TD-117, TD-080)
+==================================================
+
+C.1 New heading "LOCAL-ONLY TABLES": tables that describe this device only. They are never part of a
+    change record, never sent to another device, never exported and never included in a full-state
+    copy. Schema version 12; created in the fresh schema and by the migration, with an idempotent
+    repair at the current-version branch (project convention).
+
+C.2 delivered_reminders (DC-22 B.1)
+      schedule_key  TEXT PRIMARY KEY   -- one occurrence (DC-22 B.1), never the plain event id
+      event_id      TEXT NOT NULL
+      ends_at_ms    INTEGER NOT NULL   -- end of the appointment occurrence; removal time
+      delivered_at_ms INTEGER NOT NULL
+
+C.3 peer_last_sync (TD-117): the last sync outcome per paired device, so the device line and the
+    toolbar status are right after a restart.
+      device_id   TEXT PRIMARY KEY     -- a paired device
+      at_ms       INTEGER NOT NULL
+      pull_state  TEXT NOT NULL CHECK (pull_state IN ('complete','incomplete','failed'))
+      needed      INTEGER, received INTEGER, reason TEXT, message TEXT
+      peer_state  TEXT NOT NULL CHECK (peer_state IN ('complete','may_not_have_all','unknown'))
+    Written at the same moment the in-memory outcome is set today (one row per device, replaced);
+    read at start-up; removed when the device is unpaired (DC-27).
+    Requirement L1: after an app restart the device line shows the last outcome with its original
+    time (e.g. "Last sync 14:02: complete"), and the toolbar status uses it unchanged.

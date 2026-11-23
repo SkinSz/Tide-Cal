@@ -37,6 +37,8 @@ tauri-plugin-dialog = "2.7.3"
 # (DC-21 §6.1: daemon-unavailable → last-known endpoints).
 default = ["mdns"]
 mdns = ["dep:mdns-sd"]
+# Step A (TD-113): enables the supervision tests (src/supervisor_tests.rs); test-only, never default.
+supervision_tests = []
 
 # Dev-profile: keep the historical "app" binary stem for the dev launcher
 # (Wayland app_id = binary stem; scripts/install-dev-icons.sh, TD-023).

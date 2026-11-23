@@ -32,6 +32,9 @@
 
 mod logfile;
 mod sidecar;
+// Step A (TD-113) test wiring only: compiled just with --features supervision_tests.
+#[cfg(all(test, feature = "supervision_tests"))]
+mod supervisor_tests;
 mod mdns_service;
 // DC-24 §6 (2026-10-11): Windows firewall ruleset check/create. Windows-only
 // module (cfg(windows) inside); check_rules() runs at startup, create_rules()
