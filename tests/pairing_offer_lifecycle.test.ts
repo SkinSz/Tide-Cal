@@ -24,9 +24,10 @@ function spawnSidecar(dbDir: string): ChildProcess {
   delete env.VITEST; // sidecar auto-run guard checks process.env.VITEST
   env.TIDE_DB_PATH = join(dbDir, "tide-domain.db");
   env.TIDE_DATA_DIR = join(dbDir, "data");
-  // Random port for the MAIN sync listener — this file exercises the
-  // pairing-offer listener (ephemeral), so no contention by construction.
-  env.TIDE_SYNC_PORT = String(40000 + Math.floor(Math.random() * 20000));
+  // OS-assigned port (0) for the MAIN sync listener: this file exercises the
+  // pairing-offer listener and never dials the main port, so nothing needs to
+  // know it, and no number is drawn that another process could also draw.
+  env.TIDE_SYNC_PORT = "0";
   return spawn("node", [SIDE_BUNDLE], {
     env,
     stdio: ["pipe", "pipe", "pipe"],

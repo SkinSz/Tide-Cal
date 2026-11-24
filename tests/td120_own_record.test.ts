@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { RealSidecar, announce, buildSidecar, freePort, pairDevices, removeBuild } from "./real_sidecar.ts";
+import { RealSidecar, announce, buildSidecar, REFUSED_PORT, pairDevices, removeBuild } from "./real_sidecar.ts";
 
 const TAG = "td120-label";
 let bundle = "";
@@ -17,7 +17,7 @@ afterAll(async () => {
   removeBuild(TAG);
 });
 const mk = async (name: string): Promise<RealSidecar> => {
-  const d = new RealSidecar(name, bundle, await freePort());
+  const d = new RealSidecar(name, bundle);
   live.push(d);
   d.start();
   await d.ready();
@@ -35,7 +35,7 @@ test("two devices that share a label are named one way in a failed Sync now", { 
   const info = await a.rpc("device_info");
   const label = (info.paired_peers as Array<{ device_id: string; label: string }>).find((p) => p.device_id === b.deviceId)!.label;
   expect(label, "setup: the device list tells the two devices apart").toMatch(/^Anna's phone \([0-9a-f]{8}\)$/);
-  const hole = await freePort(); // nothing listens: the dial is refused
+  const hole = REFUSED_PORT; // nothing listens: the dial is refused
   await announce(a, b, hole);
   const err = await a.rpc("sync_now", { device_id: b.deviceId }, 60_000).then(() => "", (e: Error) => e.message);
   expect(err, "the failure names the device as the device list does").toContain(`Could not connect to ${label}.`);

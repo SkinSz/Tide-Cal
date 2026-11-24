@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import * as pd from "../frontend/paired_devices.ts";
-import { RealSidecar, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, buildSidecar, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 import { addEvents } from "./completion_rule_helpers.ts";
 
 const NAME = "Anna's phone";
@@ -146,8 +146,8 @@ describe("T9 real transport -> line", () => {
   let b: RealSidecar;
   beforeAll(async () => {
     const bundle = buildSidecar("td064-lines");
-    a = new RealSidecar("lines-a", bundle, await freePort());
-    b = new RealSidecar("lines-b", bundle, await freePort());
+    a = new RealSidecar("lines-a", bundle);
+    b = new RealSidecar("lines-b", bundle);
     a.start();
     b.start();
     await a.ready();

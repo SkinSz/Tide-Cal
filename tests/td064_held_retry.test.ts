@@ -12,7 +12,7 @@
 // Baseline: with TD_HELD_BASELINE=<commit> (e.g. d7ae762) the same test runs against a real build of that
 // commit (which reports no outcome); it then asserts on stored rows only.
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { RealSidecar, buildOldSidecar, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, buildOldSidecar, buildSidecar, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 
 const BASE = process.env.TD_HELD_BASELINE;
 const TAG = "td064-held";
@@ -36,7 +36,7 @@ afterAll(async () => {
 });
 
 async function mk(name: string): Promise<RealSidecar> {
-  const d = new RealSidecar(name, bundle, await freePort());
+  const d = new RealSidecar(name, bundle);
   live.push(d);
   d.start();
   await d.ready();

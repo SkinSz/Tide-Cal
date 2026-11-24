@@ -22,7 +22,6 @@ import {
   RealSidecar,
   buildOldSidecar,
   buildSidecar,
-  freePort,
   pairDevices,
   removeBuild,
   syncWith,
@@ -50,7 +49,7 @@ const relays = new Relays();
 let bundle = "";
 
 async function mk(name: string, b = bundle): Promise<RealSidecar> {
-  const d = new RealSidecar(name, b, await freePort());
+  const d = new RealSidecar(name, b);
   live.push(d);
   d.start();
   await d.ready();
@@ -323,7 +322,7 @@ describe("T5d: a reset after CHANGES_END", () => {
 describe("T5e: two addresses, the first ends complete then resets, the second fails before its pull", () => {
   test("Sync now agrees with the device line (the newest record): never 'complete' from the older address", { timeout: 120_000 }, async () => {
     const { a, b, route } = await convergedViaRoute(mk, relays, "c5e");
-    const route2 = await relays.route(Number(a.extraEnv.TIDE_SYNC_PORT));
+    const route2 = await relays.route(a.port);
     await addEvents(a, 600, "Z");
     route.resetAfterEnd(); // the remembered address is dialed first: its pull completes, then the connection resets
     route2.resetBeforeHello(); // the announced address is dialed second: fails before any pull is decided
@@ -433,7 +432,7 @@ describe("T8: previous build vs new build (the version tag moved)", () => {
     const prevB = await mk("t8-prev-b", prev.bundle);
     await pairDevices(prevA, prevB);
     await halt(prevB);
-    const newB = new RealSidecar("t8-new-b", bundle, await freePort());
+    const newB = new RealSidecar("t8-new-b", bundle);
     live.push(newB);
     cpSync(prevB.dir, newB.dir, { recursive: true });
     newB.start();

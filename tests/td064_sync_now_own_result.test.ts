@@ -4,7 +4,7 @@
 // black hole (accepts TCP, never answers the handshake, so the dial times out).
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createServer, type Server, type Socket } from "node:net";
-import { RealSidecar, announce, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, announce, buildSidecar, listenAny, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 import { JARGON, addEvents, eventIds } from "./completion_rule_helpers.ts";
 import { manualSyncLine } from "../frontend/sync_lines.ts";
 
@@ -23,7 +23,7 @@ afterAll(async () => {
   removeBuild(TAG);
 });
 const mk = async (name: string): Promise<RealSidecar> => {
-  const d = new RealSidecar(name, bundle, await freePort());
+  const d = new RealSidecar(name, bundle);
   live.push(d);
   d.start();
   await d.ready();
@@ -34,12 +34,11 @@ test("a Sync now whose own attempts never connected does not report another sess
   const a = await mk("own-a");
   const b = await mk("own-b");
   await pairDevices(a, b);
-  await a.restart({ TIDE_SYNC_PORT: String(await freePort()) }); // B's remembered address for A is now dead
+  await a.restart({}); // B's remembered address for A is now dead
   await syncWith(a, b); // converge (A dials B)
-  const hole = await freePort();
   const srv = createServer((s) => void socks.push(s)); // accepts, never answers
   servers.push(srv);
-  await new Promise<void>((r) => srv.listen(hole, "127.0.0.1", () => r()));
+  const hole = await listenAny(srv);
   await addEvents(a, 50, "P");
   await announce(b, a, hole);
   let bSettled = false;

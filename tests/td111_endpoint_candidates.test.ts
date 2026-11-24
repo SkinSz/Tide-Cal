@@ -31,7 +31,6 @@ import { instancePrefix } from "../src/network/discovery.ts";
 import {
   RealSidecar,
   buildSidecar,
-  freePort,
   pairDevices,
   removeBuild,
 } from "./real_sidecar.ts";
@@ -49,8 +48,11 @@ afterAll(async () => {
   removeBuild(TAG);
 });
 
-async function start(name: string, port?: number): Promise<RealSidecar> {
-  const s = new RealSidecar(name, bundle, port ?? (await freePort()));
+// Ports: every sidecar binds an OS-assigned port (0) and `port` is read back after ready(); a restart({})
+// likewise gets a fresh OS port. Only the two "takes over a just-released port" spots below ask for a
+// specific port, after the previous owner has exited (and fail loudly with EADDRINUSE if lost).
+async function start(name: string): Promise<RealSidecar> {
+  const s = new RealSidecar(name, bundle);
   live.push(s);
   s.start();
   await s.ready();
@@ -80,16 +82,16 @@ async function candidatesOf(a: RealSidecar, peer: RealSidecar): Promise<Cand[]> 
 /** Same-port fixture: A paired with B; A has synced with B once at port p1. */
 async function primedPair(): Promise<{ a: RealSidecar; b: RealSidecar; p1: number; p2: number }> {
   const a = await start("td111a");
-  const p1 = await freePort();
-  const b = await start("td111b", p1);
+  const b = await start("td111b");
+  const p1 = b.port;
   await pairDevices(a, b);
   await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p1));
   const first = await a.rpc("sync_now", { device_id: b.deviceId });
   expect(first.endpoint).toEqual({ host: "127.0.0.1", port: p1 });
   // B moves to a new port: A's stored address (p1) now refuses at once.
-  let p2 = await freePort();
-  while (p2 === p1) p2 = await freePort();
-  await b.restart({ TIDE_SYNC_PORT: String(p2) });
+  await b.restart({});
+  const p2 = b.port;
+  expect(p2, "setup: B really moved").not.toBe(p1);
   await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p2));
   return { a, b, p1, p2 };
 }
@@ -197,8 +199,8 @@ describe("TD-111: manual Sync now performs the identity check (DC-21 D3)", () =>
 
   test("after an identity mismatch the attempt continues with the next candidate", async () => {
     const a = await start("td111a");
-    const p1 = await freePort();
-    const b = await start("td111b", p1);
+    const b = await start("td111b");
+    const p1 = b.port;
     const x = await start("td111x");
     await pairDevices(a, b);
     await pairDevices(a, x);
@@ -206,10 +208,10 @@ describe("TD-111: manual Sync now performs the identity check (DC-21 D3)", () =>
     await a.rpc("sync_now", { device_id: b.deviceId }); // stores B@p1
 
     // B moves away; X (a different paired device) takes over B's old port.
-    let p2 = await freePort();
-    while (p2 === p1) p2 = await freePort();
-    await b.restart({ TIDE_SYNC_PORT: String(p2) });
-    await x.restart({ TIDE_SYNC_PORT: String(p1) });
+    await b.restart({});
+    const p2 = b.port;
+    expect(p2, "setup: B really moved").not.toBe(p1);
+    await x.restart({ TIDE_SYNC_PORT: String(p1) }); // the deliberate re-use: B has exited, p1 is released
     await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p2));
 
     const r = await a.rpc("sync_now", { device_id: b.deviceId });
@@ -258,23 +260,23 @@ describe("TD-111: the in-memory candidate list is bounded and replaced", () => {
 describe("TD-111 real transport: the backend owns the timeout of a manual sync", () => {
   test("remembered address accepts TCP but never answers: no outcome until the backend's final answer, then synced via the next address", async () => {
     // A runs with the production connect bound (15 s, the sidecar default).
-    const a = new RealSidecar("td111slowA", bundle, await freePort(), { TIDE_SYNC_CONNECT_TIMEOUT_MS: "15000" });
+    const a = new RealSidecar("td111slowA", bundle, 0, { TIDE_SYNC_CONNECT_TIMEOUT_MS: "15000" });
     live.push(a);
     a.start();
     await a.ready();
-    const p1 = await freePort();
-    const b = await start("td111slowB", p1);
+    const b = await start("td111slowB");
+    const p1 = b.port;
     await pairDevices(a, b);
     await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p1));
     expect((await a.rpc("sync_now", { device_id: b.deviceId })).endpoint.port).toBe(p1); // A remembers p1
 
     // B moves to p2; p1 is now taken by a listener that accepts and never answers.
-    let p2 = await freePort();
-    while (p2 === p1) p2 = await freePort();
-    await b.restart({ TIDE_SYNC_PORT: String(p2) });
+    await b.restart({});
+    const p2 = b.port;
+    expect(p2, "setup: B really moved").not.toBe(p1);
     const socks: Socket[] = [];
     const hole: Server = createServer((c) => socks.push(c));
-    await new Promise<void>((res) => hole.listen(p1, "127.0.0.1", res));
+    await new Promise<void>((res) => hole.listen(p1, "127.0.0.1", res)); // the deliberate re-use: B has exited, p1 is released
     try {
       await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p2));
       expect(await candidatesOf(a, b)).toEqual([

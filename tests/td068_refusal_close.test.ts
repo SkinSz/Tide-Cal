@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { JARGON } from "./completion_rule_helpers.ts";
-import { RealSidecar, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, buildSidecar, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 import { handshakeOverTransport } from "../src/network/noise_transport.ts";
 
 const MiB = 1024 * 1024;
@@ -72,7 +72,7 @@ function framer(sock: Socket) {
 
 describe("TD-068: a refused session is closed and stops taking data", () => {
   test("unpaired host: handshake with a random key, ignores the FIN, floods; memory bounded, connection destroyed", { timeout: 120_000 }, async () => {
-    const sc = new RealSidecar("refusal-listener", bundle, await freePort());
+    const sc = new RealSidecar("refusal-listener", bundle);
     sc.start();
     await sc.ready();
     try {
@@ -111,8 +111,8 @@ describe("TD-068: a refused session is closed and stops taking data", () => {
   });
 
   test("an honest dialer that was paired and then unpaired still sees a refusal", { timeout: 60_000 }, async () => {
-    const a = new RealSidecar("refusal-a", bundle, await freePort());
-    const b = new RealSidecar("refusal-b", bundle, await freePort());
+    const a = new RealSidecar("refusal-a", bundle);
+    const b = new RealSidecar("refusal-b", bundle);
     a.start();
     b.start();
     await a.ready();

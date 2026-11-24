@@ -39,7 +39,7 @@ import {
 } from "../src/security/pairing.ts";
 import { createPairingOffer, type TrustedPeerStore, type PairingOffer } from "../src/network/pairing_manager.ts";
 import { serveSync, type InboundSession } from "../src/network/sync_runtime.ts";
-import { RealSidecar, announce, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, announce, buildSidecar, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 import { instancePrefix } from "../src/network/discovery.ts";
 import { acceptPairingPayload } from "../src/network/pairing_manager.ts";
 import { shapePairedDevices } from "../frontend/paired_devices.ts";
@@ -74,7 +74,7 @@ afterAll(async () => {
 });
 
 async function spawnDevice(name: string): Promise<RealSidecar> {
-  const d = new RealSidecar(name, bundle, await freePort());
+  const d = new RealSidecar(name, bundle);
   live.push(d);
   d.start();
   await d.ready();
@@ -236,11 +236,7 @@ describe("TD-058: no one-sided trust after a failed ceremony", () => {
     // A removes C, then C starts with a fresh database but the same identity,
     // so C holds no row for A while A still has C revoked.
     await a.rpc("unpair_device", { device_id: c.deviceId, confirm: true }, 20_000);
-    await (c as unknown as { halt(): Promise<void> }).halt();
-    for (const f of ["tide.db", "tide.db-wal", "tide.db-shm"]) rmSync(join(c.dir, f), { force: true });
-    c.stderr = [];
-    c.start();
-    await c.ready();
+    await wipeDatabase(c);
     expect(await trusts(c, a.deviceId)).toBe(false); // precondition
 
     const offer = await a.rpc("pairing_offer", {});
@@ -253,11 +249,12 @@ describe("TD-058: no one-sided trust after a failed ceremony", () => {
 
 /** Stop a device, delete its database (same identity kept), start it again: it holds no row for anyone. */
 async function wipeDatabase(d: RealSidecar): Promise<void> {
+  // The device comes back on the SAME port it had (peers remember it): a deliberate re-use after the
+  // previous owner has exited; if the port were lost, ready() fails loudly (EADDRINUSE is reported).
+  const port = d.port;
   await (d as unknown as { halt(): Promise<void> }).halt();
   for (const f of ["tide.db", "tide.db-wal", "tide.db-shm"]) rmSync(join(d.dir, f), { force: true });
-  d.stderr = [];
-  d.start();
-  await d.ready();
+  await d.restart({ TIDE_SYNC_PORT: String(port) }); // halt is a no-op here (already exited); resets stderr, starts, ready()
 }
 
 const halt = (d: RealSidecar) => (d as unknown as { halt(): Promise<void> }).halt();

@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { spawn } from "node:child_process";
 import { createServer, connect, type Server, type Socket } from "node:net";
 import { JARGON } from "./completion_rule_helpers.ts";
-import { RealSidecar, announce, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, announce, buildSidecar, listenAny, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 
 const TAG = "handshake-labels";
 let dialer: RealSidecar;
@@ -18,10 +18,10 @@ let dialer: RealSidecar;
 let anchor: RealSidecar;
 const servers: Server[] = [];
 beforeAll(async () => {
-  dialer = new RealSidecar("labels-dialer", buildSidecar(TAG), await freePort());
+  dialer = new RealSidecar("labels-dialer", buildSidecar(TAG));
   dialer.start();
   await dialer.ready();
-  anchor = new RealSidecar("labels-anchor", dialer.bundle, await freePort());
+  anchor = new RealSidecar("labels-anchor", dialer.bundle);
   anchor.start();
   await anchor.ready();
   await pairDevices(dialer, anchor);
@@ -38,11 +38,9 @@ const GENERIC = /^Could not connect to /;
 const NEVER = /incompatible|update tide|different version/i;
 
 async function fake(onConn: (s: Socket) => void): Promise<number> {
-  const port = await freePort();
   const srv = createServer(onConn);
   servers.push(srv);
-  await new Promise<void>((r) => srv.listen(port, "127.0.0.1", () => r()));
-  return port;
+  return listenAny(srv);
 }
 async function pullError(port: number): Promise<string> {
   try {
@@ -83,25 +81,23 @@ describe("generic outcome (no evidence of a version mismatch)", () => {
   }
 
   test("a peer process that is killed during the handshake", { timeout: 30_000 }, async () => {
-    const port = await freePort();
+    // The child listens on an OS-assigned port and reports it on stdout once bound.
     const child = spawn(
       process.execPath,
       [
         "-e",
-        `require("net").createServer((s)=>{s.once("data",()=>process.kill(process.pid,"SIGKILL"))}).listen(${port},"127.0.0.1")`,
+        `const s=require("net").createServer((c)=>{c.once("data",()=>process.kill(process.pid,"SIGKILL"))});s.listen(0,"127.0.0.1",()=>console.log(s.address().port))`,
       ],
-      { stdio: "ignore" },
+      { stdio: ["ignore", "pipe", "ignore"] },
     );
     try {
-      for (let i = 0; i < 50; i++) {
-        const up = await new Promise<boolean>((res) => {
-          const c = connect({ host: "127.0.0.1", port }, () => (c.destroy(), res(true)));
-          c.once("error", () => res(false));
-        });
-        if (up) break;
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      // The probe connection above sent nothing, so the server is still alive.
+      const port = await new Promise<number>((res, rej) => {
+        child.stdout!.setEncoding("utf8");
+        child.stdout!.once("data", (d: string) => res(Number(d.trim())));
+        child.once("error", rej);
+        child.once("exit", (code) => rej(new Error(`killed-peer child exited early (${code}) before reporting its port`)));
+      });
+      // Nothing has connected yet, so the server is still alive.
       const msg = await pullError(port);
       expect(msg).toMatch(GENERIC);
       expect(msg).not.toMatch(NEVER);
@@ -127,7 +123,7 @@ describe("positive evidence", () => {
 
 describe("the new listener logs 'incompatible' only for a real version mismatch", () => {
   test("garbage and HTTP requests do not produce an incompatible-version log line", { timeout: 30_000 }, async () => {
-    const l = new RealSidecar("labels-listener", dialer.bundle, await freePort());
+    const l = new RealSidecar("labels-listener", dialer.bundle);
     l.start();
     await l.ready();
     try {
@@ -147,8 +143,8 @@ describe("the new listener logs 'incompatible' only for a real version mismatch"
   });
 
   test("two new builds still pair and sync (no regression from the version signal)", { timeout: 60_000 }, async () => {
-    const a = new RealSidecar("labels-a", dialer.bundle, await freePort());
-    const b = new RealSidecar("labels-b", dialer.bundle, await freePort());
+    const a = new RealSidecar("labels-a", dialer.bundle);
+    const b = new RealSidecar("labels-b", dialer.bundle);
     a.start();
     b.start();
     await a.ready();

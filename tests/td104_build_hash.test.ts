@@ -25,7 +25,6 @@ import {
   REPO_ROOT,
   RealSidecar,
   buildSidecar,
-  freePort,
   removeBuild,
 } from "./real_sidecar.ts";
 
@@ -97,7 +96,7 @@ describe("TD-104 (a)/(b): the built sidecar reports the commit it was built from
   let sc: RealSidecar;
   beforeAll(async () => {
     bundle = buildSidecar(TAG);
-    sc = new RealSidecar("td104", bundle, await freePort());
+    sc = new RealSidecar("td104", bundle);
     sc.start();
     await sc.ready();
   }, 120_000);

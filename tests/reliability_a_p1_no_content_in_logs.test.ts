@@ -13,7 +13,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  RealSidecar, buildSidecar, removeBuild, freePort, pairDevices, syncWith,
+  RealSidecar, buildSidecar, removeBuild, pairDevices, syncWith,
 } from "./real_sidecar.ts";
 
 const TAG = "reliability-a-p1";
@@ -70,8 +70,8 @@ beforeAll(async () => {
   scratch = mkdtempSync(join(tmpdir(), "tide-relA-p1-"));
   mkdirSync(join(scratch, "empty-path"));
   bundle = buildSidecar(TAG);
-  a = new RealSidecar("p1a", bundle, await freePort(), baseEnv());
-  b = new RealSidecar("p1b", bundle, await freePort(), baseEnv());
+  a = new RealSidecar("p1a", bundle, 0, baseEnv());
+  b = new RealSidecar("p1b", bundle, 0, baseEnv());
   captureStdout(a);
   captureStdout(b);
   a.start();

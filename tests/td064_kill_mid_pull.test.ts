@@ -13,7 +13,7 @@
 // either way, so the assertion is one-directional: success implies completeness.
 import { afterAll, describe, expect, test } from "vitest";
 import { cpSync, rmSync } from "node:fs";
-import { RealSidecar, buildSidecar, freePort, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, buildSidecar, pairDevices, removeBuild, syncWith } from "./real_sidecar.ts";
 
 const N = 1500;
 const TAG = "td064-killmid";
@@ -39,7 +39,7 @@ describe("TD-064: the serving peer dies during a pull", () => {
   test("sync_now never succeeds while the receiver lacks events", { timeout: 240_000 }, async () => {
     const bundle = buildSidecar(TAG);
     const mk = async (name: string, fromDir?: string): Promise<RealSidecar> => {
-      const d = new RealSidecar(name, bundle, await freePort());
+      const d = new RealSidecar(name, bundle);
       all.push(d);
       if (fromDir) cpSync(fromDir, d.dir, { recursive: true });
       d.start();

@@ -44,7 +44,7 @@ import { createServer, connect, type Server, type Socket } from "node:net";
 import Database from "better-sqlite3";
 import {
   RealSidecar,
-  freePort,
+  listenAny,
   pairDevices,
   syncWith,
 } from "./real_sidecar.ts";
@@ -92,7 +92,7 @@ export async function cloneOf(
   bundle: string,
   register: (d: RealSidecar) => void,
 ): Promise<RealSidecar> {
-  const d = new RealSidecar(name, bundle, await freePort());
+  const d = new RealSidecar(name, bundle);
   register(d);
   cpSync(src.dir, d.dir, { recursive: true });
   d.start();
@@ -126,8 +126,8 @@ export async function convergedViaRoute(
   const a = await mk(`${name}-a`);
   const b = await mk(`${name}-b`);
   await pairDevices(a, b);
-  await a.restart({ TIDE_SYNC_PORT: String(await freePort()) });
-  const route = await relays.route(Number(a.extraEnv.TIDE_SYNC_PORT));
+  await a.restart({}); // a fresh OS-assigned port: the address B remembered from pairing is dead
+  const route = await relays.route(a.port);
   await syncWith(b, a, { port: route.port });
   await syncWith(a, b);
   return { a, b, route };
@@ -192,8 +192,9 @@ export class Route {
    * tests that use this) is not forwarded; B gets a clean FIN and A is dropped.
    */
   /**
-   * Forward the whole answer INCLUDING its CHANGES_END, then (after the answer falls silent) reset B's
-   * connection (RST, not FIN): the pull is decided on B when the connection fails.
+   * Forward the whole answer INCLUDING its CHANGES_END, then reset B's connection (RST, not FIN) as
+   * soon as B's own post-pull CHANGES_ACK arrives (forwarded to A first): the pull is already decided
+   * on B, and the session fails afterwards.
    */
   resetAfterEnd(): void {
     this.mode = { kind: "resetAfterEnd" };
@@ -226,7 +227,6 @@ export class Route {
     let ends = 0;
     let frames = 0;
     let sawBig = false;
-    let quiet: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     let hold = false;
     let released = false;
@@ -240,6 +240,14 @@ export class Route {
       if (done) return;
       if (hold && !released) pending.push(c);
       else a.write(c);
+      if (mode.kind === "resetAfterEnd" && sawBig) {
+        // The dialer's first frame after the answer's batches is its post-pull CHANGES_ACK (the engine
+        // sends it right after the pull is decided; it sends nothing else while the answer is read). So
+        // the answer is over exactly when B itself says so: reset then, on B's real state, no timer.
+        done = true;
+        b.resetAndDestroy();
+        a.destroy();
+      }
     });
     a.on("data", (c) => {
       if (done) return;
@@ -266,20 +274,7 @@ export class Route {
         b.write(buf.subarray(0, 4 + l));
         buf = buf.subarray(4 + l);
         frames++;
-        if (mode.kind === "resetAfterEnd") {
-          // The answer is over when the peer falls silent (its CHANGES_END was the last frame): 250 ms
-          // without a frame after the batches reset B's connection (RST). Frame sizes cannot tell the
-          // END from the last fragment of a batch; silence can.
-          if (l > 8192) sawBig = true;
-          if (sawBig) {
-            if (quiet !== undefined) clearTimeout(quiet);
-            quiet = setTimeout(() => {
-              done = true;
-              b.resetAndDestroy();
-              a.destroy();
-            }, 250);
-          }
-        }
+        if (mode.kind === "resetAfterEnd" && l > 8192) sawBig = true;
         if (mode.kind === "cut" && l > 8192 && l < 65535 && ++ends === mode.n) {
           done = true;
           b.end();
@@ -312,10 +307,9 @@ export class Relays {
   }
   async route(targetPort: number): Promise<Route> {
     const r = new Route();
-    r.port = await freePort();
     const srv = createServer({ allowHalfOpen: true }, (b: Socket) => r._accept(b, targetPort));
     this.servers.push(srv);
-    await new Promise<void>((res) => srv.listen(r.port, "127.0.0.1", () => res()));
+    r.port = await listenAny(srv);
     return r;
   }
 }

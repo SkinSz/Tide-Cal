@@ -7,7 +7,7 @@
 // better-sqlite3 still resolves from the repo's node_modules). dist/sidecar.mjs
 // is left untouched, so this cannot make the TD-082 ordering problem worse.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createServer, connect } from "node:net";
+import { connect, type Server, type AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,19 +59,27 @@ export function removeBuild(tag: string): void {
   rmSync(join(REPO_ROOT, "dist", tag), { recursive: true, force: true });
 }
 
-/** A free loopback port in a band below the OS ephemeral range (never 47471). */
-export async function freePort(): Promise<number> {
-  for (let i = 0; i < 200; i++) {
-    const port = 31000 + Math.floor(Math.random() * 900);
-    const ok = await new Promise<boolean>((resolve) => {
-      const s = createServer();
-      s.once("error", () => resolve(false));
-      s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
-    });
-    if (ok) return port;
-  }
-  throw new Error("no free test port found");
+/**
+ * A loopback port that nothing listens on, for tests that need a REFUSED dial.
+ * Port 1 (tcpmux) is below the unprivileged range and never allocated by the OS
+ * to a bind(0) or ephemeral connect, so no concurrent test process can ever
+ * take it (the old freePort() drew a random port, closed it and handed it out,
+ * which two parallel test processes could draw at once; TD-125). Tests that
+ * need a port something LISTENS on must listen on port 0 and read it back
+ * (RealSidecar does this; see `port`), never pick a number first.
+ */
+export const REFUSED_PORT = 1;
+
+/** Listen on an OS-assigned loopback port and return the port actually bound. */
+export async function listenAny(server: Server): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  return (server.address() as AddressInfo).port;
 }
+
+const LISTENER_FAILED = /sync listener failed to start/;
 
 export class RealSidecar {
   readonly dir: string;
@@ -81,13 +89,23 @@ export class RealSidecar {
   private pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
   exited!: Promise<{ code: number | null }>;
   deviceId = "";
+  /** The port the sidecar actually listens on: 0 until ready() has read it back from device_info. */
+  port = 0;
+  /** What the next start() asks the OS for: 0 = any free port (the default, race-free). */
+  private requestedPort: number;
+  private listenerFailure: string | null = null;
 
+  /**
+   * `requestedPort` 0 (default) lets the OS choose; ready() then publishes the real port as `port`.
+   * Ask for a specific port only when a test must re-use a port a previous owner has just released.
+   */
   constructor(
     readonly name: string,
     readonly bundle: string,
-    readonly port: number,
+    requestedPort: number = 0,
     readonly extraEnv: NodeJS.ProcessEnv = {},
   ) {
+    this.requestedPort = requestedPort;
     this.dir = mkdtempSync(join(tmpdir(), `tide-${name}-`));
   }
 
@@ -97,10 +115,12 @@ export class RealSidecar {
       ...process.env,
       TIDE_DB_PATH: join(this.dir, "tide.db"),
       TIDE_DATA_DIR: this.dir,
-      TIDE_SYNC_PORT: String(this.port),
       TIDE_SYNC_CONNECT_TIMEOUT_MS: "3000",
       ...this.extraEnv,
+      TIDE_SYNC_PORT: String(this.requestedPort),
     };
+    this.port = 0;
+    this.listenerFailure = null;
     delete env.VITEST; // the bundle's auto-run guard checks this
     this.proc = spawn(process.execPath, [this.bundle], { cwd: this.dir, env, stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdout!.setEncoding("utf8");
@@ -126,7 +146,12 @@ export class RealSidecar {
       }
     });
     this.proc.stderr!.setEncoding("utf8");
-    this.proc.stderr!.on("data", (c: string) => this.stderr.push(...c.split("\n").filter((l) => l.trim())));
+    this.proc.stderr!.on("data", (c: string) => {
+      const lines = c.split("\n").filter((l) => l.trim());
+      this.stderr.push(...lines);
+      const bad = lines.find((l) => LISTENER_FAILED.test(l));
+      if (bad && !this.listenerFailure) this.listenerFailure = bad;
+    });
     this.exited = new Promise((res) => this.proc.once("exit", (code) => res({ code })));
   }
 
@@ -145,29 +170,58 @@ export class RealSidecar {
     });
   }
 
-  /** device_info starts the sync listener; wait until it really accepts TCP. */
-  async ready(): Promise<void> {
-    const info = await this.rpc("device_info", {}, 10_000);
-    this.deviceId = info.device_id;
-    // Probe the port this process was actually started with: restart() may
-    // move it (extraEnv.TIDE_SYNC_PORT overrides the constructor's port).
-    const port = Number(this.extraEnv.TIDE_SYNC_PORT ?? this.port);
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      const ok = await new Promise<boolean>((resolve) => {
-        const s = connect({ host: "127.0.0.1", port }, () => (s.destroy(), resolve(true)));
-        s.once("error", () => resolve(false));
-      });
-      if (ok) return;
-      await new Promise((r) => setTimeout(r, 100));
+  /** A sidecar whose listener did not start would be silently talking to the wrong peer: fail the test. */
+  private assertListenerStarted(): void {
+    if (this.listenerFailure) {
+      throw new Error(
+        `${this.name}: the sidecar's sync listener failed to start (requested port ${this.requestedPort}): ${this.listenerFailure}`,
+      );
     }
-    throw new Error(`${this.name}: listener never accepted on ${port}`);
   }
 
-  /** Stop the process but keep the data dir, then start again with extra env. */
+  /**
+   * device_info starts the sync listener; wait until it reports its real port
+   * (listening_port is 0 until the bind completed) and really accepts TCP.
+   */
+  async ready(): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    let port = 0;
+    while (Date.now() < deadline) {
+      this.assertListenerStarted();
+      const info = await this.rpc("device_info", {}, 10_000);
+      this.deviceId = info.device_id;
+      port = Number(info.listening_port);
+      if (port > 0) {
+        this.assertListenerStarted();
+        if (this.requestedPort !== 0 && port !== this.requestedPort) {
+          throw new Error(`${this.name}: asked for port ${this.requestedPort} but listens on ${port}`);
+        }
+        const ok = await new Promise<boolean>((resolve) => {
+          const s = connect({ host: "127.0.0.1", port }, () => (s.destroy(), resolve(true)));
+          s.once("error", () => resolve(false));
+        });
+        if (ok) {
+          this.port = port;
+          return;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    this.assertListenerStarted();
+    throw new Error(`${this.name}: listener never accepted (reported port ${port})`);
+  }
+
+  /**
+   * Stop the process but keep the data dir, then start again with extra env.
+   * The new process gets an OS-assigned port (read it back from `port`) unless
+   * extraEnv.TIDE_SYNC_PORT names one explicitly, which is for tests that
+   * deliberately re-use a port the previous owner just released.
+   */
   async restart(extraEnv: NodeJS.ProcessEnv): Promise<void> {
     await this.halt();
-    Object.assign(this.extraEnv, extraEnv);
+    const { TIDE_SYNC_PORT, ...rest } = extraEnv;
+    Object.assign(this.extraEnv, rest);
+    this.requestedPort = TIDE_SYNC_PORT === undefined ? 0 : Number(TIDE_SYNC_PORT);
     this.stderr = [];
     this.start();
     await this.ready();
@@ -187,6 +241,7 @@ export class RealSidecar {
   async stop(): Promise<void> {
     await this.halt();
     rmSync(this.dir, { recursive: true, force: true });
+    this.assertListenerStarted();
   }
 }
 

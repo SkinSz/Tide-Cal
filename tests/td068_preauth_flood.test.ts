@@ -24,7 +24,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { connect, type Socket } from "node:net";
 import { readFileSync } from "node:fs";
-import { RealSidecar, buildSidecar, freePort, removeBuild } from "./real_sidecar.ts";
+import { RealSidecar, buildSidecar, removeBuild } from "./real_sidecar.ts";
 
 const MiB = 1024 * 1024;
 const PRE_AUTH_LIMIT_MAX = 64 * 1024; // the server must cut an unauthenticated peer off within this many bytes
@@ -35,7 +35,7 @@ const CONNECTIONS = 100;
 const TAG = "td068-flood";
 let sc: RealSidecar;
 beforeAll(async () => {
-  sc = new RealSidecar("td068", buildSidecar(TAG), await freePort());
+  sc = new RealSidecar("td068", buildSidecar(TAG));
   sc.start();
   await sc.ready();
 }, 120_000);

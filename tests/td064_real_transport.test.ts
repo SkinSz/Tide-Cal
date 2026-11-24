@@ -27,7 +27,6 @@ import {
   RealSidecar,
   buildOldSidecar,
   buildSidecar,
-  freePort,
   pairDevices,
   removeBuild,
   syncWith,
@@ -38,7 +37,7 @@ let bundle = "";
 const live: RealSidecar[] = [];
 
 async function spawnDevice(name: string, env: NodeJS.ProcessEnv = {}): Promise<RealSidecar> {
-  const d = new RealSidecar(name, bundle, await freePort(), env);
+  const d = new RealSidecar(name, bundle, 0, env);
   live.push(d);
   d.start();
   await d.ready();
@@ -156,8 +155,8 @@ describe("TD-064 mismatched build: a real OLD build (commit a34add4, before the 
   afterAll(() => old?.cleanup());
 
   async function mixedPair(): Promise<{ oldA: RealSidecar; newB: RealSidecar }> {
-    const oldA = new RealSidecar("old-a", old.bundle, await freePort());
-    const oldB = new RealSidecar("old-b", old.bundle, await freePort());
+    const oldA = new RealSidecar("old-a", old.bundle);
+    const oldB = new RealSidecar("old-b", old.bundle);
     live.push(oldA, oldB);
     oldA.start();
     oldB.start();
@@ -166,7 +165,7 @@ describe("TD-064 mismatched build: a real OLD build (commit a34add4, before the 
     await pairDevices(oldA, oldB);
     oldB.proc.stdin!.end();
     await oldB.exited;
-    const newB = new RealSidecar("new-b", bundle, await freePort());
+    const newB = new RealSidecar("new-b", bundle);
     live.push(newB);
     cpSync(oldB.dir, newB.dir, { recursive: true });
     newB.start();

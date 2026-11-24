@@ -10,7 +10,7 @@ import { openDatabase } from "../src/persistence/database.ts";
 import { SCHEMA_VERSION } from "../src/persistence/schema.ts";
 import { buildSnapshot, applySnapshot } from "../src/sync/full_state.ts";
 import { emptyKnowledge } from "../src/sync/knowledge_state.ts";
-import { RealSidecar, buildSidecar, removeBuild, freePort, pairDevices, syncWith } from "./real_sidecar.ts";
+import { RealSidecar, buildSidecar, removeBuild, pairDevices, syncWith } from "./real_sidecar.ts";
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "tide-relA-l1-")); });
@@ -98,8 +98,8 @@ describe("L1 (user-visible, real processes): the last sync outcome survives an a
   let b: RealSidecar;
   beforeAll(async () => {
     scratchBundle = buildSidecar(TAG);
-    a = new RealSidecar("l1a", scratchBundle, await freePort());
-    b = new RealSidecar("l1b", scratchBundle, await freePort());
+    a = new RealSidecar("l1a", scratchBundle);
+    b = new RealSidecar("l1b", scratchBundle);
     a.start(); b.start();
     await a.ready(); await b.ready();
   }, 180_000);
