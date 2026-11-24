@@ -721,3 +721,20 @@ C.3 peer_last_sync (TD-117): the last sync outcome per paired device, so the dev
     read at start-up; removed when the device is unpaired (DC-27).
     Requirement L1: after an app restart the device line shows the last outcome with its original
     time (e.g. "Last sync 14:02: complete"), and the toolbar status uses it unchanged.
+
+
+AMENDMENT 2026-11-23 (B) (approved by project owner) - SCHEMA VERSION 13: reminders.at_time, reminder_first_seen (TD-081)
+==================================================
+
+D.1 `ALTER TABLE reminders ADD COLUMN at_time TEXT` (nullable; validated by the application per C.1).
+D.2 `events.all_day_reminder_time` stays, unused (2.5).
+D.3 LOCAL-ONLY table (joins C.1-C.3 of the Step A amendment), never synced/exported/full-state:
+      reminder_first_seen
+        schedule_key    TEXT PRIMARY KEY   -- one occurrence + fire instant (DC-22 8.1, B.1)
+        event_id        TEXT NOT NULL
+        first_seen_ms   INTEGER NOT NULL   -- this device's clock when an applied change made the key appear late (DC-22 C.6); only late keys have a row
+        ends_at_ms      INTEGER NOT NULL   -- removal time (occurrence end)
+D.4 Fresh DDL (schema.ts), migration 12 -> 13, and idempotent repair at the current-version branch
+    (project convention) for BOTH D.1 and D.3. No data rewriting. The migration inserts NO rows into
+    reminder_first_seen: reminders that exist before the upgrade have no note and count as seen long
+    ago (DC-22 C.6), so none of them is silenced by the upgrade.

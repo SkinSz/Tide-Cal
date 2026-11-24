@@ -190,3 +190,11 @@ TR-7  No record ever contains IP/hostname/MAC-derived identity.
 - Conflict detection using these records   -> DC-03
 - Exact SQLite tables storing records      -> deferred decision #10
 - Wire envelope/framing between devices    -> deferred decision #11
+
+==================================================
+AMENDMENT 2026-11-23 (B) (approved by project owner) - REMINDER MEMBER VALUE GAINS at_time (TD-081). Append to section 2.
+==================================================
+
+"Reminder member value (entity_type "reminder", operations member_add / member_update):
+`{ minutes_before: integer >= 0, enabled: 0|1|bool, at_time?: "HH:MM" | null }`. `at_time` is
+optional; absent and null both mean 'no time chosen'. Unknown extra keys are ignored by receivers."

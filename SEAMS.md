@@ -105,3 +105,86 @@ must return the stored outcome with its original `at_ms`.
   same), so no desktop notification can be shown even where the TIDE_NOTIFY_FILE seam is not built yet.
 * Temp dirs are created with mkdtemp / unique names and removed in afterAll / Drop; every process is stopped
   or killed by handle (child object or pid file), never by name.
+
+=====================================================================================================
+# STEP B (TD-081 all-day reminders + owner decision 2a): what the Step B tests need
+Written by the independent test author. Nothing here is implemented. "Needed by" = tests that are red today
+because of it. Tests: tests/stepb_engine.test.ts, tests/stepb_sync_real.test.ts, tests/stepb_dialog_schema.test.ts,
+helpers tests/helpers/stepb_helpers.ts and tests/helpers/stepb_real.ts.
+
+## S-1  EventCore.setReminder / reminderFor / backend ops carry at_time
+Needed by: B1 B2 B3 B4 B5 B6 B10 B11 B12 B16 (engine), B7 B8 B9 B13 B3(real) B4b (real).
+* `EventCore.setReminder(eventId, { minutesBefore, enabled, atTime?: string | null })`. `atTime` absent or null
+  writes NO time (member value has no at_time / null); a string "HH:MM" is written into the member value
+  (`{minutes_before, enabled, at_time}`) and into `reminders.at_time` in the same transaction (DC-01 amendment).
+  A later setReminder WITHOUT atTime on the same member clears it (C.8, "member_update without at_time").
+* `EventCore.reminderFor(eventId)` additionally returns `atTime: string | null` (lowest member id, as today).
+* Backend ops: `set_reminder` accepts optional `at_time` (string "HH:MM" or null/absent); `get_reminder` returns
+  `{ minutesBefore, enabled, atTime, count }`.
+* Receiver (reminder_apply.ts): `at_time` null/absent or `^([01]\d|2[0-3]):[0-5]\d$`; anything else (wrong type,
+  "25:00", "8:00") makes the WHOLE change "ignored" (B9).
+* Test assumption (all-day occurrence ids, B12): an all-day series occurrence is addressed as "YYYYMMDDT000000"
+  and a moved all-day occurrence is expressed as `start_wall: "YYYY-MM-DDT00:00"` through update_occurrence.
+
+## S-2  Column reminders.at_time (schema version 13)   -- DC-07 amendment D.1
+Needed by: B2 B6 B7 B4b B9 B13 B15 (tests read the column with SQL).
+
+## S-3  Local table reminder_first_seen (schema version 13)   -- DC-07 amendment D.3
+Columns exactly: schedule_key TEXT PK, event_id TEXT, first_seen_ms INTEGER, ends_at_ms INTEGER.
+* Written ON DISK, ONLY in the transaction in which a change is applied on this device (local EventCore edit or
+  synced change), and ONLY for a reminder time that (a) APPEARS in that apply (was not among this device's
+  scheduled reminder times just before: new reminder, switched back on, time/appointment moved, cancelled
+  occurrence restored, appointment/series arriving), (b) has its moment already > 30 s past on this process's
+  `Date.now()` (the clock S-4 shifts), (c) whose appointment/occurrence has not ended. No window; NEVER a note
+  for a moment still ahead; an existing note is never overwritten. Tests read the rows through SQL.
+* Consequences the tests rely on: a reminder known before its moment has NO note (B4a, B19, B23, B26 first
+  arrival, B30); a late series writes exactly the notes for occurrences whose newly appearing time has passed and
+  that have not ended (B25, B26, B27: exactly one); a title-only change writes none (B30, B31); off before / on
+  after the moment writes exactly one (B28); restoring a cancelled occurrence late writes one (B29).
+* The runtime/rebuild/tick/restart NEVER writes a note. A key with NO note counts as "seen long ago" -> Step A
+  missed/on-time rule (B20, B22). The 12 -> 13 migration inserts NO rows (B22, B15). Removed with the
+  occurrence's end (ends_at_ms) and when the appointment is deleted (B4c). Not synced, not in a full-state copy.
+* Engine tests freeze `Date.now()` to the simulated clock of the harness (helpers `useClock`).
+* Occurrence part of a series key: `#YYYYMMDDTHHMMSS` of the occurrence's local start (whole-day: T000000);
+  tests B25-B27 match it with `toContain`; `ends_at_ms` of the note = the occurrence's end.
+  Needed by: B3 B4 B8 B15 B16 B18-B31.
+* Owner decision 2a (B17): the SAME table and rule are used for TIMED reminders. The comparison
+  `rem.updated_hlc_ms > fireAt` in reminder_engine.ts is replaced by: skip when
+  `first_seen_ms - fire_at_ms > 30 s` (this device's own clock only). Nothing else in the timed branch changes.
+* Persisted note must survive a restart unchanged (B8, B30; B19/B23 have no note at all).
+* C.3: `minutes_before` is ignored for whole-day reminders (B18).
+
+## S-4  TIDE_TEST_CLOCK_OFFSET_MS (backend environment variable)
+Needed by: B7, B13, B3(real), B4b, B8 (real-process tests that need "device 2's own clock" to be at a given time).
+When set to an integer N, the backend replaces `Date.now` with `() => realDateNow() + N` once, at the very start of
+sidecar_server.ts main (before the reminder runtime is created: it receives `now: Date.now`). `new Date()` without
+arguments need not change. Unset or invalid: no change. The tests restart the backend (data kept) with a new
+value to "move" a device's clock (tests/helpers/stepb_real.ts setClock).
+B17 and B17b do NOT need this seam (they skew the writer's stored HLC directly in its database file).
+
+## S-5  DEFAULT_ALL_DAY_REMINDER_TIME
+Needed by: B14. `export const DEFAULT_ALL_DAY_REMINDER_TIME = "20:00"` in src/application/reminder_engine.ts; the
+dialog (frontend/dialog.ts) imports it and contains no literal "20:00" of its own (checked by a source test).
+
+## S-6  Dialog elements and behaviour (frontend/index.html, frontend/dialog.ts)   -- DC-22 C.12
+Needed by: B14 (dialog).
+* new text input `#ev-remind-time` (value is the 24-hour "HH:MM"); `#ev-remind-minutes` stays (timed events).
+* whole-day: `#ev-remind-row` displayed (style.display ""), `#ev-remind-time` not display:none,
+  `#ev-remind-minutes` display:none. Timed: the reverse. Switching Whole day swaps them; the checkbox state is kept.
+* ticking `#ev-remind-on` on a whole-day event pre-fills `#ev-remind-time` with the default; an existing reminder
+  with atTime null shows the default (and the checkbox ticked), with atTime "21:30" shows 21:30.
+* 12-hour mode: a `.ampm-toggle[data-for="ev-remind-time"]` button follows the same rule as Start (visible in 12h even
+  for whole-day events, label AM/PM of the 24h value; hidden in 24h). Today syncAmPmToggles hides every toggle on
+  whole-day events: this one must be exempt.
+* Save on a whole-day event with the box ticked calls `setReminder(id, 0, "HH:MM")`; unticked calls `clearReminder(id)`;
+  invalid text (e.g. "25:00", "8", "abc", empty) writes nothing, saves nothing and shows the inline error
+  "Enter a time like 20:00." (via the existing showInlineError path above `menu`).
+* frontend/store.ts: `getReminder` result type gains `atTime`; `setReminder(eventId, minutesBefore, atTime?)` invokes
+  `set_reminder` with `at_time` when given; without it the field is absent or null.
+* Rust (src-tauri/src/lib.rs): `set_reminder` takes `at_time: Option<String>` and forwards `"at_time": at_time` in the
+  json to the backend (checked by a source test; the compiled check is left to the builder's cargo gate).
+
+## S-7  Existing tests that hard-code schema version 12 (the builder must update them to 13 in the same commit)
+These pass today and go red the moment SCHEMA_VERSION becomes 13 (test-author did NOT touch them):
+tests/reliability_a_local_tables.test.ts (lines 29, 30, 54, 71: L1 asserts 12), tests/dc27_unpair.test.ts:1126,
+tests/gate_allday_end_date.test.ts:155, tests/smoke_v6_migration.test.ts:32, tests/sync_held_counter.test.ts:142.
