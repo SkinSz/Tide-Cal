@@ -571,6 +571,92 @@ B.1  SCANNER BINDS THE SESSION TO THE CODE (owner decision, BINDING)
      This supersedes the wording of §6.1 V2 for the scanner only in
      that it adds S2/S3 and fixes the point in time (before any send).
 
+B.1a SCANNER WRITES TRUST LAST (TD-058; owner decision 2026-11-23,
+     BINDING)
+
+     The scanner writes its trusted-peer entry for the displayer only
+     after it has received a valid PAIRING_OK on this connection (B.4
+     order, unchanged). Before that point it has written nothing.
+     Every other end of the ceremony on the scanner (PAIRING_REFUSED
+     with any code, a closed or dropped connection, a missing, late,
+     malformed or other frame, a local failure) leaves the scanner's
+     trust store exactly as it was before the ceremony, including an
+     existing entry for the same device_id (a failed re-pair does not
+     change the earlier entry).
+
+     The displayer writes its entry before it sends PAIRING_OK
+     (unchanged) and never after. It sends PAIRING_OK only after its
+     own store succeeded.
+
+     Residual (accepted, R4): if the displayer wrote and sent
+     PAIRING_OK but the scanner does not receive it, or the scanner's
+     own write then fails, only the displayer holds an entry. No
+     session carries data in that state (TR-4, §7.3). A new code and a
+     new ceremony replaces the entry (idempotent upsert) and Unpair
+     removes it. An acknowledgement frame would not remove the
+     residual, only move it to the other device.
+
+B.1b A LEFTOVER ONE-SIDED ENTRY IS VISIBLE (TD-058; owner
+     decisions 2026-11-23, BINDING)
+
+     A device that holds an entry for a peer that does not accept it
+     shows that on the device's line in Paired Devices.
+
+     Count. The device keeps, per peer, the number of consecutive
+     dial ATTEMPTS that ended in a refusal. One attempt is one press
+     of Sync now, one scheduler pass for that peer (a scheduler
+     "continue" re-dial after an incomplete sync is its own attempt),
+     or one urgent push after an unpair, each over all of the peer's
+     known addresses together. A refusal is: the peer closed
+     the connection cleanly after the secure handshake completed and
+     before the first sync message (the DC-27 P6 refusal). An attempt
+     adds at most 1, however many addresses refuse. If one address
+     refuses and another breaks off mid-session in the same attempt,
+     the attempt counts as a refusal (+1, in either order) and the
+     refusal is what the device line and Sync now show.
+
+     Counts (+1):    an attempt in which at least one address ends in
+                     that refusal.
+     Resets to 0:    a successful session (dialed or inbound); an
+                     attempt whose sessions fail any other way after
+                     the handshake (interrupted, reset, timed out)
+                     and none refused (a session whose exchange
+                     completed counts as successful even if its final
+                     drain then fails); an attempt
+                     that never reaches the peer (offline,
+                     unreachable, connect or handshake failure,
+                     identity mismatch, or this device's own trust
+                     gate refusing the key, on every address); a
+                     completed pairing with the peer (its stored last
+                     outcome is deleted too); unpairing the peer.
+     Neutral:        a session the peer dialed that fails (it says
+                     nothing about whether the peer accepts us).
+
+     Warning. At a count of 2 or more the line reads exactly:
+         "This device doesn't accept the connection. Try syncing
+          again; if it keeps happening, pair again or unpair."
+     in place of the last-sync text. One refusal alone shows nothing
+     (a peer whose process ends right after the handshake looks the
+     same as a refusal on the wire). A refusal, an offline attempt
+     and a refusal again therefore show no warning: the offline
+     attempt reset the count. The count is kept in memory only: a
+     restart resets it to 0, which can delay the warning by two
+     attempts but cannot show a false one. Two other displays are
+     separate from the count: (1) the DC-27 P6 hint in the unpair
+     panel uses the same count with a threshold of 1 and clears on
+     exactly the resets listed above; (2) the last-sync line shows the
+     stored outcome of the last recorded session ("The other device
+     refused the connection." for a refusal). That outcome is kept
+     in the local database, survives a restart, and changes only with
+     the next recorded session (or a completed pairing or unpair,
+     which delete it). Every single refusal therefore stays visible
+     in that line, also on a device that restarts often and never
+     reaches the count of 2.
+
+     The line appears when this device next tries to sync with the
+     peer; it needs no new wire message and no change of the P4
+     order.
+
 B.2  ONE-TIME SECRET IN THE CODE (owner decision, BINDING; format
      PROPOSAL P1, P2)
 
@@ -714,6 +800,9 @@ B.5  SINGLE USE (owner decision, BINDING; details PROPOSAL P5)
        - destroys the secret (B.2).
      If the ceremony fails after the proof (S2/S3, V2, V3, refusal,
      store error), the offer is over and a new code is needed.
+     A failed ceremony leaves no trusted entry on the scanner (B.1a)
+     and none on the displayer, because the displayer writes only
+     after all its checks passed.
 
      PROPOSAL P5. Recommended as stated. Alternative: keep the
      secret alive until the ceremony succeeds. Not recommended: it
@@ -840,6 +929,16 @@ B.9  RESIDUALS (proposed for acceptance, PROPOSAL P14)
      R2  A party that holds or replaces the code (B.8).
      R3  Denial of service on the offer port (§8 N4); P6-P8 bound
          it, they do not prevent it.
+     R4  Ceremony commit window (TD-058). Two devices cannot commit
+         their stores atomically over a network. The displayer's entry
+         is written before PAIRING_OK is sent, the scanner's after it
+         is received (B.1a). If PAIRING_OK is lost or the scanner's
+         write fails, only the displayer holds an entry. It is not
+         silent: B.1b shows the refusal on the displayer's line once
+         it has been refused in two attempts in a row by the scanner; that needs
+         the scanner's address, which the displayer learns through
+         discovery (it stores none before a first good session).
+         Remedy: pair again or Unpair.
 
      PROPOSAL P14. Recommended: accept R1 as stated; "learns
      nothing" in this appendix means nothing at the application
@@ -1005,6 +1104,30 @@ B.14 TESTABLE REQUIREMENTS
      TR-B12 Honest path. Two real instances pair through a v2 code:
             both store the correct identity and announced name, and
             later sync as before (TR-3, TR-4 unchanged).
+     TR-B13 No one-sided trust after a failed ceremony. Real
+            instances over real TCP, one case each: the displayer
+            refuses with PAIRING_REFUSED "revoked" (DC-27 A.2);
+            closes after the scanner's payload (stands for B.7 decode
+            failure, V2/V3 failure, cancel, P8 expiry and displayer
+            store error, all silent closes on the wire); drops the
+            connection; is cancelled during the ceremony; has a
+            failing store. After each, the scanner holds no trusted
+            entry for the displayer and the displayer none for the
+            scanner. Control: a completed ceremony stores both.
+            (tests/td058_one_sided_trust.test.ts)
+     TR-B14 Scanner write failure (R4). The scanner's store fails
+            after a valid PAIRING_OK: the scanner shows an error and
+            holds no entry; the displayer's entry is the residual; a
+            second ceremony with a new code replaces it.
+     TR-B15 Visibility (B.1b). A real peer that does not trust this
+            device refuses a real session: the Paired Devices line
+            shows the B.1b text. A real peer that is switched off
+            does not. One refusal, and a refusal whose peer then
+            goes offline before the next, show nothing; two
+            attempts in a row show the text; a good session or a
+            completed pairing removes it. A peer process that ends
+            right after the handshake shows nothing after one
+            attempt, also when it is known under two addresses.
 
 B.15 OUT OF SCOPE
 
@@ -1033,6 +1156,11 @@ B.16 BINDING DECISIONS
             line in the log, never the secret (B.4).
        DB6  The secret is single-use and ends with the offer (B.2,
             B.5).
+       DB7  The scanner writes its trust entry only after
+            PAIRING_OK; every failed ceremony leaves the scanner's
+            trust store unchanged (B.1a, TD-058).
+       DB8  A leftover one-sided entry is shown on the device's line
+            (B.1b, TD-058).
 
      DECIDED 2026-11-14 (owner approved every recommended default
      shown in brackets, with the changes in B.D)
@@ -1041,7 +1169,8 @@ B.16 BINDING DECISIONS
             device_id checked against public_key].
        P3   Proof construction [HMAC-SHA256(secret, label || h),
             first frame PAIRING_PROOF].
-       P4   Frame order after the proof [unchanged].
+       P4   Frame order after the proof [unchanged; re-confirmed
+            2026-11-23 for TD-058].
        P5   Secret consumed by the first valid proof [yes; a failed
             ceremony needs a new code].
        P6   Proof wait [10 s; handshake failures not counted].

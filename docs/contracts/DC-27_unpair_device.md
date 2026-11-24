@@ -746,6 +746,8 @@ A.2  WIRE. When the device performing the ceremony finds the remote
      sends {"kind":"PAIRING_REFUSED","code":"revoked"} on the pairing
      channel and ends the ceremony. The message carries a fixed code
      only: no text, no reason, no device ids.
+     The scanner of that ceremony has written no trust entry when it
+     receives this message (DC-05 B.1a).
 A.3  DISPLAY. A device that receives this code shows its own local
      text, never peer-supplied text:
        "This device was unpaired earlier. To pair it again, start it

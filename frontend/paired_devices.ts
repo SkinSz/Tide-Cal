@@ -15,6 +15,7 @@ import { fallbackDeviceLabel, ladderPlain, localDateTime, shortId } from "./devi
 import { createNameEditor } from "./name_editor.ts";
 import type { PeerStateRow } from "./sync_errors.ts";
 import { syncLine } from "./sync_lines.ts";
+import { deviceStatusLine } from "./one_sided_line.ts";
 
 export { manualSyncLine, syncLine } from "./sync_lines.ts";
 
@@ -67,7 +68,7 @@ export function shapePairedDevices(rows: PairedDeviceRow[]): PairedDeviceView[] 
     window_total: r.window_total,
     recommend_unpair: r.recommend_unpair === true,
     refused_us: r.refused_us === true,
-    sync_line: syncLine(r.last_sync),
+    sync_line: deviceStatusLine(r.doesnt_accept === true, r.last_sync, syncLine),
   }));
 }
 

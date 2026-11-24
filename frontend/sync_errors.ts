@@ -277,6 +277,7 @@ export interface PeerStateRow {
   tally: { total_invalid: number; last_invalid_at: number } | null;
   /** DC-27 P6: our last session attempt with this peer was refused. */
   refused_us?: boolean;
+  doesnt_accept?: boolean;
   /** Completion rule A2: how the last session with this device ended (null: none since start). */
   last_sync?: import("./sync_lines.ts").LastSyncRow | null;
 }

@@ -632,17 +632,6 @@ export async function acceptPairingPayload(opts: {
     const safetyNumber = ps.displaySafetyNumber();
     // TODO(ui): compare across screens (deferred, Appendix B.8 / P12).
     ps.confirmSafetyNumber(safetyNumber, safetyNumber);
-    ps.storeTrust(() =>
-      opts.store.store({
-        // The code identity, which by S1-S3 equals the session identity.
-        deviceId: code.device_id,
-        publicKey: codeKey,
-        // DC-28 §4.5: the name from the ENCRYPTED payload, never the code.
-        announcedName: receivedAnnouncedName(remote.name, code.device_id),
-        pairedAtMs: Date.now(),
-      }),
-    );
-
     const ok = await json.receiveBounded(PAIRING_PAYLOAD_MAX_CIPHER_BYTES);
     const msg = (ok.ok ? ok.value : null) as { kind?: unknown; code?: unknown } | null;
     if (msg?.kind === "PAIRING_REFUSED" && msg.code === "revoked") {
@@ -654,6 +643,18 @@ export async function acceptPairingPayload(opts: {
       // expired mid-ceremony) or answered something else: B.10 "used up".
       throw refused("not_confirmed");
     }
+    // DC-05 B.1a (TD-058): the scanner writes its entry ONLY now, after a
+    // valid PAIRING_OK. Every earlier end leaves the trust store untouched.
+    ps.storeTrust(() =>
+      opts.store.store({
+        // The code identity, which by S1-S3 equals the session identity.
+        deviceId: code.device_id,
+        publicKey: codeKey,
+        // DC-28 §4.5: the name from the ENCRYPTED payload, never the code.
+        announcedName: receivedAnnouncedName(remote.name, code.device_id),
+        pairedAtMs: Date.now(),
+      }),
+    );
     return { peerDeviceId: code.device_id, safetyNumber };
   } catch (err) {
     if (err instanceof PairingError) throw refused(err.code);

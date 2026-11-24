@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "3de65362a33dc7c5ec0d7efc4ecebcb3ac0a7d94" : "unknown",
+    commit: true ? "790fb4ef416b83434e6081e9f1a8db0a2f7b494d" : "unknown",
     dirty: true ? true : false,
-    label: true ? "3de65362a33d-dirty" : "unknown"
+    label: true ? "790fb4ef416b-dirty" : "unknown"
   };
 }
 
@@ -10669,6 +10669,14 @@ async function acceptPairingPayload(opts) {
     ps.verifyRemoteStatic(conn.raw.remoteStaticKey());
     const safetyNumber2 = ps.displaySafetyNumber();
     ps.confirmSafetyNumber(safetyNumber2, safetyNumber2);
+    const ok = await json.receiveBounded(PAIRING_PAYLOAD_MAX_CIPHER_BYTES);
+    const msg = ok.ok ? ok.value : null;
+    if (msg?.kind === "PAIRING_REFUSED" && msg.code === "revoked") {
+      throw new PairingRefusedError();
+    }
+    if (msg?.kind !== "PAIRING_OK") {
+      throw refused("not_confirmed");
+    }
     ps.storeTrust(
       () => opts.store.store({
         // The code identity, which by S1-S3 equals the session identity.
@@ -10679,14 +10687,6 @@ async function acceptPairingPayload(opts) {
         pairedAtMs: Date.now()
       })
     );
-    const ok = await json.receiveBounded(PAIRING_PAYLOAD_MAX_CIPHER_BYTES);
-    const msg = ok.ok ? ok.value : null;
-    if (msg?.kind === "PAIRING_REFUSED" && msg.code === "revoked") {
-      throw new PairingRefusedError();
-    }
-    if (msg?.kind !== "PAIRING_OK") {
-      throw refused("not_confirmed");
-    }
     return { peerDeviceId: code.device_id, safetyNumber: safetyNumber2 };
   } catch (err2) {
     if (err2 instanceof PairingError) throw refused(err2.code);
@@ -12526,11 +12526,12 @@ var SyncManager = class {
   /** DC-27 §4.3: live engine sessions per remote device (to end on unpair). */
   liveSessions = /* @__PURE__ */ new Map();
   /**
-   * DC-27 P6/V8: peers whose LAST session attempt ended "closed after the
-   * handshake, before HELLO" (they refused us at their trust gate). In
-   * memory only: it is a hint, cleared by the next successful session.
+   * DC-27 P6/V8 + TD-058: per peer, how many of OUR dialed sessions in a row
+   * ended "closed after the handshake, before HELLO" (they refused us at
+   * their trust gate). In memory only, by choice: a restart resets it to 0,
+   * which can delay a warning but never invent one (no schema change).
    */
-  refusedBy = /* @__PURE__ */ new Set();
+  refusedBy = /* @__PURE__ */ new Map();
   /**
    * Completion rule A2: what the last session with each paired device ended
    * as, on both sides of a session (dialed or inbound). In memory only; shown
@@ -12717,7 +12718,7 @@ var SyncManager = class {
       if (err2.attempts.length === 0) return `No address is known for ${this.labelOf(peerId)} yet.`;
       for (const a of err2.attempts) if (/incompatible version/i.test(a.detail ?? "")) return classify(a.detail, void 0, false);
       if (err2.attempts.some((a) => a.outcome === "identity_mismatch")) return classify("", "IdentityMismatchError");
-      const session = [...err2.attempts].reverse().find((a) => a.outcome === "session_failed");
+      const session = err2.attempts.find((a) => a.outcome === "session_failed" && /expected HELLO, got closed/i.test(a.detail ?? "")) ?? [...err2.attempts].reverse().find((a) => a.outcome === "session_failed");
       if (session !== void 0) return classify(session.detail ?? "", void 0, true);
       const connect2 = err2.attempts.find((a) => a.detail !== void 0);
       return connect2 !== void 0 ? classify(connect2.detail, void 0, false) : `Could not connect to ${this.labelOf(peerId)}.`;
@@ -12763,6 +12764,17 @@ var SyncManager = class {
     const rawText = failure instanceof Error ? failure.message : String(failure ?? "the sync did not run");
     const peer = stats?.outcome === void 0 ? "unknown" : stats.peerReceived ?? "may_not_have_all";
     const entry = { at_ms: Date.now(), pull, peer };
+    this.storeLastSync(peerId, entry);
+    const text = pull.state === "failed" ? `failed: ${rawText.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200)}` : pull.state === "complete" ? `complete (${pull.received} of ${pull.needed})` : `incomplete (${pull.received} of ${pull.needed}, ${pull.reason ?? "unknown"})`;
+    console.error(
+      `[tide] sync with ${shortDeviceId(peerId)}: ${text}; other device ${peer === "complete" ? "has everything" : peer === "unknown" ? "unknown" : "may not have received everything"}`
+    );
+    return entry;
+  }
+  /** Keep `entry` as the last outcome of `peerId`: in memory and in the local-only row (DC-07 C.3). */
+  storeLastSync(peerId, entry) {
+    const pull = entry.pull;
+    const peer = entry.peer;
     this.lastSync.set(peerId, entry);
     try {
       this.core.db.prepare(
@@ -12782,11 +12794,6 @@ var SyncManager = class {
     } catch (err2) {
       console.error("[tide] last sync outcome not stored:", err2 instanceof Error ? err2.name : "error");
     }
-    const text = pull.state === "failed" ? `failed: ${rawText.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200)}` : pull.state === "complete" ? `complete (${pull.received} of ${pull.needed})` : `incomplete (${pull.received} of ${pull.needed}, ${pull.reason ?? "unknown"})`;
-    console.error(
-      `[tide] sync with ${shortDeviceId(peerId)}: ${text}; other device ${peer === "complete" ? "has everything" : peer === "unknown" ? "unknown" : "may not have received everything"}`
-    );
-    return entry;
   }
   /**
    * Run a sync engine session over an authenticated channel.
@@ -12797,7 +12804,7 @@ var SyncManager = class {
    * a paired peer — scheduler path). A mismatch throws BEFORE runSession, so
    * nothing is exchanged and nothing is persisted (DC-11 §4.6 silent drop).
    */
-  async runEngineSession(session, expectedDeviceId, inbound = false) {
+  async runEngineSession(session, expectedDeviceId, inbound = false, attempt) {
     const remoteKeyBuf = Buffer.from(session.raw.remoteStaticKey());
     let resetOnFailure = false;
     let closed = false;
@@ -12853,8 +12860,17 @@ var SyncManager = class {
           stats = await engine.runSession(session.transport);
           this.refusedBy.delete(trustedRemoteId);
         } catch (err2) {
-          if (err2 instanceof PeerClosedBeforeHelloError && !inbound) {
-            this.refusedBy.add(trustedRemoteId);
+          if (!inbound) {
+            if (err2 instanceof PeerClosedBeforeHelloError) {
+              if (attempt === void 0 || !attempt.refusalCounted) {
+                this.refusedBy.set(trustedRemoteId, (this.refusedBy.get(trustedRemoteId) ?? 0) + 1);
+              }
+              if (attempt !== void 0) attempt.refusalCounted = true;
+            } else if (attempt !== void 0) {
+              attempt.otherFailure = true;
+            } else {
+              this.refusedBy.delete(trustedRemoteId);
+            }
           }
           const own = this.recordSession(
             trustedRemoteId,
@@ -12863,6 +12879,9 @@ var SyncManager = class {
             inbound
           );
           if (typeof err2 === "object" && err2 !== null) ownSessionRecord.set(err2, own);
+          if (!inbound && attempt !== void 0 && err2 instanceof PeerClosedBeforeHelloError) {
+            attempt.refusalRecord ??= own;
+          }
           throw err2;
         }
         if (session.dialEndpoint !== void 0 && !stats.peerRevoked) {
@@ -12955,6 +12974,22 @@ var SyncManager = class {
   /** Number of live engine sessions with `deviceId` (tests, diagnostics). */
   liveSessionCount(deviceId) {
     return this.liveSessions.get(deviceId)?.size ?? 0;
+  }
+  /** TD-058 / DC-05 B.1b: an attempt that never reached the peer (offline, unreachable, identity or own-gate refusal) ends the streak. */
+  noteDialUnreachable(deviceId) {
+    this.refusedBy.delete(deviceId);
+  }
+  /**
+   * TD-058: a completed ceremony with this device ends the old refusal mark
+   * and the stored last outcome (a re-pair must not show the old failure).
+   */
+  noteCeremonyCompleted(deviceId) {
+    this.refusedBy.delete(deviceId);
+    this.lastSync.delete(deviceId);
+    try {
+      this.core.db.prepare("DELETE FROM peer_last_sync WHERE device_id = ?").run(deviceId);
+    } catch {
+    }
   }
   /**
    * DC-27 §4.3 / DC-08 §3.7: once a peer is revoked (locally or by an
@@ -13071,7 +13106,8 @@ var SyncManager = class {
       out.push({
         ...t1,
         paired,
-        refused_us: this.refusedBy.has(id),
+        refused_us: (this.refusedBy.get(id) ?? 0) >= 1,
+        doesnt_accept: (this.refusedBy.get(id) ?? 0) >= REFUSED_STREAK_TO_WARN,
         ...name,
         paired_at: peer ? peer.paired_at * 1e3 : null,
         ladder_label: LADDER_LABELS[t1.level],
@@ -13446,8 +13482,11 @@ var NoCandidateSyncedError = class extends Error {
   }
   attempts;
 };
+var REFUSED_STREAK_TO_WARN = 2;
 async function dialCandidates(sync, deviceId, candidates) {
   const attempts = [];
+  const attempt = { refusalCounted: false, otherFailure: false };
+  let reachedPeer = false;
   for (const { host, port } of candidates) {
     const timeoutMsg = `sync connect timed out waiting for peer ${host}:${port} (no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`;
     let raw;
@@ -13473,11 +13512,14 @@ async function dialCandidates(sync, deviceId, candidates) {
     try {
       const session = await sync.runEngineSession(
         { ...raw, dialEndpoint: { host, port } },
-        deviceId
+        deviceId,
+        false,
+        attempt
       );
       attempts.push({ host, port, outcome: "synced" });
       return { endpoint: { host, port }, attempts, session };
     } catch (err2) {
+      if (!(err2 instanceof IdentityMismatchError) && !(err2 instanceof SyncRefusedError)) reachedPeer = true;
       attempts.push({
         host,
         port,
@@ -13487,6 +13529,10 @@ async function dialCandidates(sync, deviceId, candidates) {
       });
     }
   }
+  if (!reachedPeer) sync.noteDialUnreachable(deviceId);
+  else if (attempt.refusalCounted) {
+    if (attempt.refusalRecord !== void 0) sync.storeLastSync(deviceId, attempt.refusalRecord);
+  } else if (attempt.otherFailure) sync.noteDialUnreachable(deviceId);
   throw new NoCandidateSyncedError(attempts);
 }
 function makeSyncDispatcher(sync, core, endpoints) {
@@ -13557,6 +13603,8 @@ function makeSyncDispatcher(sync, core, endpoints) {
         });
         void offerPromise.then((o) => {
           const handle = { result: o.result, cancel: o.cancel, status: o.status };
+          o.result.then((r) => sync.noteCeremonyCompleted(r.peerDeviceId), () => {
+          });
           sync.trackPairingOffer(handle);
           o.result.catch(() => {
           }).finally(() => {
@@ -13582,6 +13630,9 @@ function makeSyncDispatcher(sync, core, endpoints) {
           name: sync.ownDeviceName ?? void 0,
           // DC-28 P3 (see pairing_offer)
           store: sqlPeerStore(core.db)
+        }).then((r) => {
+          sync.noteCeremonyCompleted(r.peerDeviceId);
+          return r;
         }).then((r) => ({
           peer_device_id: r.peerDeviceId,
           safety_number: r.safetyNumber
@@ -13934,6 +13985,7 @@ if (process.env.VITEST === void 0 && /sidecar\.(mjs|ts|cjs)$/.test(self)) {
 export {
   IdentityMismatchError,
   NoCandidateSyncedError,
+  REFUSED_STREAK_TO_WARN,
   SYNC_CONNECT_TIMEOUT_MS,
   SyncManager,
   SyncRefusedError,
