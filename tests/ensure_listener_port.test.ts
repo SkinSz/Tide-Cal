@@ -15,21 +15,28 @@
 // - PASS = child stays ALIVE through both RPCs. FAIL = the pre-fix crash
 //   signature (child exits code 1 after the unhandled rejection).
 // - Second test asserts normal binding still works on a free port.
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const REPO = path.resolve(__dirname, "..");
 const PORT = 47471; // SYNC_DEFAULT_PORT — the port whose occupancy caused the crash
 
+const madeDirs: string[] = [];
+afterAll(() => {
+  for (const d of madeDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
 function freeDir(): string {
   const dir = path.join(
-    "/tmp",
+    os.tmpdir(),
     "tide-port-test-" + Math.random().toString(36).slice(2, 8),
   );
   fs.mkdirSync(dir, { recursive: true });
+  madeDirs.push(dir);
   return dir;
 }
 

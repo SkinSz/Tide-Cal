@@ -1,6 +1,8 @@
 // QA Agent 1 harness: headless multi-device sync probes + convergence oracle.
 // READ-ONLY wrt production code; all artifacts under /tmp/tide-qa-sync/qa-tmp.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { afterAll } from "vitest";
 
 // noise-c.wasm registers process.on('unhandledRejection') -> process.exit(1)
 // lazily (at wasm init), which kills the vitest worker on any late transport
@@ -37,7 +39,7 @@ import { createSyncEngine } from "../../src/sync/sync_engine.ts";
 import { EventCore } from "../../src/persistence/bridges/event_core.ts";
 import type { SyncTransport } from "../../src/sync/sync_engine.ts";
 
-export const QA_TMP = join("/tmp", "tide-probe-qa", "qa-tmp");
+export const QA_TMP = join(tmpdir(), "tide-probe-qa", "qa-tmp");
 export const RESULTS_DIR = join(QA_TMP, "results");
 
 export interface Device {
@@ -50,13 +52,28 @@ export interface Device {
 
 let runCounter = 0;
 
+// TD-109: device folders are removed when the importing test file ends.
+const madeDevices: Device[] = [];
+afterAll(() => {
+  for (const d of madeDevices.splice(0)) {
+    try {
+      d.core.db.close();
+    } catch {
+      /* already closed */
+    }
+    rmSync(d.dir, { recursive: true, force: true });
+  }
+});
+
 export function makeDevice(tag: string): Device {
   runCounter++;
   const dir = join(QA_TMP, "devices", `${process.pid}-${tag}-${runCounter}-${Math.random().toString(36).slice(2, 8)}`);
   mkdirSync(dir, { recursive: true });
   const identity = loadOrCreateIdentity(dir);
   const core = new EventCore(join(dir, "tide.db"), identity.deviceId);
-  return { tag, dir, core, db: core.db as Database.Database, identity };
+  const d: Device = { tag, dir, core, db: core.db as Database.Database, identity };
+  madeDevices.push(d);
+  return d;
 }
 
 // --- in-memory frame pipe (same semantics as the TCP runtime carrier) ---

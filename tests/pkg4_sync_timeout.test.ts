@@ -43,8 +43,10 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "pkg4-timeout-"));
 });
 
+const peerDirs: string[] = [];
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+  for (const d of peerDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -65,6 +67,7 @@ const IDLE = 300; // injected per-message idle bound (ms) — suite stays fast
 
 function makePeer(name: string): Peer {
   const dir = mkdtempSync(join(tmpdir(), `pkg4-${name}-`));
+  peerDirs.push(dir);
   const identity = loadOrCreateIdentity(dir);
   const core = new EventCore(join(dir, "tide.db"), identity.deviceId);
   const engine = createSyncEngine({

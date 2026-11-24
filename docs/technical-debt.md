@@ -142,7 +142,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-106 | A sync can still report success while changes are missing (unmerged TD-064 fix) | FIXED | TD-064, TD-065 |
 | TD-107 | Any endpoint can trigger or read the protocol version signal (unmerged TD-064 fix) | OPEN | TD-064 |
 | TD-108 | Sync connections stay half-open after a normal end until the peer closes | OPEN | TD-068 |
-| TD-109 | Tests leave temporary folders behind and use a hard-coded /tmp path | OPEN | - |
+| TD-109 | Tests leave temporary folders behind and use a hard-coded /tmp path | FIXED | - |
 | TD-110 | Test suite inventory: levels, stand-ins, duplicates, transport coverage | OPEN | TD-109 |
 | TD-111 | Windows dials a paired device at an unreachable IPv6 link-local address first; sync fails silently | FIXED | TD-105 |
 | TD-112 | Reminder notification text should read "<event> starts in <time>" | OPEN | - |
@@ -1070,14 +1070,15 @@ Count per status:
 - **ID:** TD-109
 - **Title:** Several test helpers create temporary database folders (`/tmp/tide-pkg1-*`) and do not remove them, and `tests/probes/sync_probe_helpers.ts` writes to a fixed `/tmp/tide-probe-qa` path that ignores TMPDIR. On a machine with a size-limited /tmp, leftovers from earlier runs (13,424 folders and about 3 GB observed) filled /tmp until tests failed with "database or disk is full"; two full runs add roughly 160 MB. Fix: remove each temporary folder after the test, and derive all test paths from the operating system's temp directory.
 - **Priority:** 4/10 — MEDIUM (makes the test suite fail on its own leftovers)
-- **Status:** OPEN
-- **Prevention (how test runs will clean up after themselves; not implemented yet, planned as its own small batch):**
+- **Status:** FIXED (branch fix/td109, test-only change): tests/global-setup-tmp.ts (vitest globalSetup) implements Prevention 1-4; helpers pkg1_helpers.ts, pkg4_sync_timeout.test.ts, two_instance_sync.test.ts, probes/sync_probe_helpers.ts (now os.tmpdir() instead of fixed /tmp) and ensure_listener_port.test.ts (also had a hard-coded /tmp) remove their folders; point 5 was already in place (all three callers of buildOldSidecar() call cleanup() in afterAll; verified by reading). Evidence (2026-11-24, Linux): three full runs under the shared lock, each exit 0 with 153 files / 1532 tests passed, each left 0 new tide-*/pkg4-*/tide-oldbuild-* folders in /tmp and no tide-test-* root (before the fix: 369 new folders from two full runs). Guard proven: a test creating /tmp/tide-leak-probe made the run exit 1 with the guard message; removed, run exit 0. Crash safety proven: vitest killed with SIGKILL mid-run left its tide-test-<pid>-* root (305 MB), the next run removed it. Limits: the guard compares against folders present at run start, so another process creating tide-* in /tmp during a run (for example a run of an older checkout) trips it; the three-device harness (not a vitest run) still writes its reports to /tmp/tide-3dev-harness by design; test bundles under dist/ (dc28-, devprof-, bridge-test-, pkg2-, td004-) are outside /tmp and not covered.
+- **Prevention (implemented as described):**
   1. One root per run: a vitest `globalSetup` creates `$TMPDIR/tide-test-<run id>` and sets `TMPDIR` to it for every test worker, so `os.tmpdir()` and `mkdtemp` in every test and helper land below it. Its teardown removes the whole root, also after a failed run.
   2. Crash safety: the same `globalSetup` first removes roots left by earlier runs that were killed (`tide-test-*` folders whose run is no longer alive), so a crashed or interrupted run is cleaned up by the next one.
   3. Helpers clean their own folders: `RealSidecar.stop()` already removes its folder; the helpers that do not (`pkg1`, `pkg4`, `e2e`, `sync_probe_helpers.ts` with its fixed `/tmp/tide-probe-qa`) get `afterEach`/`afterAll` removal and paths from `os.tmpdir()`.
   4. Guard: a check at the end of the run fails if a `tide-*`, `pkg4-*` or `tide-oldbuild-*` folder was created directly in the system temp directory outside the run root, so a new leak shows up as a test failure, not as a full disk.
   5. Old builds: `buildOldSidecar()` (TD-064 tests) returns a `cleanup()`; every caller calls it in `afterAll`.
   Leftovers removed by hand on 2026-11-22: 5,610 `device_identity.key` files and 5,800 test databases in /tmp, each checked first to hold none of the owner's keys or data.
+- **Known limit (OBSERVED 2026-11-24):** crash safety covers FOLDERS only. When a run's main process is killed hard (kill -9), its test workers and the backend processes they started keep running (23 processes observed, about 7 minutes later still alive, holding ports incl. 47471), and the next run fails on busy ports until they are stopped by PID. The next run removes the dead run's folder, but not its processes. Possible follow-up: start test backends so they end with their parent (e.g. a parent-death signal or a watchdog on stdin close), or let the setup stop processes whose working folder lies in a dead run root.
 
 ## TD-110 — Test suite inventory: levels, stand-ins, duplicates, transport coverage
 - **ID:** TD-110

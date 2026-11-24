@@ -8,10 +8,10 @@
 //   3. B's events table must contain the event (applied through the entity
 //      mutator, not just stored as a change record)
 //   4. B mutates back; reverse session must converge both rows
-import { describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test } from "vitest";
 
 (globalThis as { __TIDE_SYNC_DEBUG?: boolean }).__TIDE_SYNC_DEBUG = true;
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -75,8 +75,14 @@ interface Device {
   identity: ReturnType<typeof loadOrCreateIdentity>;
 }
 
+const e2eDirs: string[] = [];
+afterAll(() => {
+  for (const d of e2eDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
 function makeDevice(tag: string): Device {
   const dir = mkdtempSync(join(tmpdir(), `tide-e2e-${tag}-`));
+  e2eDirs.push(dir);
   const dbPath = join(dir, "tide.db");
   // EventCore opens its own handle via openDatabase; identity beside it.
   const identity = loadOrCreateIdentity(dir);
