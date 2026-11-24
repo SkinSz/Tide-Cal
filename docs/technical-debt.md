@@ -156,13 +156,15 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-120 | Small batch after TD-064: each Sync now gets the result of its own sync; Sync now and the device line agree; two wording nits | FIXED | TD-064, TD-117 |
 | TD-121 | Dev backend crashes (SIGSEGV) under Node.js v26.7.0; decide the supported Node version on Linux | MERGED | TD-114 |
 | TD-122 | Tide notifications do not stay in the KDE notification history | OPEN | - |
+| TD-123 | Tests that listen on fixed ports inside the OS ephemeral range fail at random | FIXED | - |
+| TD-124 | Reminders of appointments deleted before 2026-11-19 stay in the reminders table | OPEN | - |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 39 |
-| OPEN | 50 |
+| FIXED | 40 |
+| OPEN | 51 |
 | PARTLY FIXED | 1 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
@@ -170,7 +172,7 @@ Count per status:
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 6 |
 | MERGED | 1 |
-| **Total** | **119** |
+| **Total** | **121** |
 
 ---
 
@@ -1154,3 +1156,15 @@ Count per status:
 - **Priority:** 4/10 — MEDIUM-LOW (reminders are shown, but a missed popup leaves no trace)
 - **Status:** OPEN (OBSERVED on KDE Plasma; cause HYPOTHESIS)
 
+
+## TD-123 — Tests that listen on fixed ports inside the OS ephemeral range fail at random
+- **ID:** TD-123
+- **Title:** About one full `npx vitest run` in four failed with `listen EADDRINUSE` on a fixed test port (also on the base commit). Five tests bound fixed ports 41000-41999 (tests/probes/sc9_tcp.test.ts `41060 + run`, tests/pkg5c_anti_entropy.test.ts `41310 + run`, tests/probes/sc10d.test.ts 41070, tests/probes/anti_entropy_trace.probe.test.ts 41190, tests/probes/race_window.probe.test.ts 41210). On Linux the OS hands out outgoing and "any free port" numbers from 32768-60999 (`/proc/sys/net/ipv4/ip_local_port_range`), so a test running in parallel could be given the same number first. PROVEN by the lead (failures at those exact ports, reproduced on the base commit).
+- **Priority:** 4/10 — MEDIUM (random red runs; no product effect)
+- **Status:** FIXED (2026-11-23, branch fix/test-ports). The five tests now listen on port 0 (the OS picks a free port) and connect to the port read back from `serveSync` (`actualPort`). No production code changed; no assertion, retry or sleep added. Not changed on purpose: tests/ensure_listener_port.test.ts (47471, tests the real default port) and tests/real_sidecar.ts `freePort` (band 31000-31899, below the ephemeral range). Other literal ports in tests are fake addresses that are never bound.
+
+## TD-124 — Reminders of appointments deleted before 2026-11-19 stay in the reminders table
+- **ID:** TD-124
+- **Title:** Deleting an event did not remove its reminders until commit 496f4ef (2026-11-19, `DELETE FROM reminders WHERE entity_id ...` in src/persistence/bridges/event_core.ts). Events deleted before that date left their reminder rows behind. OBSERVED by the lead in the owner's installed Linux database: two reminder rows point to events whose history ends with an event `remove` change (2026-09-03 and 2026-09-07). The leftovers never fire (the alarm engine joins on events), so there is no user-visible effect, only dead rows. Fix direction (owner decision): a one-time, idempotent cleanup that deletes reminders whose event no longer exists. Not implemented.
+- **Priority:** 1/10 — LOW (dead rows, never fire)
+- **Status:** OPEN (OBSERVED; fix needs an owner decision)

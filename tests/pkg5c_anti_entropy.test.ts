@@ -166,11 +166,10 @@ describe("pkg5c: anti-entropy session symmetry (DC-08 §4)", () => {
       const b = makeDevice("CLI");
       pairDevices(a, b);
       for (let i = 0; i < 5; i++) mkEvent(a, `tcp-r${run}-srv-${i}`);
-      const port = 41310 + run;
       // Responder's session is an INDEPENDENT exchange (DC-08 §4) — record its
       // promise; convergence is asserted only after BOTH engine runs complete.
       const serverDone: Array<Promise<unknown>> = [];
-      const srv = await serveSync(a.identity.privateKey, port, (s) => {
+      const srv = await serveSync(a.identity.privateKey, 0, (s) => {
         const eng = createSyncEngine({
           db: a.db,
           selfDeviceId: a.identity.deviceId,
@@ -179,7 +178,7 @@ describe("pkg5c: anti-entropy session symmetry (DC-08 §4)", () => {
         serverDone.push(eng.runSession(s.json as never).catch(() => {}));
       });
       {
-        const s1 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+        const s1 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
         const eng = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
         await eng.runSession(s1.json as never);
         s1.done();
@@ -192,7 +191,7 @@ describe("pkg5c: anti-entropy session symmetry (DC-08 §4)", () => {
       mkEvent(b, `tcp-r${run}-cli-1`);
       mkEvent(b, `tcp-r${run}-cli-2`);
       {
-        const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+        const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
         const eng = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
         await eng.runSession(s2.json as never);
         s2.done();

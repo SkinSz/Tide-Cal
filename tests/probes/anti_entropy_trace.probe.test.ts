@@ -64,14 +64,13 @@ test("phase-2 wire trace over real TCP", async () => {
   const b = makeDevice("CLI");
   pairDevices(a, b);
   for (let i = 0; i < 5; i++) mkEvent(a, `srv-${i}`);
-  const port = 41190;
-  const srv = await serveSync(a.identity.privateKey, port, (s) => {
+  const srv = await serveSync(a.identity.privateKey, 0, (s) => {
     const eng = createSyncEngine({ db: a.db, selfDeviceId: a.identity.deviceId, mutateEntity: makeEntityMutator() });
     eng.runSession(wire("A", s.json) as never).catch((e) => console.log("[A] session err:", String(e).slice(0, 120)));
   });
   // phase 1
   {
-    const s1 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+    const s1 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
     const eng = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
     await eng.runSession(wire("B", s1.json) as never).catch((e) => console.log("[B] p1 err:", String(e).slice(0, 120)));
     s1.done();
@@ -81,7 +80,7 @@ test("phase-2 wire trace over real TCP", async () => {
   mkEvent(b, `cli-2`);
   console.log("=== PHASE 2 TCP: B -> A (SC9 timing) ===");
   {
-    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
     const eng = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
     await eng.runSession(wire("B", s2.json) as never).catch((e) => console.log("[B] p2 err:", String(e).slice(0, 120)));
     s2.done();

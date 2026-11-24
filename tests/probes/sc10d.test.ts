@@ -15,8 +15,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
   const b = makeDevice("CLI");
   pairDevices(a, b);
   for (let i = 0; i < 3; i++) mkEvent(a, `h-ev-${i}`);
-  const port = 41070;
-  const srv = await serveSync(a.identity.privateKey, port, (s) => {
+  const srv = await serveSync(a.identity.privateKey, 0, (s) => {
     const eng = createSyncEngine({ db: a.db, selfDeviceId: a.identity.deviceId, mutateEntity: makeEntityMutator() });
     eng.runSession(s.json as never).then(
       (st) => console.log("[srv] session done", JSON.stringify(st)),
@@ -24,7 +23,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
     );
   });
 
-  const s = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+  const s = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
   const t = Date.now();
   const gold = {
     change_id: `${b.identity.deviceId}:1`, device_id: b.identity.deviceId, local_seq: 1,
@@ -69,7 +68,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
   // follow-up HEALTHY session; race with timeout so evidence is always saved
   let stats2: unknown = "HUNG>5s (see F3)";
   try {
-    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
     const engCli = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
     stats2 = await Promise.race([
       engCli.runSession(s2.json as never),
