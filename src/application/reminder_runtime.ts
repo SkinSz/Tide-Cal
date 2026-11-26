@@ -4,7 +4,8 @@
 //
 // - Delivered reminders are kept in the local table delivered_reminders (DC-07 C.2), one row per
 //   OCCURRENCE (the schedule key carries the occurrence's fire time), loaded into the guard at start.
-// - A record is removed once its occurrence ended and when its appointment is deleted (B.2).
+// - A record is removed once its occurrence ended and when its appointment is deleted (B.2); the same
+//   holds for the local first-seen notes (reminder_first_seen, C.6), which this runtime only reads.
 // - Label (B.3): MISSED exactly when fire time < max(start, now - 30 s).
 // Logs carry schedule keys only, never titles or other calendar content.
 import type Database from "better-sqlite3";
@@ -49,6 +50,11 @@ export function createReminderRuntime(deps: ReminderRuntimeDeps): { tick(): void
         guard.delete(r.schedule_key);
       }
     }
+    // DC-22 C.6: the same moments remove a first-seen note (occurrence ended, appointment deleted).
+    // Only removes: the runtime never writes a note.
+    db.prepare(
+      "DELETE FROM reminder_first_seen WHERE ends_at_ms <= ? OR event_id NOT IN (SELECT event_id FROM events)",
+    ).run(nowMs);
   };
 
   const tick = (): void => {

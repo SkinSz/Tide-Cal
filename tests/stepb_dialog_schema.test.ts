@@ -23,7 +23,6 @@ vi.mock("../frontend/theme.ts", async (orig) => {
   const real = (await orig()) as Record<string, unknown>;
   return { ...real, getTimeFormat: () => rem.fmt };
 });
-import * as realStore from "../frontend/store.ts";
 vi.mock("../frontend/store.ts", async (orig) => {
   const real = (await orig()) as Record<string, unknown>;
   return {
@@ -33,7 +32,7 @@ vi.mock("../frontend/store.ts", async (orig) => {
     clearReminder: async (id: string) => { rem.clears.push(id); },
   };
 });
-import { initDialog } from "../frontend/dialog.ts";
+import { initDialog, normalizeTime } from "../frontend/dialog.ts";
 import * as engine from "../src/application/reminder_engine.ts";
 const DEFAULT_ALL_DAY_REMINDER_TIME = (engine as any).DEFAULT_ALL_DAY_REMINDER_TIME as string;
 import type { CalendarEvent, EventInput, EventStoreBridge } from "../frontend/store.ts";
@@ -86,6 +85,9 @@ class DomEl {
   checked = false;
   shown = false;
   listeners = new Map<string, Set<Listener>>();
+  attrs = new Map<string, string>();
+  setAttribute(name: string, value: string): void { this.attrs.set(name, String(value)); }
+  getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
 
   constructor(public tagName = "div") {
     this.classList = new ClassList(this);
@@ -161,6 +163,23 @@ class DomEl {
   focus() {}
 }
 
+/** A <select> that behaves like the browser's: assigning a value that is not one of its options leaves value "". */
+class SelectEl extends DomEl {
+  options: Array<{ value: string }>;
+  constructor(values: string[], initial: string) {
+    super("select");
+    this.options = values.map((value) => ({ value }));
+    let v = initial;
+    // DomEl declares `value` as an own field; redefine it here as the select's accessor.
+    Object.defineProperty(this, "value", {
+      get: () => v,
+      set: (x: string) => { v = this.options.some((o) => o.value === String(x)) ? String(x) : ""; },
+    });
+  }
+}
+/** the real option values of #ev-remind-minutes in frontend/index.html */
+const REMIND_OPTIONS = ["5", "10", "15", "30", "60", "1440"];
+
 function installDom(): void {
   docListeners.clear();
   byId.clear();
@@ -180,6 +199,7 @@ function installDom(): void {
     },
   };
   (globalThis as { document?: unknown }).document = doc;
+  byId.set("ev-remind-minutes", new SelectEl(REMIND_OPTIONS, "15"));
 }
 
 
@@ -234,11 +254,13 @@ async function toggleWholeDay(on: boolean): Promise<void> {
 }
 function tick(on: boolean): void { el("ev-remind-on").checked = on; el("ev-remind-on").dispatch("change"); }
 /** capture the inline error line the dialog shows above the footer */
+const errorNodes: DomEl[] = [];
 function captureErrors(): string[] {
   const msgs: string[] = [];
+  errorNodes.length = 0;
   const dlgEl = el("event-dialog") as unknown as { querySelector: (s: string) => unknown };
   const orig = dlgEl.querySelector.bind(dlgEl);
-  const menu = { parentElement: { insertBefore: (n: { textContent: string }) => { msgs.push(n.textContent); } } };
+  const menu = { parentElement: { insertBefore: (n: DomEl) => { msgs.push(n.textContent); errorNodes.push(n); } } };
   dlgEl.querySelector = (s: string) => (s === "menu" ? menu : orig(s));
   return msgs;
 }
@@ -307,12 +329,15 @@ describe("B14 dialog: whole-day events offer 'Remind me the day before at [time]
     expect(rem.sets).toEqual([]);
   });
 
-  test("B14: invalid text blocks Save with 'Enter a time like 20:00.' (nothing is written)", async () => {
+  // M4 (owner: the contract wins over S-6): C.12 says the time box is the "Same control as Start", so it accepts and
+  // normalises exactly what Start's normalizeTime does (frontend/dialog.ts) and rejects what Start rejects.
+  test("B14: invalid text (what Start rejects) blocks Save with 'Enter a time like 20:00.' (nothing is written); the error is announced (role=alert)", async () => {
     rem.get = null;
     await openOn(evt(true));
     const errors = captureErrors();
     tick(true);
-    for (const bad of ["25:00", "8", "abc", ""]) {
+    for (const bad of ["25:00", "24:00", "12:60", "930", "abc", "", "  "]) {
+      expect(normalizeTime(bad), `precondition: Start rejects '${bad}'`).toBeNull();
       el("ev-remind-time").value = bad;
       await save();
       expect(updates, `'${bad}' blocks the save`).toHaveLength(0);
@@ -320,6 +345,23 @@ describe("B14 dialog: whole-day events offer 'Remind me the day before at [time]
     }
     expect(errors.length).toBeGreaterThan(0);
     expect(errors.every((m) => m === "Enter a time like 20:00.")).toBe(true);
+    expect(errorNodes.every((n) => n.getAttribute("role") === "alert"), "N1: the real setAttribute('role','alert') path ran").toBe(true);
+  });
+
+  test("B14: the time box accepts everything Start accepts and saves Start's normalised 24-hour value", async () => {
+    rem.get = null;
+    for (const input of ["9", "8:00", "20", "9:5", "21.30", "9h30", "9:30pm", "9pm", "12am", "at 9", " 7:15 "]) {
+      const want = normalizeTime(input);
+      expect(want, `precondition: Start accepts '${input}'`).not.toBeNull();
+      rem.sets.length = 0;
+      updates.length = 0;
+      await openOn(evt(true));
+      tick(true);
+      el("ev-remind-time").value = input;
+      await save();
+      expect(updates, `'${input}' does not block the save`).toHaveLength(1);
+      expect(rem.sets, `'${input}' is saved as ${want}`).toEqual([["evt-1", 0, want]]);
+    }
   });
 
   test("B14: the time box follows the 24h / 12h setting: AM/PM toggle only in 12-hour mode", async () => {
@@ -352,14 +394,41 @@ describe("B14 dialog: whole-day events offer 'Remind me the day before at [time]
   });
 });
 
+describe("M2 (minutes list default): a stored minutes value that is not a list option shows the default 15 and saves 15", () => {
+  const sel = (): SelectEl => el("ev-remind-minutes") as unknown as SelectEl;
+  test("M2: whole-day reminder (stored minutes 0), reopened, Whole day unticked, reminder still ticked -> list shows 15; saving writes minutes 15", async () => {
+    rem.get = { minutesBefore: 0, enabled: true, atTime: "21:30", count: 1 };
+    await openOn(evt(true));
+    expect(el("ev-remind-on").checked).toBe(true);
+    await toggleWholeDay(false);
+    el("ev-start-t").value = "09:00"; el("ev-end-t").value = "10:00"; // the event becomes a timed one
+    expect(el("ev-remind-on").checked, "reminder still ticked").toBe(true);
+    expect(sel().value, "the list shows its default, not an empty / zero choice").toBe("15");
+    await save();
+    expect(updates, "the save went through").toHaveLength(1);
+    expect(rem.sets).toEqual([["evt-1", 15, undefined]]);
+  });
+  test("M2: any stored value that is not an option (45, 7, 0) shows 15; a stored option (30, 1440) is shown as is", async () => {
+    for (const [stored, shown] of [[45, "15"], [7, "15"], [0, "15"], [30, "30"], [1440, "1440"], [5, "5"]] as const) {
+      rem.get = { minutesBefore: stored, enabled: true, count: 1 };
+      await openOn(evt(false));
+      expect(sel().value, `stored ${stored}`).toBe(shown);
+    }
+  });
+});
+
 describe("B14 store call carries at_time", () => {
   test("B14: setReminder(id, 0, '21:30') invokes set_reminder with at_time; without a time the field is absent or null", async () => {
+    // The REAL store (vi.importActual bypasses the partial mock above); only @tauri-apps/api/core is mocked.
+    const realStore = (await vi.importActual("../frontend/store.ts")) as { setReminder: (id: string, m: number, at?: string | null) => Promise<void> };
     rem.invokes.length = 0;
-    await (realStore as any).setReminder("e1", 0, "21:30");
-    await (realStore as any).setReminder("e1", 15);
+    await realStore.setReminder("e1", 0, "21:30");
+    await realStore.setReminder("e1", 15);
     const calls = rem.invokes.filter(([c]) => c === "set_reminder").map(([, a]) => a);
     expect(calls[0]).toEqual({ event_id: "e1", minutes_before: 0, enabled: true, at_time: "21:30" });
-    expect(calls[1]!.at_time ?? null, "timed save clears at_time").toBeNull();
+    expect(calls, "both calls reached the mocked invoke").toHaveLength(2);
+    expect(calls[1]!.at_time ?? null, "timed save: no at_time (absent or null)").toBeNull();
+    expect(calls[1]!.minutes_before).toBe(15);
   });
 });
 

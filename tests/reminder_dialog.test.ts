@@ -1,14 +1,13 @@
-// Reminder rows in the event dialog: the "Remind me" option is
-// HIDDEN for whole-day events, saving a whole-day event leaves existing reminders
-// untouched and writes no reminder change, and the "N reminders" notice is shown
-// whenever the option is offered (it reappears when "Whole day" is unticked).
-// Same DOM stub as tests/recurrence_uncheck.test.ts; the reminder store calls are
+// Reminder rows in the event dialog (Step B, DC-22 C.10/C.12): the "Remind me" option is offered for whole-day events
+// too (time box instead of the minutes list), saving follows the checkbox for both kinds, and the "N reminders"
+// notice is shown for both. Same DOM stub as tests/recurrence_uncheck.test.ts; the reminder store calls are
 // recorded by a partial mock of frontend/store.ts.
 import { describe, expect, test, beforeEach, afterEach, vi } from "vitest";
 
 const rem = vi.hoisted(() => ({
-  get: null as null | { minutesBefore: number; enabled: boolean; count?: number },
+  get: null as null | { minutesBefore: number; enabled: boolean; atTime?: string | null; count?: number },
   sets: [] as Array<[string, number]>,
+  times: [] as Array<string | undefined>, // the at_time argument of each setReminder call (Step B, C.12)
   clears: [] as string[],
 }));
 vi.mock("../frontend/store.ts", async (orig) => {
@@ -16,7 +15,7 @@ vi.mock("../frontend/store.ts", async (orig) => {
   return {
     ...real,
     getReminder: async () => rem.get,
-    setReminder: async (id: string, m: number) => { rem.sets.push([id, m]); },
+    setReminder: async (id: string, m: number, at?: string | null) => { rem.sets.push([id, m]); rem.times.push(at ?? undefined); },
     clearReminder: async (id: string) => { rem.clears.push(id); },
   };
 });
@@ -71,6 +70,9 @@ class DomEl {
   checked = false;
   shown = false;
   listeners = new Map<string, Set<Listener>>();
+  attrs = new Map<string, string>();
+  setAttribute(name: string, value: string): void { this.attrs.set(name, String(value)); }
+  getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
 
   constructor(public tagName = "div") {
     this.classList = new ClassList(this);
@@ -191,6 +193,7 @@ beforeEach(() => {
   updates.length = 0;
   rem.get = null;
   rem.sets.length = 0;
+  rem.times.length = 0;
   rem.clears.length = 0;
   initDialog();
 });
@@ -220,28 +223,40 @@ async function save(): Promise<void> {
 }
 
 describe("reminder option in the event dialog", () => {
-  test("the option is hidden for a whole-day event and shown for a timed one", async () => {
+  test("the option is shown for a whole-day event (time box, no minutes list) and for a timed one (minutes list, no time box)", async () => {
     await openOn(evt(true));
-    expect(rowDisplay()).toBe("none");
+    expect(rowDisplay()).toBe("");
+    expect(byId.get("ev-remind-minutes")!.style.display).toBe("none");
+    expect(byId.get("ev-remind-time")!.style.display ?? "").not.toBe("none");
     await openOn(evt(false));
     expect(rowDisplay()).toBe("");
+    expect(byId.get("ev-remind-minutes")!.style.display ?? "").not.toBe("none");
+    expect(byId.get("ev-remind-time")!.style.display).toBe("none");
   });
 
-  test("saving a whole-day event leaves its existing reminder alone: no set, no clear", async () => {
-    rem.get = { minutesBefore: 15, enabled: true, count: 1 };
+  test("saving a whole-day event follows the checkbox: ticked writes minutes 0 and the shown time (an old reminder without a time shows 20:00), unticked clears", async () => {
+    rem.get = { minutesBefore: 15, enabled: true, atTime: null, count: 1 };
     await openOn(evt(true));
     await save();
     expect(updates.length).toBe(1); // the save itself went through
-    expect(rem.sets).toEqual([]);
+    expect(rem.sets).toEqual([["evt-1", 0]]);
+    expect(rem.times).toEqual(["20:00"]);
     expect(rem.clears).toEqual([]);
+    byId.get("ev-remind-on")!.checked = false;
+    await save();
+    expect(rem.clears).toEqual(["evt-1"]);
+    expect(rem.sets, "unticked: nothing more is set").toEqual([["evt-1", 0]]);
   });
 
-  test("ticking Whole day on a timed event and saving also leaves the reminder alone", async () => {
+  test("ticking Whole day on a timed event with a reminder and saving keeps the ticked state: writes minutes 0 and the default time 20:00", async () => {
     rem.get = { minutesBefore: 15, enabled: true, count: 1 };
     await openOn(evt(false));
     await toggleWholeDay(true);
+    expect(rowDisplay(), "the row stays, swapped to the time box").toBe("");
+    expect(byId.get("ev-remind-on")!.checked, "ticked state kept").toBe(true);
     await save();
-    expect(rem.sets).toEqual([]);
+    expect(rem.sets).toEqual([["evt-1", 0]]);
+    expect(rem.times).toEqual(["20:00"]);
     expect(rem.clears).toEqual([]);
   });
 
@@ -255,14 +270,16 @@ describe("reminder option in the event dialog", () => {
     expect(rem.clears).toEqual(["evt-1"]);
   });
 
-  test("the 'N reminders' notice shows, hides while Whole day is ticked, and shows again when unticked", async () => {
+  test("the 'N reminders' notice shows for timed AND whole-day events and stays while Whole day is toggled (C.12)", async () => {
     rem.get = { minutesBefore: 15, enabled: true, count: 2 };
     await openOn(evt(false));
     expect(noteHidden()).toBe(false);
     expect(byId.get("ev-remind-note")!.textContent).toBe("This event has 2 reminders. Saving keeps only this one.");
     await toggleWholeDay(true);
-    expect(noteHidden()).toBe(true);
+    expect(noteHidden(), "whole-day events show the notice too").toBe(false);
     await toggleWholeDay(false);
+    expect(noteHidden()).toBe(false);
+    await openOn(evt(true));
     expect(noteHidden()).toBe(false);
   });
 

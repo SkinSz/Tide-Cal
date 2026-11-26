@@ -264,15 +264,22 @@ export function listSeries(): Promise<SeriesRow[]> {
 /** Read one event's reminder, or null (no reminder configured). */
 export function getReminder(
   eventId: string,
-): Promise<{ minutesBefore: number; enabled: boolean; count?: number } | null> {
-  return invoke<{ minutesBefore: number; enabled: boolean; count?: number } | null>("get_reminder", {
+): Promise<{ minutesBefore: number; enabled: boolean; atTime?: string | null; count?: number } | null> {
+  return invoke<{ minutesBefore: number; enabled: boolean; atTime?: string | null; count?: number } | null>("get_reminder", {
     event_id: eventId,
   });
 }
 
 /** Create-or-update the event's reminder member (DC-22 D5). */
-export function setReminder(eventId: string, minutesBefore: number): Promise<void> {
-  return invoke("set_reminder", { event_id: eventId, minutes_before: minutesBefore, enabled: true });
+export function setReminder(eventId: string, minutesBefore: number, atTime?: string | null): Promise<void> {
+  // atTime ("HH:MM", 24-hour) is for whole-day reminders (DC-22 C.1). Absent: the field is left out, and saving
+  // clears an earlier time.
+  return invoke("set_reminder", {
+    event_id: eventId,
+    minutes_before: minutesBefore,
+    enabled: true,
+    ...(atTime != null ? { at_time: atTime } : {}),
+  });
 }
 
 /** Remove the event's reminder member. */

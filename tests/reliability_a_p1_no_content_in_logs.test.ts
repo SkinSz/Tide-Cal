@@ -183,19 +183,19 @@ describe("P1: no calendar content in the backend's error output (real processes)
     await stopKeepData(b);
     await expect(syncWith(a, b, { timeoutMs: 20_000 })).rejects.toThrow();
 
-    // --- reminder: a reminder whose fire time already passed (fire-time rows backdated while A is down)
+    // --- reminder: known BEFORE its moment, the service is down over the moment, restarts while the appointment
+    // still runs -> delivered as MISSED (Step B C.6/C.13: a reminder first seen after its moment would stay silent,
+    // so it must be created before the moment).
+    // Deterministic: no waiting on the real clock. The reminder is set 9 minutes before its moment; the service then
+    // restarts with its own clock (TIDE_TEST_CLOCK_OFFSET_MS, SEAMS S-4) 20 minutes ahead: the moment lies before the
+    // service start (down over it) and the appointment (1 hour, starting in 10 minutes) is still running.
+    const remindStart = Date.now() + 10 * 60_000;
     const r = await a.rpc("create_event", {
-      input: { title: M.remind, description: M.description, startMs: Date.now() + 40 * 60_000, endMs: Date.now() + 100 * 60_000, allDay: false },
+      input: { title: M.remind, description: M.description, startMs: remindStart, endMs: remindStart + HOUR, allDay: false },
     });
-    await a.rpc("set_reminder", { event_id: r.id, minutes_before: 60, enabled: true });
+    await a.rpc("set_reminder", { event_id: r.id, minutes_before: 1, enabled: true });
     await stopKeepData(a);
-    {
-      const db = new Database(join(a.dir, "tide.db"));
-      db.prepare("UPDATE reminders SET updated_hlc = 1 WHERE entity_id = ?").run(r.id);
-      // start-up replays reminder rows from history: backdate the history too
-      db.prepare("UPDATE changes SET hlc_timestamp = 1 WHERE entity_id = ? AND entity_type = 'reminder'").run(r.id);
-      db.close();
-    }
+    a.extraEnv.TIDE_TEST_CLOCK_OFFSET_MS = String(20 * 60_000);
     const reminderMark = a.stderr.length;
     await startAgain(a);
     // the initial reminder check runs at start; wait for its dispatch line

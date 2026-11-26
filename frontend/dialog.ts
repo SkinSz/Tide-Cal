@@ -30,6 +30,7 @@ import {
   wallStamp,
 } from "./recurrence_edit.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
+import { DEFAULT_ALL_DAY_REMINDER_TIME } from "../src/application/reminder_engine.ts";
 import { occurrenceOf } from "./calendar.ts";
 
 const dlg = () => document.getElementById("event-dialog") as HTMLDialogElement;
@@ -349,22 +350,21 @@ let reminderLookup: "loading" | "loaded" | "failed" = "loaded";
 let reminderLookupToken = 0;
 
 /**
- * Shown whenever the event holds more than one reminder and the reminder
- * option is offered (not whole-day), so it is on screen before any save that
- * removes reminders. "Remind me" ticked: saving keeps the shown one and
+ * Shown whenever the event holds more than one reminder (timed or whole-day),
+ * so it is on screen before any save that removes reminders. "Remind me" ticked: saving keeps the shown one and
  * removes the others. Unticked: saving removes all of them.
  */
 function syncReminderNote(): void {
   const note = field<HTMLParagraphElement>("ev-remind-note");
-  if (reminderLookup === "loading" && !wholeDay()) {
+  if (reminderLookup === "loading") {
     note.textContent =
       "Loading this event's reminders. Until they have loaded, saving leaves them as they are.";
     note.hidden = false;
-  } else if (reminderLookup === "failed" && !wholeDay()) {
+  } else if (reminderLookup === "failed") {
     note.textContent =
       "This event's reminders could not be loaded. Saving leaves them as they are.";
     note.hidden = false;
-  } else if (reminderCount > 1 && !wholeDay()) {
+  } else if (reminderCount > 1) {
     note.textContent = field<HTMLInputElement>("ev-remind-on").checked
       ? `This event has ${reminderCount} reminders. Saving keeps only this one.`
       : `Saving removes all ${reminderCount} reminders.`;
@@ -374,11 +374,30 @@ function syncReminderNote(): void {
   }
 }
 
+/** DC-22 C.12: ticking "Remind me" on a whole-day event pre-fills the default time when the box is empty. */
+function syncReminderTimeDefault(): void {
+  const box = field<HTMLInputElement>("ev-remind-time");
+  if (wholeDay() && field<HTMLInputElement>("ev-remind-on").checked && box.value.trim() === "") {
+    box.value = DEFAULT_ALL_DAY_REMINDER_TIME;
+  }
+  syncAmPmToggles();
+}
+
+/** DC-22 C.1: the SAVED reminder time is "HH:MM", 24-hour, zero-padded (what normalizeTime returns; typed input is normalised like Start first). */
+const REMINDER_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
 function syncTimeVisibility(): void {
   const row = field<HTMLDivElement>("ev-time-row");
   row.style.display = wholeDay() ? "none" : "";
-  // Reminders are not offered for whole-day events (they would never fire).
-  field<HTMLLabelElement>("ev-remind-row").style.display = wholeDay() ? "none" : "";
+  // DC-22 C.12: a whole-day event offers "Remind me the day before at [time]"; a timed one the minutes list.
+  // Switching Whole day swaps the two controls; the ticked state is kept.
+  field<HTMLLabelElement>("ev-remind-row").style.display = "";
+  const wd = wholeDay();
+  field<HTMLSpanElement>("ev-remind-text").textContent = wd ? "Remind me the day before at" : "Remind me";
+  field<HTMLSelectElement>("ev-remind-minutes").style.display = wd ? "none" : "";
+  field<HTMLInputElement>("ev-remind-time").style.display = wd ? "" : "none";
+  field<HTMLSpanElement>("ev-remind-time-wrap").style.display = wd ? "" : "none";
+  syncReminderTimeDefault();
   syncReminderNote();
   syncAmPmToggles();
 }
@@ -393,7 +412,9 @@ function syncTimeVisibility(): void {
 function syncAmPmToggles(): void {
   const twelve = getTimeFormat() === "12h";
   for (const btn of dlg().querySelectorAll<HTMLButtonElement>(".ampm-toggle")) {
-    btn.hidden = !twelve || wholeDay();
+    // The reminder time box follows the same rule as Start, but it is the one time field a whole-day event shows.
+    const hideForDay = btn.dataset.for === "ev-remind-time" ? !wholeDay() : wholeDay();
+    btn.hidden = !twelve || hideForDay;
     if (twelve) syncAmPmLabel(btn);
   }
 }
@@ -582,6 +603,7 @@ function openFor(date: Date, existing?: CalendarEvent): void {
   // Save writes whatever the checkbox shows at click time).
   field<HTMLInputElement>("ev-remind-on").checked = false;
   field<HTMLSelectElement>("ev-remind-minutes").value = "15";
+  field<HTMLInputElement>("ev-remind-time").value = "";
   reminderCount = 0;
   reminderLookup = existing ? "loading" : "loaded";
   const lookupToken = ++reminderLookupToken;
@@ -593,7 +615,13 @@ function openFor(date: Date, existing?: CalendarEvent): void {
         reminderLookup = "loaded";
         if (rem && rem.enabled) {
           field<HTMLInputElement>("ev-remind-on").checked = true;
-          field<HTMLSelectElement>("ev-remind-minutes").value = String(rem.minutesBefore);
+          // A stored value that is not a list option (0 after a whole-day reminder) shows the default 15.
+          const minutesSel = field<HTMLSelectElement>("ev-remind-minutes");
+          minutesSel.value = String(rem.minutesBefore);
+          if (minutesSel.value !== String(rem.minutesBefore)) minutesSel.value = "15"; // not an option: the select refuses it
+          // A reminder without a time counts as the default (DC-22 C.2); the dialog shows it.
+          field<HTMLInputElement>("ev-remind-time").value = rem.atTime ?? DEFAULT_ALL_DAY_REMINDER_TIME;
+          syncAmPmToggles();
         }
         // Several reminders (added on different devices): the dialog shows the
         // first by a fixed rule (same on every device) and says so before saving.
@@ -693,7 +721,10 @@ export function initDialog(): void {
   });
 
   field("ev-allday").addEventListener("change", syncTimeVisibility);
-  field("ev-remind-on").addEventListener("change", syncReminderNote);
+  field("ev-remind-on").addEventListener("change", () => {
+    syncReminderTimeDefault();
+    syncReminderNote();
+  });
 
   // DC-12 rule builder: freq select, interval, weekday toggles.
   field("ev-repeat").addEventListener("change", syncRepeatVisibility);
@@ -791,10 +822,24 @@ export function initDialog(): void {
       // snapshot (lookup state of THIS open plus the checkbox values at click
       // time) is used after the awaits, so a lookup answer that arrives while
       // the save is running cannot cause a reminder write.
-      const reminderWrite: { on: true; minutes: number } | { on: false } | null =
-        !wholeDay() && reminderLookup === "loaded"
+      // Whole-day: minutes 0 and the time shown in the box (24-hour "HH:MM", checked BEFORE anything is written).
+      let reminderTime: string | undefined;
+      if (wholeDay() && reminderLookup === "loaded" && field<HTMLInputElement>("ev-remind-on").checked) {
+        // Same acceptance and normalisation as Start (normalizeTime); the saved value is 24-hour "HH:MM".
+        const t = normalizeTime(field<HTMLInputElement>("ev-remind-time").value);
+        if (t === null || !REMINDER_TIME_RE.test(t)) {
+          field<HTMLInputElement>("ev-remind-time").focus();
+          showInlineError("Enter a time like 20:00.");
+          return;
+        }
+        reminderTime = t;
+      }
+      const reminderWrite: { on: true; minutes: number; atTime?: string } | { on: false } | null =
+        reminderLookup === "loaded"
           ? field<HTMLInputElement>("ev-remind-on").checked
-            ? { on: true, minutes: Number(field<HTMLSelectElement>("ev-remind-minutes").value) }
+            ? wholeDay()
+              ? { on: true, minutes: 0, atTime: reminderTime }
+              : { on: true, minutes: Number(field<HTMLSelectElement>("ev-remind-minutes").value) }
             : { on: false }
           : null;
       // Mandatory end date (owner decision, 2026-08-31): every built rule
@@ -941,14 +986,13 @@ export function initDialog(): void {
               await updateSeriesRule(currentSeries.seriesId, rule);
             }
           }
-          // DC-22: reminder member follows the checkbox (update path). The option
-          // is hidden for whole-day events; saving one leaves any existing
-          // reminder untouched and writes no reminder change.
+          // DC-22: reminder member follows the checkbox (update path), for timed and
+          // whole-day events alike (C.10).
           // TD-087: and only once the lookup has returned; otherwise the
           // checkbox is an unloaded default and the reminders are left alone.
           if (reminderWrite) {
             if (reminderWrite.on) {
-              await setReminder(id, reminderWrite.minutes);
+              await setReminder(id, reminderWrite.minutes, reminderWrite.atTime);
             } else {
               await clearReminder(id);
             }
@@ -961,7 +1005,7 @@ export function initDialog(): void {
           );
           // DC-22: reminder member follows the checkbox (create path).
           if (reminderWrite?.on) {
-            await setReminder(saved.id, reminderWrite.minutes);
+            await setReminder(saved.id, reminderWrite.minutes, reminderWrite.atTime);
           }
         }
         dlg().close();

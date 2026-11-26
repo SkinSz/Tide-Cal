@@ -25,6 +25,17 @@ export async function setClock(d: RealSidecar, targetMs: number): Promise<void> 
   clockOff.set(d, off);
   await d.restart({ TIDE_TEST_CLOCK_OFFSET_MS: String(off) });
 }
+/**
+ * Restart so that the device's own clock stands LEAD_MS before `momentMs` when the process starts. The offset is
+ * computed before the restart, so the real start is later by the restart time D: the moment is still ahead of the
+ * service start (hence ON TIME, Step A: MISSED only when fire time < max(service start, now - 30 s)) as long as
+ * D < LEAD_MS, and the check timer (300 ms) is far inside the 30 s tolerance. A generous lead makes that
+ * independent of machine load; the price is the wait of about LEAD_MS.
+ */
+export const LEAD_MS = 60_000;
+export async function setClockBefore(d: RealSidecar, momentMs: number, leadMs = LEAD_MS): Promise<void> {
+  await setClock(d, momentMs - leadMs);
+}
 export const nowOf = (d: RealSidecar): number => Date.now() + (clockOff.get(d) ?? 0);
 
 /** Stop the process but keep its data folder (to edit the database offline, like a damaged/foreign history). */

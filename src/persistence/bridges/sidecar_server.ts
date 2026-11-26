@@ -1354,9 +1354,14 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
           fail("set_reminder: args.minutes_before must be a non-negative integer");
         }
         if (typeof args.enabled !== "boolean") fail("set_reminder: args.enabled must be a boolean");
+        // DC-22 C.1: optional time of day for a whole-day reminder ("HH:MM"); absent/null = none.
+        if (args.at_time !== undefined && args.at_time !== null && typeof args.at_time !== "string") {
+          fail("set_reminder: args.at_time must be a string or null");
+        }
         core.setReminder(args.event_id as string, {
           minutesBefore: args.minutes_before as number,
           enabled: args.enabled as boolean,
+          atTime: (args.at_time as string | null | undefined) ?? null,
         });
         return { set: true };
       }
@@ -2080,6 +2085,15 @@ export async function handleLine(
 }
 
 function main(): void {
+  // Test seam (SEAMS S-4): shift this process's own clock by a whole number of milliseconds, once, before
+  // anything reads it (the reminder runtime receives `now: Date.now` afterwards). Unset or invalid: no change.
+  const clockOffsetRaw = process.env.TIDE_TEST_CLOCK_OFFSET_MS;
+  if (clockOffsetRaw !== undefined && /^-?\d+$/.test(clockOffsetRaw.trim())) {
+    const offsetMs = Number(clockOffsetRaw.trim());
+    const realDateNow = Date.now.bind(Date);
+    Date.now = (): number => realDateNow() + offsetMs;
+    console.error("[tide] test clock offset active");
+  }
   const dbPath = process.env.TIDE_DB_PATH;
   if (!dbPath) {
     console.error("tide-sidecar: TIDE_DB_PATH is required");

@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { DDL, SCHEMA_VERSION } from "./schema.ts";
 import { announcedNameFromPeer } from "../domain/device_names.ts";
+import { applyWithFirstSeen } from "./reminder_first_seen.ts";
 import { revokedCutoffs } from "../security/revocation_store.ts";
 import {
   changeId,
@@ -74,6 +75,8 @@ function initializeSchema(db: Database.Database): void {
     db.transaction(() => ensureHeldChangesSchema(db))();
     // v12 local-only tables: additive, idempotent repair.
     db.transaction(() => ensureLocalOnlyTablesV12(db))();
+    // v13 (reminders.at_time, reminder_first_seen): additive, idempotent repair.
+    db.transaction(() => ensureReminderTimeSchemaV13(db))();
   } else if (row.version < SCHEMA_VERSION) {
     // Forward migrations (run oldest-first, inside one transaction).
     const tx = db.transaction(() => {
@@ -225,10 +228,29 @@ function initializeSchema(db: Database.Database): void {
         // v12: local-only tables delivered_reminders + peer_last_sync (DC-07 C.1): additive.
         ensureLocalOnlyTablesV12(db);
       }
+      if (row!.version < 13) {
+        // v13: reminders.at_time + local-only reminder_first_seen (DC-07 amendment D): additive, no rows inserted.
+        ensureReminderTimeSchemaV13(db);
+      }
       db.prepare("UPDATE schema_version SET version = ?").run(SCHEMA_VERSION);
     });
     tx();
   }
+}
+
+/** DC-07 amendment D (schema 13), same DDL as schema.ts: additive, idempotent. Inserts no rows. */
+function ensureReminderTimeSchemaV13(db: Database.Database): void {
+  const hasReminders =
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reminders'").get() !== undefined;
+  if (hasReminders) {
+    const cols = (db.prepare("PRAGMA table_info(reminders)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!cols.includes("at_time")) db.exec("ALTER TABLE reminders ADD COLUMN at_time TEXT");
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS reminder_first_seen (
+    schedule_key  TEXT PRIMARY KEY,
+    event_id      TEXT NOT NULL,
+    first_seen_ms INTEGER NOT NULL,
+    ends_at_ms    INTEGER NOT NULL)`);
 }
 
 /** DC-07 C.1-C.3 local-only tables (same DDL as schema.ts): additive, idempotent. */
@@ -554,7 +576,7 @@ export function createLocalChange(
       schema_version: 1,
     };
 
-    mutate?.(db, record);
+    if (mutate !== undefined) applyWithFirstSeen(db, record, () => mutate(db, record)); // DC-22 C.6: first-seen note, same transaction
     insertChange.run(serializeChange(record));
     // Pkg1: durable version state rides the same T1 transaction (INV-1a).
     recordEntityVersion(db, record);
@@ -854,6 +876,10 @@ function recordConflictRow(
  * returns "target_absent".
  */
 export type MutateResult = "target_absent" | void;
+/**
+ * A mutator may run TWICE for one change (applyWithFirstSeen rolls back to a savepoint and re-applies when it
+ * needs the pre-change reminder schedule), so it must only write database rows: no side effects outside the db.
+ */
 export type EntityMutator = (
   db: Database.Database,
   record: ChangeRecord,
@@ -1181,7 +1207,7 @@ export function reapplyQuarantinedInPlace(
       }
       const det = detectAndRecordConflict(db, record);
       if (det === "apply") {
-        const res = mutate?.(db, record);
+        const res = applyWithFirstSeen(db, record, () => mutate?.(db, record)); // DC-22 C.6
         if (res === "target_absent") {
           const pre = prerequisiteState(db, record);
           if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
@@ -1337,7 +1363,7 @@ export function applyRemoteChangeDetailed(
             //                 clocks below still advance.
             const det = detectAndRecordConflict(db, record);
             if (det === "apply") {
-              const res = mutate?.(db, record);
+              const res = applyWithFirstSeen(db, record, () => mutate?.(db, record)); // DC-22 C.6
               if (res === "target_absent") {
                 // Target row missing: decide by causal readiness (DC-02).
                 const pre = prerequisiteState(db, record);

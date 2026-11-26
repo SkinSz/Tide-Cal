@@ -10,7 +10,7 @@
 import type { Database } from "better-sqlite3";
 import type { ChangeRecord } from "../../sync/change_record.ts";
 import type { MutateResult } from "../database.ts";
-import { deleteReminderRow, upsertReminderRow } from "./event_core.ts";
+import { deleteReminderRow, isReminderTime, upsertReminderRow } from "./event_core.ts";
 
 const MEMBER_PATH = /^reminders\.(.+)$/;
 
@@ -37,9 +37,9 @@ export function applyReminderChangeDetailed(db: Database, record: ChangeRecord):
     return "target_absent";
   }
   const row = db
-    .prepare("SELECT entity_id, minutes_before, enabled, updated_hlc FROM reminders WHERE member_id = ?")
+    .prepare("SELECT entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE member_id = ?")
     .get(memberId) as
-    | { entity_id: string; minutes_before: number; enabled: number | null; updated_hlc: number }
+    | { entity_id: string; minutes_before: number; enabled: number | null; updated_hlc: number; at_time: string | null }
     | undefined;
   if (record.operation === "member_remove") {
     // Delete by member id, only if it belongs to this event.
@@ -48,18 +48,21 @@ export function applyReminderChangeDetailed(db: Database, record: ChangeRecord):
     return "written";
   }
   if (record.operation !== "member_add" && record.operation !== "member_update") return "ignored";
-  const v = (record.payload as { value?: { minutes_before?: unknown; enabled?: unknown } }).value;
+  const v = (record.payload as { value?: { minutes_before?: unknown; enabled?: unknown; at_time?: unknown } }).value;
   if (!v || typeof v !== "object") return "ignored";
   const minutes = v.minutes_before;
   if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 0) return "ignored";
   const enabled = v.enabled !== 0 && v.enabled !== false;
+  // DC-22 C.1: at_time absent/null = no time; anything but "HH:MM" (24-hour) makes the whole change ignored.
+  if (v.at_time !== undefined && v.at_time !== null && !isReminderTime(v.at_time)) return "ignored";
+  const atTime = (v.at_time ?? null) as string | null;
   if (row !== undefined) {
     if (row.entity_id !== eventId) return "ignored"; // a member id owned by another event is left alone
-    if (row.minutes_before === minutes && (row.enabled !== 0) === enabled && row.updated_hlc === record.hlc_timestamp) {
+    if (row.minutes_before === minutes && (row.enabled !== 0) === enabled && (row.at_time ?? null) === atTime && row.updated_hlc === record.hlc_timestamp) {
       return "unchanged";
     }
   }
-  upsertReminderRow(db, { memberId, eventId, minutesBefore: minutes, enabled, hlc: record.hlc_timestamp });
+  upsertReminderRow(db, { memberId, eventId, minutesBefore: minutes, enabled, hlc: record.hlc_timestamp, atTime });
   return "written";
 }
 

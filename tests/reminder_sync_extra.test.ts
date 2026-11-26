@@ -124,7 +124,7 @@ describe("dialog count", () => {
     d.core.setReminder(e.id, { minutesBefore: 15, enabled: true });
     d.db.prepare("INSERT INTO reminders (member_id, entity_id, collection_path, minutes_before, enabled, updated_hlc) VALUES ('rem-0000', ?, 'reminders', 5, 1, 1)").run(e.id);
     expect(d.core.reminderCountFor(e.id)).toBe(2);
-    expect(d.core.reminderFor(e.id)).toEqual({ minutesBefore: 5, enabled: true }); // 'rem-0000' sorts first
+    expect(d.core.reminderFor(e.id)).toEqual({ minutesBefore: 5, enabled: true, atTime: null }); // 'rem-0000' sorts first
     d.core.clearReminder(e.id);
     expect(d.core.reminderCountFor(e.id)).toBe(0);
   });

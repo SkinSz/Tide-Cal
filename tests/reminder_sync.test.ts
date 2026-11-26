@@ -159,7 +159,7 @@ describe("two devices add a reminder to the same event offline", () => {
     const { a, b, c, eid } = await twoOffline();
     const rows = rems(a, eid); // ordered by member_id
     expect(rows.length).toBe(2);
-    const expected = { minutesBefore: rows[0]!.minutes_before, enabled: true };
+    const expected = { minutesBefore: rows[0]!.minutes_before, enabled: true, atTime: null };
     for (const d of [a, b, c]) expect(d.core.reminderFor(eid), d.tag).toEqual(expected);
   });
 

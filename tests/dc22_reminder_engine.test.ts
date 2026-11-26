@@ -164,10 +164,20 @@ describe("DC-22 D2: all-day events fire the DAY BEFORE at the picked time", () =
     expect(fires[0]!.missed).toBe(true);
   });
 
-  test("all-day without a picked time is not scheduled (opt-in, no default in v1)", () => {
-    const ev = event({ entity_id: "e-allday", all_day: 1, all_day_reminder_time: null });
-    expect(rebuildSchedule([ev], [reminder({ member_id: "m-1", entity_id: "e-allday" })], NOW)).toEqual([]);
+  test("all-day without a picked time is scheduled at 20:00 the day before; minutes_before is ignored (Step B C.2/C.3)", () => {
+    const ev = event({
+      entity_id: "e-allday",
+      start_wall: "2026-09-15T00:00",
+      end_wall: "2026-09-16T00:00",
+      all_day: 1,
+      all_day_reminder_time: null,
+    });
+    const fires = rebuildSchedule([ev], [reminder({ member_id: "m-1", entity_id: "e-allday", minutes_before: 30 })], NOW);
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.fire_at_ms).toBe(ms("2026-09-14T20:00"));
+    expect(fires[0]!.missed).toBe(false);
   });
+
 });
 
 describe("DC-22 D10: idempotency — deterministic keys + delivered-once guard", () => {

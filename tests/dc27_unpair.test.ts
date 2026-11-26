@@ -1123,7 +1123,7 @@ describe("schema v9 migration", () => {
     const db = openDatabase({ path });
     try {
       // v10 (DC-28) is the current version; the v9 pieces must be present.
-      expect(SCHEMA_VERSION).toBe(12);
+      expect(SCHEMA_VERSION).toBe(13);
       expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(SCHEMA_VERSION);
       expect(cols(db, "revocation_records")).toContain("revoked_after_seq");
       expect(cols(db, "revocation_acks")).toEqual([

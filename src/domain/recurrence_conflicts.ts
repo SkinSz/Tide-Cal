@@ -121,6 +121,7 @@ export function expandOccurrences(
   series: SeriesState,
   windowStartId: string,
   windowEndId: string,
+  stats?: { generated: number },
 ): string[] {
   const rule = parseRule(series.recurrence_rule);
   // Base start as UTC-calendar fields (naive wall-clock semantics).
@@ -158,6 +159,7 @@ export function expandOccurrences(
   const emit = (d: Date): boolean => {
     const id = formatId(d);
     generated++;
+    if (stats) stats.generated++;
     if (id >= winLo && id <= winHi) out.push(id);
     return generated >= maxOccurrences;
   };
@@ -172,6 +174,12 @@ export function expandOccurrences(
   const baseDayName = JS_DAY_TO_NAME[base.getUTCDay()]!;
   // Time-of-day within the base day — week anchors carry it so every
   // occurrence id preserves the base wall-clock time (INVARIANT 9).
+  /** Work counter (SEAMS S-8): one per candidate date a loop examines but does not emit. */
+  const examined = (): void => {
+    if (stats) stats.generated++;
+  };
+  /** True when the candidate's calendar date is past the window end: later candidates only get later. */
+  const pastWindow = (d: Date): boolean => dateOnlyId(d) > winHiDate;
   const baseMidnight = Date.UTC(
     base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(),
   );
@@ -183,6 +191,7 @@ export function expandOccurrences(
       const d = new Date(base.getTime() + step * 86_400_000);
       if (rule.until !== null && dateOnlyId(d) > rule.until) break;
       if (step > 0 && d.getTime() - base.getTime() > hardCap * 86_400_000) break;
+      if (pastWindow(d)) { examined(); break; } // past the window end: nothing later can be in it
       if (emit(d)) break;
     }
     return out;
@@ -208,13 +217,42 @@ export function expandOccurrences(
         if (dateOnlyId(weekStart) > rule.until) break;
       }
       if (weekStart.getTime() - base.getTime() > hardCap * 86_400_000) break;
+      if (pastWindow(weekStart)) break; // every candidate of this and later weeks is past the window end
       for (const off of offsets) {
         const d = new Date(weekStart.getTime() + off * 86_400_000);
         // Candidates before the base itself are not occurrences.
-        if (d.getTime() < base.getTime()) continue;
+        if (d.getTime() < base.getTime()) { examined(); continue; }
         if (rule.until !== null && dateOnlyId(d) > rule.until) break;
+        if (pastWindow(d)) { examined(); return out; } // offsets are sorted: later ones are later still
         if (emit(d)) return out;
       }
+    }
+    return out;
+  }
+
+  // Smoke-test fix (2026-09-03): FREQ=YEARLY previously fell through the
+  // if-chain into the MONTHLY branch (default freq was also DAILY), so a
+  // yearly series expanded to monthly occurrences — every override became an
+  // orphan and the chain rendered wrong. The yearly block was then placed
+  // AFTER the monthly loop, which still ran first for YEARLY; it now comes
+  // BEFORE it (DC-22 C.9: a yearly appointment must ring once per year).
+  // YEARLY = MONTHLY stepping with the
+  // month FIXED to the base's month: step `interval` years, keep the base
+  // day-of-month (short-month skip per RFC 5545, same as MONTHLY).
+  if (rule.freq === "YEARLY") {
+    for (let yi = 0; ; yi += rule.interval) {
+      const d = new Date(
+        Date.UTC(
+          base.getUTCFullYear() + yi, base.getUTCMonth(), 1,
+          base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds(),
+        ),
+      );
+      d.setUTCDate(base.getUTCDate());
+      if (d.getUTCDate() !== base.getUTCDate()) { examined(); continue; } // Feb 29 on non-leap years: skip
+      if (rule.until !== null && dateOnlyId(d) > rule.until) break;
+      if (yi > hardCap * rule.interval) break;
+      if (pastWindow(d)) { examined(); break; }
+      if (emit(d)) break;
     }
     return out;
   }
@@ -230,35 +268,14 @@ export function expandOccurrences(
         base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds()),
     );
     d.setUTCDate(dayOfMonth); // only valid if this month has that day
-    if (d.getUTCDate() !== dayOfMonth) continue; // short month: skip
+    if (d.getUTCDate() !== dayOfMonth) { examined(); continue; } // short month: skip
     if (rule.until !== null && dateOnlyId(d) > rule.until) break;
     // Pkg8 review F3: the cap for MONTHLY must be in MONTH units, not day
     // units — hardCap days ≈ 329 months would silently truncate long COUNT
     // rules. hardCap occurrences × interval months bounds the walk exactly.
     if (mi > hardCap * rule.interval) break;
+    if (pastWindow(d)) { examined(); break; }
     if (emit(d)) break;
-  }
-  // Smoke-test fix (2026-09-03): FREQ=YEARLY previously fell through the
-  // if-chain into the MONTHLY branch (default freq was also DAILY), so a
-  // yearly series expanded to monthly occurrences — every override became an
-  // orphan and the chain rendered wrong. YEARLY = MONTHLY stepping with the
-  // month FIXED to the base's month: step `interval` years, keep the base
-  // day-of-month (short-month skip per RFC 5545, same as MONTHLY).
-  if (rule.freq === "YEARLY") {
-    for (let yi = 0; ; yi += rule.interval) {
-      const d = new Date(
-        Date.UTC(
-          base.getUTCFullYear() + yi, base.getUTCMonth(), 1,
-          base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds(),
-        ),
-      );
-      d.setUTCDate(base.getUTCDate());
-      if (d.getUTCDate() !== base.getUTCDate()) continue; // Feb 29 on non-leap years: skip
-      if (rule.until !== null && dateOnlyId(d) > rule.until) break;
-      if (yi > hardCap * rule.interval) break;
-      if (emit(d)) break;
-    }
-    return out;
   }
   return out;
 }

@@ -39,6 +39,32 @@ interface OverrideSqlRow {
   end_wall: string | null;
 }
 
+export interface BuildOptions {
+  /** Only this appointment (and its series / occurrences): used by the first-seen comparison at apply time. */
+  eventId?: string;
+  /**
+   * true = do not apply this device's first-seen notes (DC-22 C.6): the set of ALL scheduled reminder times,
+   * which is what "appears" is measured against. Default false: notes are read and applied.
+   */
+  ignoreNotes?: boolean;
+}
+
+/** End of a whole-day appointment: the local midnight after its last (inclusive) date. */
+function allDayEndMs(endDate: string | null, startMs: number): number {
+  const m = endDate?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return new Date(new Date(startMs).getFullYear(), new Date(startMs).getMonth(), new Date(startMs).getDate() + 1).getTime();
+  return new Date(+m[1]!, +m[2]! - 1, +m[3]! + 1).getTime();
+}
+
+/** Whole calendar days a whole-day appointment spans (1 = a single day). */
+function allDaySpanDays(startDate: string | null, endDate: string | null): number {
+  const a = startDate?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const b = endDate?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!a || !b) return 1;
+  const days = Math.round((Date.UTC(+b[1]!, +b[2]! - 1, +b[3]!) - Date.UTC(+a[1]!, +a[2]! - 1, +a[3]!)) / 86_400_000) + 1;
+  return Math.max(days, 1);
+}
+
 /** The full schedule as the tick builds it (before the delivered/due filters). */
 export function buildTickSchedule(
   db: Database.Database,
@@ -46,6 +72,7 @@ export function buildTickSchedule(
   lastTickMs: number | null,
   onProblem?: (p: TickProblem) => void,
   onTimeFromMs?: number,
+  opts: BuildOptions = {},
 ): ScheduledFire[] {
   // Real events schema: timed events carry utc_start_ms/utc_end_ms (the
   // authoritative INSTANT, tz_id-resolved) plus a TIME-ONLY start_wall
@@ -57,10 +84,10 @@ export function buildTickSchedule(
               e.utc_start_ms, e.utc_end_ms,
               COALESCE(e.start_wall, e.start_date || 'T00:00') AS start_wall,
               COALESCE(e.end_wall, e.end_date || 'T23:59')      AS end_wall,
-              e.all_day, e.all_day_reminder_time
-       FROM events e`,
+              e.all_day, e.start_date, e.end_date
+       FROM events e${opts.eventId !== undefined ? " WHERE e.event_id = ?" : ""}`,
     )
-    .all() as EventRow[];
+    .all(...(opts.eventId !== undefined ? [opts.eventId] : [])) as Array<EventRow & { start_date: string | null; end_date: string | null }>;
   const seriesRows = db
     .prepare(`SELECT s.series_id, s.base_event_id, s.recurrence_rule FROM series s`)
     .all() as Array<{ series_id: string; base_event_id: string; recurrence_rule: string }>;
@@ -77,12 +104,18 @@ export function buildTickSchedule(
   /** base event id -> synthetic occurrence ids that carry its reminders */
   const occurrencesOf = new Map<string, string[]>();
   for (const ev0 of baseEvents) {
-    const timed = ev0.all_day !== 1 && ev0.utc_start_ms != null;
+    const allDay = ev0.all_day === 1;
+    const timed = !allDay && ev0.utc_start_ms != null;
     // A timed event's label and wall come from its start INSTANT: the full local
-    // date and time (the stored start_wall has no date).
-    const ev: EventRow = timed ? { ...ev0, start_wall: baseStartWall(ev0.utc_start_ms as number) } : ev0;
+    // date and time (the stored start_wall has no date). A whole-day event is floating (DC-07 2.3c): its
+    // wall is its first date at local midnight and its end is derived from its last date in THIS zone.
+    let ev: EventRow = timed ? { ...ev0, start_wall: baseStartWall(ev0.utc_start_ms as number) } : ev0;
+    const spanDays = allDay ? allDaySpanDays(ev0.start_date, ev0.end_date) : 1;
+    if (allDay) {
+      ev = { ...ev, utc_start_ms: null, utc_end_ms: allDayEndMs(ev0.end_date, wallMs(ev0.start_wall)) };
+    }
     const row = seriesByBase.get(ev.entity_id);
-    if (!row || !timed) {
+    if (!row || !(timed || allDay)) {
       events.push(ev);
       continue;
     }
@@ -121,9 +154,25 @@ export function buildTickSchedule(
       const ov = overrides.get(occId);
       if (ov?.cancelled) continue; // cancelled occurrence: no reminder
       const startMs = ov?.start_wall ? msFromWallId(ov.start_wall) : msFromWallId(occId);
-      const endMs = ov?.end_wall ? msFromWallId(ov.end_wall) : startMs + durMs;
       const id = `${ev.entity_id}#${occId}`;
       kept.push(id);
+      if (allDay) {
+        // Whole-day occurrence (C.9): its own date, the base appointment's length in calendar days.
+        const d0 = new Date(startMs);
+        const endMs = ov?.end_wall
+          ? msFromWallId(ov.end_wall)
+          : new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() + spanDays).getTime();
+        events.push({
+          ...ev,
+          entity_id: id,
+          title: ov?.title ?? ev.title,
+          start_wall: baseStartWall(startMs),
+          utc_start_ms: null,
+          utc_end_ms: endMs,
+        });
+        continue;
+      }
+      const endMs = ov?.end_wall ? msFromWallId(ov.end_wall) : startMs + durMs;
       events.push({
         ...ev,
         entity_id: id,
@@ -139,10 +188,11 @@ export function buildTickSchedule(
   const baseReminders = db
     .prepare(
       // DC-22 D5: disabled reminders (enabled = 0) are stored but INACTIVE
-      // (NULL/1 = active). updated_hlc feeds the late-configuration discard.
-      "SELECT member_id, entity_id, minutes_before, updated_hlc AS updated_hlc_ms FROM reminders WHERE enabled IS NULL OR enabled = 1",
+      // (NULL/1 = active). at_time: whole-day reminder time (DC-22 C.1).
+      `SELECT member_id, entity_id, minutes_before, at_time FROM reminders
+       WHERE (enabled IS NULL OR enabled = 1)${opts.eventId !== undefined ? " AND entity_id = ?" : ""}`,
     )
-    .all() as ReminderRow[];
+    .all(...(opts.eventId !== undefined ? [opts.eventId] : [])) as ReminderRow[];
   // A reminder on a series' base event applies to every occurrence.
   const reminders: ReminderRow[] = [];
   for (const rem of baseReminders) {
@@ -150,7 +200,21 @@ export function buildTickSchedule(
     if (occ === undefined) reminders.push(rem);
     else for (const id of occ) reminders.push({ ...rem, entity_id: id });
   }
-  return rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs);
+  const firstSeen = opts.ignoreNotes === true ? undefined : loadFirstSeen(db);
+  return rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs, firstSeen);
+}
+
+/** This device's first-seen notes (DC-22 C.6): schedule key -> first_seen_ms. Read only. */
+export function loadFirstSeen(db: Database.Database): Map<string, number> {
+  const rows = db.prepare("SELECT schedule_key, first_seen_ms FROM reminder_first_seen").all() as Array<{
+    schedule_key: string;
+    first_seen_ms: number;
+  }>;
+  return new Map(rows.map((r) => [r.schedule_key, r.first_seen_ms]));
+}
+
+function wallMs(wall: string): number {
+  return msFromWallId(wall);
 }
 
 /**

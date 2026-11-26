@@ -908,6 +908,7 @@ async fn set_reminder(
     event_id: String,
     minutes_before: i64,
     enabled: bool,
+    at_time: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let handle = sidecar_handle(&sc)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -918,6 +919,7 @@ async fn set_reminder(
                 "event_id": event_id,
                 "minutes_before": minutes_before,
                 "enabled": enabled,
+                "at_time": at_time,
             }),
         )
     })

@@ -159,21 +159,25 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-123 | Tests that listen on fixed ports inside the OS ephemeral range fail at random | FIXED | - |
 | TD-124 | Reminders of appointments deleted before 2026-11-19 stay in the reminders table | OPEN | - |
 | TD-125 | Real-backend tests draw ports with a check-then-use race (and a T5e relay timer race) | FIXED | - |
+| TD-126 | Yearly repeating appointments expand like monthly ones (calendar view and reminders) | FIXED | TD-081 |
+| TD-127 | Applying a large pull of changes on repeating appointments with reminders blocks the backend in proportion to its size | OPEN | TD-081, TD-128 |
+| TD-128 | A daily repeating appointment that started more than about 27 years ago shows no dates | OPEN | TD-127 |
+| TD-129 | The calendar shows no dates of a repeating appointment in views after the one holding its first date | OPEN | TD-126 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 40 |
-| OPEN | 51 |
+| FIXED | 48 |
+| OPEN | 48 |
 | PARTLY FIXED | 1 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 6 |
 | ACCEPTED LIMITATION | 2 |
-| CLOSED BY DECISION | 6 |
-| MERGED | 1 |
-| **Total** | **121** |
+| CLOSED BY DECISION | 7 |
+| MERGED | 2 |
+| **Total** | **128** |
 
 ---
 
@@ -1177,3 +1181,27 @@ Count per status:
 - **Title:** tests/real_sidecar.ts `freePort()` test-bound a random port in 31000-31899, closed it and returned the number; the sidecar bound it later. Two vitest worker processes running different real-sidecar files could draw the same number in that gap. The second sidecar only LOGGED `sync listener failed to start on port N: EADDRINUSE` and stayed alive without a listener, so its peers got ECONNREFUSED or reached the other test's sidecar. PROVEN by the investigator (internal/reviews/flake-real-backend/): port 31883 drawn by two pids 13 ms apart (logs/stress6.events.log lines 40-44, EADDRINUSE in stress6.stderr.log), port 31893 likewise (stress9). Stress rate 2 of 12 runs of the real-sidecar test files with `--maxWorkers=16`; full suite rare. Reproduced again before the fix on the base commit: 2 of 12 such runs exit 1 (see Status). Second, separate cause found in the same sweep (the T5e flake, ~4 of 27 in isolation): the test relay `resetAfterEnd` (tests/completion_rule_helpers.ts) decided "the answer is over" after a fixed 250 ms of silence and sent RST; if B had not finished applying the 600 events by then the pull ended `incomplete (256 of 600, interrupted)` and Sync now never dialed the second address (investigator logs2/t5e_r2 vs t5e_r1). Test-design race, not a product bug. Both are filed under this one entry.
 - **Priority:** 4/10 — MEDIUM (random red runs; no product effect)
 - **Status:** FIXED (2026-11-24, branch fix/test-port-race). (1) Every RealSidecar now binds port 0 and `ready()` reads the real port back from `device_info.listening_port` (no production change: `TIDE_SYNC_PORT=0` already worked end to end). `restart({})` gets a fresh OS port; only the two TD-111 "takes over a just-released port" spots request a specific port, after the previous owner has exited. Relays and fake servers listen on 0 (`listenAny`). RealSidecar now fails loudly (in `ready()` and `stop()`) if the sidecar logs `sync listener failed to start`. `freePort()` is removed; the one remaining need (a refused dial, td120) uses constant port 1 which the OS never hands out. (2) `resetAfterEnd` now resets when B's own post-pull CHANGES_ACK arrives (B sends it right after the pull is decided), instead of a silence timer. No retry, sleep or weakened assertion added. tests/pairing_offer_lifecycle.test.ts, which drew a random 40000-60000 port for its non-RealSidecar sidecar (same class), now uses `TIDE_SYNC_PORT=0` (it never dials that port).
+
+## TD-126 — Yearly repeating appointments expand like monthly ones
+- **ID:** TD-126
+- **Title:** `expandOccurrences` (src/domain/recurrence_conflicts.ts) ran the MONTHLY loop before the YEARLY block, so a FREQ=YEARLY series produced monthly occurrences (plus a duplicate of the first). PROVEN on 2b8fb4b with a direct call: a yearly series from 2027-01-26 expanded to the 26th of every month of 2027 plus 2027-01-26 twice; with COUNT=3 it gave Jan, Feb, Mar 2027 and Jan again. Present since the first public import. The calendar view uses the same function (frontend/calendar.ts), so yearly appointments (e.g. birthdays) are expected to show every month there (INFERRED); reminders on yearly series were affected the same way (found while building TD-081, test B16). Note: in the running app a yearly series is still not shown in any view after the one holding its first date; that is a separate defect in what the calendar loads (TD-129), not in the expansion.
+- **Priority:** 7/10 — HIGH (wrong appointments shown to the user)
+- **Status:** FIXED (2026-11-24, branch fix/stepB): the YEARLY block now runs before the MONTHLY loop; the frequency logic is otherwise unchanged. Separately, in the same branch, `expandOccurrences` now stops walking once a candidate date is past the window end (a performance fix for reminder notes; output unchanged, checked against 60,000 random rules). That cut-off is not part of this entry. Tests: yearly expansion once per year incl. the calendar's expansion step (the appointment is handed to it directly; the loading query is not covered, see TD-129), plus exact unchanged-output guards for daily, weekly and monthly expansion (tests/recurrence_expansion_yearly.test.ts).
+
+## TD-127 — A large pull on repeating appointments with reminders blocks the backend in proportion to its size
+- **ID:** TD-127
+- **Title:** Each applied change on an appointment with a reminder builds that appointment's reminder schedule (src/persistence/reminder_first_seen.ts), and a pull is applied as one blocking unit. Measured in-process (in-memory connections, which never yield to the event loop): 721 changes on 40 daily series with reminders take about 1.1 s in total (about 0.5 s before TD-081); 4,801 changes on 600 repeating appointments with reminders blocked the backend for 5.6 s; the 6,000-change real-transport test blocks at most 146 ms. ESTIMATE, not measured: at about 1.17 ms per change, a single pull of roughly 25,000 such changes would block for about 30 s and trigger the backend's freeze restart. Remaining cost drivers: expansion walks every series from its first date, not from the window start (a daily series from 2010 costs about 2.8 ms per expansion, one from 2026 about 0.4 ms); buildTickSchedule(eventId) loads every series row (src/application/reminder_tick.ts:91-93).
+- **Priority:** 3/10 — LOW (far beyond normal personal use; inside the freeze limit with more than 3x headroom at the measured sizes)
+- **Status:** OPEN. Likely shared cause with TD-128: computing only the dates a window needs (instead of walking from the series' first date) would probably address both. Further options: apply very large pulls in chunks that yield to the event loop.
+
+## TD-128 — A daily repeating appointment that started more than about 27 years ago shows no dates
+- **ID:** TD-128
+- **Title:** `expandOccurrences` (src/domain/recurrence_conflicts.ts) caps a daily walk at 10,000 days counted from the series' first date. A daily series without an end that started more than about 27 years ago therefore yields no occurrences in the current window: no reminders, and (INFERRED) no dates in the calendar view. PROVEN with a direct call: a daily series from 1998-01-05 gives 0 occurrences for 2026-2027. Present before TD-081; the window cut-off added there does not change it.
+- **Priority:** 2/10 — LOW (rare; yearly series such as birthdays are not affected)
+- **Status:** OPEN. Probably the same root cause as TD-127 (the walk starts at the series' first date); one fix, computing only the dates a window needs, would likely solve both.
+
+## TD-129 — The calendar shows no dates of a repeating appointment in views after the one holding its first date
+- **ID:** TD-129
+- **Title:** The calendar loads appointments for the visible range with `list_events` (src/persistence/bridges/event_core.ts:586-594), which returns only appointments whose own first date overlaps that range. A repeating appointment's stored row is its first date, so in any later view it is not returned and the calendar never expands it (frontend/calendar.ts render -> expandSeriesEvents). PROVEN on a real database: a yearly series starting 26 Nov 2026 is returned for a November 2026 view and not for a November 2027 view (0 rows), although the expansion yields 26 Nov 2027. Affects every repeat frequency. Display only: reminders read the repeat rules directly. Present since the first public import.
+- **Priority:** 8/10 — HIGH (repeating appointments disappear from the calendar)
+- **Status:** OPEN. Fix direction: the range query also returns repeating appointments that start before the range end and can still have dates in it.

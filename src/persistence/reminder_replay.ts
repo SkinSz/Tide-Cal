@@ -54,13 +54,13 @@ type RowKey = string;
 function snapshot(db: Database, eventId: string | undefined): Map<string, RowKey> {
   const rows = (
     eventId === undefined
-      ? db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc FROM reminders").all()
+      ? db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders").all()
       : db
-          .prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc FROM reminders WHERE entity_id = ?")
+          .prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE entity_id = ?")
           .all(eventId)
-  ) as Array<{ member_id: string; entity_id: string; minutes_before: number; enabled: number | null; updated_hlc: number }>;
+  ) as Array<{ member_id: string; entity_id: string; minutes_before: number; enabled: number | null; updated_hlc: number; at_time: string | null }>;
   return new Map(
-    rows.map((r) => [r.member_id, `${r.entity_id}|${r.minutes_before}|${r.enabled}|${r.updated_hlc}`]),
+    rows.map((r) => [r.member_id, `${r.entity_id}|${r.minutes_before}|${r.enabled}|${r.updated_hlc}|${r.at_time}`]),
   );
 }
 

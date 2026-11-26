@@ -354,6 +354,11 @@ export function deleteEventRows(
   db.prepare("DELETE FROM events WHERE event_id = ?").run(eventId);
 }
 
+/** DC-22 C.1: a reminder time of day, "HH:MM" 24-hour, zero-padded. */
+export function isReminderTime(v: unknown): v is string {
+  return typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+}
+
 /**
  * The one row write for a reminder member (DC-22): used by EventCore.setReminder
  * and by applying a remote member_add / member_update. Upsert by member_id;
@@ -363,17 +368,18 @@ export function deleteEventRows(
  */
 export function upsertReminderRow(
   db: import("better-sqlite3").Database,
-  r: { memberId: string; eventId: string; minutesBefore: number; enabled: boolean; hlc: number },
+  r: { memberId: string; eventId: string; minutesBefore: number; enabled: boolean; hlc: number; atTime?: string | null },
 ): void {
   db.prepare(
-    `INSERT INTO reminders (member_id, entity_id, collection_path, minutes_before, enabled, updated_hlc)
-     VALUES (?, ?, 'reminders', ?, ?, ?)
+    `INSERT INTO reminders (member_id, entity_id, collection_path, minutes_before, enabled, updated_hlc, at_time)
+     VALUES (?, ?, 'reminders', ?, ?, ?, ?)
      ON CONFLICT(member_id) DO UPDATE SET
        minutes_before = excluded.minutes_before,
        enabled = excluded.enabled,
-       updated_hlc = excluded.updated_hlc
+       updated_hlc = excluded.updated_hlc,
+       at_time = excluded.at_time
      WHERE reminders.entity_id = excluded.entity_id`,
-  ).run(r.memberId, r.eventId, r.minutesBefore, r.enabled ? 1 : 0, r.hlc);
+  ).run(r.memberId, r.eventId, r.minutesBefore, r.enabled ? 1 : 0, r.hlc, r.atTime ?? null);
 }
 
 /** Delete one reminder member row (local clear / remote member_remove). */
@@ -429,14 +435,14 @@ export class EventCore {
    * several reminders (two devices adding offline); the dialog shows the one
    * with the LOWEST member_id, the same on every device.
    */
-  reminderFor(eventId: string): { minutesBefore: number; enabled: boolean } | null {
+  reminderFor(eventId: string): { minutesBefore: number; enabled: boolean; atTime: string | null } | null {
     const row = this.db
-      .prepare<[string], { minutes_before: number; enabled: number | null }>(
-        "SELECT minutes_before, enabled FROM reminders WHERE entity_id = ? ORDER BY member_id LIMIT 1",
+      .prepare<[string], { minutes_before: number; enabled: number | null; at_time: string | null }>(
+        "SELECT minutes_before, enabled, at_time FROM reminders WHERE entity_id = ? ORDER BY member_id LIMIT 1",
       )
       .get(eventId);
     if (row === undefined) return null;
-    return { minutesBefore: row.minutes_before, enabled: row.enabled !== 0 };
+    return { minutesBefore: row.minutes_before, enabled: row.enabled !== 0, atTime: row.at_time ?? null };
   }
 
   /** How many reminders the event holds (the dialog warns when more than one). */
@@ -464,16 +470,28 @@ export class EventCore {
    * Any EXTRA reminders (added concurrently on other devices) are removed as
    * ordinary member_remove changes, so saving keeps exactly one everywhere.
    */
-  setReminder(eventId: string, reminder: { minutesBefore: number; enabled: boolean }): void {
+  setReminder(
+    eventId: string,
+    reminder: { minutesBefore: number; enabled: boolean; atTime?: string | null },
+  ): void {
     if (!Number.isInteger(reminder.minutesBefore) || reminder.minutesBefore < 0) {
       throw new Error("setReminder: minutes_before must be a non-negative integer");
+    }
+    // DC-22 C.1: at_time is "HH:MM" (24-hour) or absent/null; absent writes no time (and clears an old one).
+    const atTime = reminder.atTime ?? null;
+    if (atTime !== null && !isReminderTime(atTime)) {
+      throw new Error("setReminder: at_time must be HH:MM (24-hour) or empty");
     }
     // The event must exist — a reminder for a non-entity is an orphan.
     if (this.getEventRow(eventId) === undefined) {
       throw new Error(`setReminder: event not found: ${eventId}`);
     }
     const ids = this.reminderMemberIds(eventId);
-    const value = { minutes_before: reminder.minutesBefore, enabled: reminder.enabled ? 1 : 0 };
+    const value = {
+      minutes_before: reminder.minutesBefore,
+      enabled: reminder.enabled ? 1 : 0,
+      ...(atTime !== null ? { at_time: atTime } : {}),
+    };
     const keep = ids[0];
     const memberId = keep ?? `rem-${randomUUID()}`;
     const hlc = this.hlc.now();
@@ -489,7 +507,7 @@ export class EventCore {
         hlc_now: () => hlc,
       },
       (db) => {
-        upsertReminderRow(db, { memberId, eventId, minutesBefore: reminder.minutesBefore, enabled: reminder.enabled, hlc });
+        upsertReminderRow(db, { memberId, eventId, minutesBefore: reminder.minutesBefore, enabled: reminder.enabled, hlc, atTime });
       },
     );
     for (const extra of ids.slice(1)) this.removeReminderMember(eventId, extra);

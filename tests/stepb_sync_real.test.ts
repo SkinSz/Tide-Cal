@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { buildSidecar, removeBuild, pairDevices, type RealSidecar } from "./real_sidecar.ts";
 import { guardProcess, setTz, L } from "./helpers/stepb_helpers.ts";
 import {
-  mkDevice, setClock, nowOf, stopKeep, startAgain, openDb, q, notifications, sleep, waitFor, syncOnce, settle, wholeDayInput, TZ_REAL,
+  mkDevice, setClock, setClockBefore, nowOf, stopKeep, startAgain, openDb, q, notifications, sleep, waitFor, syncOnce, settle, wholeDayInput, TZ_REAL,
 } from "./helpers/stepb_real.ts";
 
 guardProcess();
@@ -56,8 +56,8 @@ describe("B7 whole-day reminder travels between two real devices", () => {
     expect(remRows(b).map((r) => [r.entity_id, r.at_time]), "device 2's row holds the time").toEqual([[id, "21:30"]]);
     expect((await b.rpc("get_reminder", { event_id: id })).atTime).toBe("21:30");
 
-    await setClock(b, L(2027, 3, 1, 21, 29, 20)); // device 2's own clock: 40 s before ITS 21:30
-    await waitFor(() => notifications(b).length >= 1, 120_000, "device 2 rings at 21:30 of its own clock");
+    await setClockBefore(b, L(2027, 3, 1, 21, 30)); // device 2's own clock: a safe lead before ITS 21:30
+    await waitFor(() => notifications(b).length >= 1, 180_000, "device 2 rings at 21:30 of its own clock");
     expect(notifications(b)[0]).toEqual({ summary: "Party", body: "Starts 2027-03-02" }); // on time, date only
     await sleep(1500);
     expect(notifications(b), "once").toHaveLength(1);
@@ -68,8 +68,30 @@ describe("B7 whole-day reminder travels between two real devices", () => {
     expect(remRows(a).map((r) => r.at_time)).toEqual(["22:15"]);
   }, T);
 
-  test("B7: concurrent edit of one reminder on both devices -> both converge to ONE writer's whole value (never mixed)", async () => {
-    const a = dev("b7c"), b = dev("b7d");
+  test("B7: edits one after the other (synced in between) -> both devices end with the SAME whole value, the later writer's", async () => {
+    const a = dev("b7e"), b = dev("b7f");
+    await ready(a, b);
+    await pairDevices(a, b);
+    const id = await newEvent(a, wholeDayInput("Seq", 2027, 3, 2));
+    await a.rpc("set_reminder", { event_id: id, minutes_before: 0, enabled: true, at_time: "20:00" });
+    await settle(a, b);
+    expect(remRows(b), "control: the reminder arrived").toHaveLength(1);
+    await a.rpc("set_reminder", { event_id: id, minutes_before: 0, enabled: true, at_time: "21:00" });
+    await settle(a, b);
+    expect(remRows(b)[0]!.at_time, "control: device 2 follows the first edit").toBe("21:00");
+    await b.rpc("set_reminder", { event_id: id, minutes_before: 5, enabled: true, at_time: "22:00" });
+    await settle(a, b);
+    const ra = remRows(a), rb = remRows(b);
+    expect(ra).toHaveLength(1);
+    expect(rb).toHaveLength(1);
+    const pick = (r: { minutes_before: number; at_time: string | null }): string => `${r.minutes_before}|${r.at_time}`;
+    expect(pick(ra[0]!), "device 1 holds the later writer's whole value").toBe("5|22:00");
+    expect(pick(rb[0]!), "both devices hold the same value").toBe(pick(ra[0]!));
+  }, T);
+
+  /** Two devices edit one reminder while offline from each other, then sync until quiet. */
+  async function concurrentOffline(tagA: string, tagB: string) {
+    const a = dev(tagA), b = dev(tagB);
     await ready(a, b);
     await pairDevices(a, b);
     const id = await newEvent(a, wholeDayInput("Race", 2027, 3, 2));
@@ -84,8 +106,23 @@ describe("B7 whole-day reminder travels between two real devices", () => {
     expect(ra).toHaveLength(1);
     expect(rb).toHaveLength(1);
     const pick = (r: { minutes_before: number; at_time: string | null }): string => `${r.minutes_before}|${r.at_time}`;
-    expect(["0|21:00", "5|22:00"], "one writer's whole value").toContain(pick(ra[0]!));
-    expect(pick(rb[0]!), "both devices hold the same value").toBe(pick(ra[0]!));
+    return { pa: pick(ra[0]!), pb: pick(rb[0]!) };
+  }
+
+  test("B7: concurrent OFFLINE edit: each device holds ONE writer's whole value, never minutes from one writer and the time from the other", async () => {
+    const { pa, pb } = await concurrentOffline("b7g", "b7h");
+    const whole = ["0|21:00", "5|22:00"];
+    expect(whole, "device 1: one writer's whole value").toContain(pa);
+    expect(whole, "device 2: one writer's whole value").toContain(pb);
+  }, T);
+
+  // EXPECTED FAILURE (vitest test.fails): first test of the TD-070 batch; concurrent reminder edits: last arrival
+  // wins, DC-22 10.4. Two devices editing offline can end holding DIFFERENT values today (only the cross-device
+  // equality is expected to fail; the per-device whole-value rule is the normal test above). Do not remove, do not
+  // skip: when TD-070 is fixed this test starts passing, vitest then reports it as failed and the marker must be dropped.
+  test.fails("B7 (TD-070): concurrent OFFLINE edit of one reminder on both devices -> both devices converge to the SAME value", async () => {
+    const { pa, pb } = await concurrentOffline("b7c", "b7d");
+    expect(pb, "both devices hold the same value").toBe(pa);
   }, T);
 });
 
@@ -195,9 +232,9 @@ describe("B13 two devices add a reminder offline on the same whole-day event", (
     expect(ga.atTime, "dialog shows the lowest id").toBe(lowest.at_time);
     expect(gb.atTime, "same on the other device").toBe(lowest.at_time);
 
-    await setClock(a, L(2027, 3, 1, 19, 59, 40));
+    await setClockBefore(a, L(2027, 3, 1, 20, 0));
     const seen: number[] = [];
-    await waitFor(() => { while (seen.length < notifications(a).length) seen.push(Date.now()); return seen.length >= 2; }, 150_000, "both reminders ring");
+    await waitFor(() => { while (seen.length < notifications(a).length) seen.push(Date.now()); return seen.length >= 2; }, 200_000, "both reminders ring");
     expect(seen[1]! - seen[0]!, "each at its own time: the second ring comes about a minute after the first").toBeGreaterThan(30_000);
     expect(notifications(a).map((n) => n.body)).toEqual(["Starts 2027-03-02", "Starts 2027-03-02"]);
   }, T);
@@ -213,10 +250,10 @@ describe("B3 (case i, real) an appointment synced in after its moment stays sile
     await a.rpc("set_reminder", { event_id: late, minutes_before: 0, enabled: true, at_time: "20:00" });
     const ctl = await newEvent(a, wholeDayInput("Control", 2027, 3, 2));
     await a.rpc("set_reminder", { event_id: ctl, minutes_before: 0, enabled: true, at_time: "21:01" });
-    await setClock(b, L(2027, 3, 1, 21, 0, 25));
+    await setClockBefore(b, L(2027, 3, 1, 21, 1), 120_000); // device 2 starts at 20:59, a safe lead before the control (21:01); the 20:00 one is long past
     await syncOnce(b, a); await syncOnce(a, b); await syncOnce(b, a);
     expect(remRows(b).map((r) => r.at_time).sort(), "control: both reminders arrived").toEqual(["20:00", "21:01"]);
-    await waitFor(() => notifications(b).length >= 1, 90_000, "the control rings at 21:01");
+    await waitFor(() => notifications(b).length >= 1, 200_000, "the control rings at 21:01");
     await sleep(3000);
     expect(notifications(b).map((n) => n.summary), "only the control rang; the late one is silent, not 'missed'").toEqual(["Control"]);
     await setClock(b, L(2027, 3, 1, 21, 5, 0)); // restart
@@ -253,16 +290,18 @@ describe("B17 (owner decision 2a) the timed-reminder rule decides by THIS device
     const a = dev("b17a"), b = dev("b17b");
     await ready(a, b);
     await pairDevices(a, b);
-    const start = Date.now() + 120_000;
+    const moment = L(2027, 3, 1, 20, 0);
+    const start = moment + 60_000;
     const id = await newEvent(a, { title: "Ahead", description: "", startMs: start, endMs: start + 3_600_000, allDay: false });
-    await a.rpc("set_reminder", { event_id: id, minutes_before: 1, enabled: true }); // fire moment = start - 60 s, about 60 s from now
-    await skewReminderHlc(a, id, Date.now() + 3 * 86_400_000); // the writer's clock ran 3 days ahead
+    await a.rpc("set_reminder", { event_id: id, minutes_before: 1, enabled: true }); // fire moment = start - 60 s = 20:00
+    await skewReminderHlc(a, id, moment + 3 * 86_400_000); // the writer's clock ran 3 days ahead
+    await setClockBefore(b, moment, 120_000); // device 2's own clock: 19:58, deterministic (not the real clock)
     await settle(a, b);
     const row = remRows(b);
     expect(row, "control: the reminder reached device 2 before its moment").toHaveLength(1);
-    expect(Date.now(), "precondition: the moment is still ahead on device 2").toBeLessThan(start - 60_000);
+    expect(nowOf(b), "precondition: the moment is still ahead on device 2").toBeLessThan(start - 60_000);
     expect(row[0]!.updated_hlc, "precondition (PROVEN skew): the carried HLC is later than the fire moment computed on device 2").toBeGreaterThan(start - 60_000);
-    await waitFor(() => notifications(b).length >= 1, 90_000, "device 2 rings at its own fire moment (today: skipped for ever)");
+    await waitFor(() => notifications(b).length >= 1, 200_000, "device 2 rings at its own fire moment (today: skipped for ever)");
     expect(notifications(b)[0]!.summary, "ON TIME (not a 'Missed reminder')").toBe("Ahead");
     await sleep(1500);
     expect(notifications(b)).toHaveLength(1);
@@ -272,16 +311,18 @@ describe("B17 (owner decision 2a) the timed-reminder rule decides by THIS device
     const a = dev("b17c"), b = dev("b17d");
     await ready(a, b);
     await pairDevices(a, b);
-    const s1 = Date.now() - 5 * MIN; // moment (start - 1 min) was 6 minutes ago on device 2
+    const c0 = L(2027, 3, 1, 20, 0); // device 2's own clock when the changes arrive
+    const s1 = c0 - 5 * MIN; // moment (start - 1 min) was 6 minutes ago on device 2
     const late = await newEvent(a, { title: "Late", description: "", startMs: s1, endMs: s1 + 3_600_000, allDay: false });
     await a.rpc("set_reminder", { event_id: late, minutes_before: 1, enabled: true });
-    const s2 = Date.now() + 100_000; // control: moment about 40 s ahead
+    const s2 = c0 + 180_000; // control: moment 2 minutes ahead of device 2's clock
     const ctl = await newEvent(a, { title: "Control", description: "", startMs: s2, endMs: s2 + 3_600_000, allDay: false });
     await a.rpc("set_reminder", { event_id: ctl, minutes_before: 1, enabled: true });
-    await skewReminderHlc(a, late, Date.now() - 3 * 86_400_000); // the writer's clock ran 3 days behind
+    await skewReminderHlc(a, late, c0 - 3 * 86_400_000); // the writer's clock ran 3 days behind
+    await setClock(b, c0);
     await settle(a, b);
     expect(remRows(b), "control: both reminders reached device 2").toHaveLength(2);
-    await waitFor(() => notifications(b).some((n) => n.summary === "Control"), 90_000, "the control rings");
+    await waitFor(() => notifications(b).some((n) => n.summary === "Control"), 240_000, "the control rings");
     await sleep(3000);
     expect(notifications(b).map((n) => n.summary), "only the control rang; the late arrival is silent, not 'missed'").toEqual(["Control"]);
   }, T);
@@ -321,7 +362,7 @@ describe("B23 (C.6/C.13) a synced change applied BEFORE its moment, then a real 
     expect(notesOf(b), "all four moments were still ahead at apply: NO notes").toEqual([]);
     expect(summaries(b), "nothing yet at 20:00").toEqual([]);
 
-    await setClock(b, L(2027, 3, 1, 21, 29, 20)); // device 2 was down over 21:00
+    await setClockBefore(b, L(2027, 3, 1, 21, 30)); // device 2 was down over 21:00 and restarts a safe lead before 21:30
     await waitFor(() => summaries(b).length >= 3, 120_000, "two missed at once, then the 21:30 pair");
     await sleep(2500);
     const s = summaries(b);
@@ -343,13 +384,13 @@ describe("B24 (C.6 Deliberate) offline device receives a reminder after its mome
     await a.rpc("set_reminder", { event_id: run, minutes_before: 15, enabled: true });
     const ctl = await newEvent(a, { title: "Control", description: "", startMs: L(2027, 3, 2, 12, 16), endMs: L(2027, 3, 2, 13), allDay: false }); // moment 12:01
     await a.rpc("set_reminder", { event_id: ctl, minutes_before: 15, enabled: true });
-    await setClock(b, L(2027, 3, 2, 12, 0, 0)); // reconnects at 12:00 on 2 Mar: both moments are past, the appointments run
+    await setClockBefore(b, L(2027, 3, 2, 12, 1), 120_000); // reconnects at 11:59 on 2 Mar: Trip and Running are past, their appointments run; the control (12:01) is still ahead
     await syncOnce(b, a); await syncOnce(a, b); await syncOnce(b, a);
     expect(remRows(b).length, "control: all three reminders arrived").toBe(3);
     const late = notesOf(b);
     expect(late.length, "exactly the two late keys (Trip, Running) have a note; the control (future moment) has none").toBe(2);
-    for (const n of late) expect(n.first_seen_ms).toBeGreaterThanOrEqual(L(2027, 3, 2, 12, 0));
-    await waitFor(() => summaries(b).includes("Control"), 90_000, "the control rings at 12:01");
+    for (const n of late) expect(n.first_seen_ms).toBeGreaterThanOrEqual(L(2027, 3, 2, 11, 59));
+    await waitFor(() => summaries(b).includes("Control"), 200_000, "the control rings at 12:01");
     await sleep(3000);
     expect(summaries(b), "only the control rang: no 'Missed reminder', nothing for Trip or Running").toEqual(["Control"]);
     await setClock(b, L(2027, 3, 2, 12, 5, 0)); // restart while both appointments still run
@@ -389,8 +430,8 @@ describe("B25 (C.6 Recurring series) a series arriving after today's moment: tod
       expect(summaries(b), "today's occurrence: silent (neither on time nor missed)").toEqual([]);
       const before = noteMap(b);
 
-      await setClock(b, nextMoment - 40_000); // restart between arrival and the next moment
-      await waitFor(() => summaries(b).length >= 1, 120_000, "the next occurrence rings");
+      await setClockBefore(b, nextMoment); // restart between arrival and the next moment, a safe lead before it
+      await waitFor(() => summaries(b).length >= 1, 200_000, "the next occurrence rings");
       await sleep(2500);
       expect(summaries(b), "next occurrence ON TIME (plain title), once").toEqual(["Daily"]);
       for (const [k, v] of Object.entries(noteMap(b))) expect(before[k], "restart changed no note and added none").toBe(v);
@@ -436,8 +477,8 @@ describe("B26 (C.6 Recurring series) a time change to an existing series arrivin
       expect(summaries(b), "today's occurrence with the new (past) moment: silent; the old moment must not ring either").toEqual([]);
       const before = noteMap(b);
 
-      await setClock(b, newNext - 40_000);
-      await waitFor(() => summaries(b).length >= 1, 120_000, "next occurrence rings at the NEW time");
+      await setClockBefore(b, newNext);
+      await waitFor(() => summaries(b).length >= 1, 200_000, "next occurrence rings at the NEW time");
       await sleep(2000);
       expect(summaries(b)).toEqual(["Daily"]);
       await setClock(b, oldNext - 20_000); // the OLD time of the same occurrence

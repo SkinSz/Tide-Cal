@@ -444,12 +444,13 @@ describe("B12 recurring whole-day series (C.9)", () => {
     const h = harness("B12d", L(2027, 1, 25, 18, 0));
     const e = wholeDay(h, "Daily", 2027, 1, 26, "FREQ=DAILY;COUNT=3");
     setRem(h, e.id, "20:00");
-    // occurrence of 27 Jan moved to 30 Jan
+    // daily COUNT=3 from 26 Jan = 26, 27, 28 Jan; the occurrence of 27 Jan is moved to 30 Jan.
+    // Day-before moments: 25 Jan (occ 26), 27 Jan (occ 28), 29 Jan (moved occ 30); nothing on 26 Jan.
     h.dev.core.updateOccurrence(seriesOf(h), "20270127T000000", { start_wall: "2027-01-30T00:00" });
     const rt = await h.start();
     rt.tick();
-    for (const day of [25, 26, 27, 29]) h.around(rt, U(2027, 1, day, 19, 0));
-    expect(h.delivered.map((f) => f.fire_at_ms)).toEqual([U(2027, 1, 25, 19, 0), U(2027, 1, 26, 19, 0), U(2027, 1, 29, 19, 0)]);
+    for (const day of [25, 26, 27, 28, 29]) h.around(rt, U(2027, 1, day, 19, 0));
+    expect(h.delivered.map((f) => f.fire_at_ms)).toEqual([U(2027, 1, 25, 19, 0), U(2027, 1, 27, 19, 0), U(2027, 1, 29, 19, 0)]);
   });
 });
 
@@ -785,9 +786,13 @@ describe("B29 (C.6) a cancelled occurrence restored after its reminder moment, o
       rt.tick();
       h.run(rt, L(2027, 1, 25, 22, 0));
       expect(h.delivered, "restored occurrence is silent").toHaveLength(0);
+      expect(h.firstSeen(), "while the occurrence still runs (22:00): still the one note").toHaveLength(1);
       h.around(rt, U(2027, 1, 26, 19, 0)); // next occurrence: 20:00 Berlin the next day (timed: its own day too)
       expect(h.delivered.map((f) => [f.fire_at_ms, f.missed]), "the next occurrence rings ON TIME").toEqual([[U(2027, 1, 26, 19, 0), false]]);
-      expect(h.firstSeen(), "still just the one note").toHaveLength(1);
+      // C.6: the note is removed when the occurrence has ended. Timed: ended 23:00 on 25 Jan. Whole-day: the 26 Jan
+      // occurrence runs until 27 Jan 00:00, so at 26 Jan 20:00 its note is still there.
+      expect(h.firstSeen(), kind === "timed" ? "occurrence ended (23:00): its note is gone" : "whole-day occurrence not ended yet: still the one note")
+        .toHaveLength(kind === "timed" ? 0 : 1);
     });
   }
 });
@@ -835,4 +840,31 @@ describe("B31 (C.6) a late edit that makes nothing appear for a FUTURE time (tit
       expect(h.delivered.map((f) => [f.fire_at_ms, f.missed])).toEqual([[U(2027, 1, 25, 19, 0), false]]);
     });
   }
+});
+
+describe("n3 applyWithFirstSeen is only valid inside the apply transaction", () => {
+  test("n3: applyWithFirstSeen outside a transaction throws, never runs apply, and writes no change, event, reminder or note row", async () => {
+    const { applyWithFirstSeen } = await import("../src/persistence/reminder_first_seen.ts");
+    setTz("Europe/Berlin");
+    const h = harness("n3", L(2027, 1, 25, 21, 0));
+    const w = wholeDay(h, "W", 2027, 1, 26);
+    const db = h.dev.db;
+    const counts = () => ["changes", "events", "reminders", "reminder_first_seen"].map(
+      (t) => (db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n);
+    const before = counts();
+    expect(db.inTransaction, "precondition: no open transaction").toBe(false);
+    const record = {
+      change_id: "n3-dev:1", device_id: "n3-dev", local_seq: 1, entity_id: w.id, entity_type: "reminder",
+      field_path: "", operation: "upsert", payload: { minutes_before: 0, enabled: true, at_time: "20:00" },
+      hlc_timestamp: "0", causality_clock: { "n3-dev": 1 }, schema_version: 1,
+    } as unknown as Parameters<typeof applyWithFirstSeen>[1];
+    let applyRuns = 0;
+    const apply = () => {
+      applyRuns++;
+      db.prepare("INSERT INTO reminders (member_id, entity_id, minutes_before, updated_hlc, enabled) VALUES (?,?,?,?,1)").run("n3-m", w.id, 0, 1);
+    };
+    expect(() => applyWithFirstSeen(db, record, apply)).toThrow("applyWithFirstSeen must run inside the apply transaction");
+    expect(applyRuns, "apply callback never ran").toBe(0);
+    expect(counts(), "no row written in changes/events/reminders/reminder_first_seen").toEqual(before);
+  });
 });

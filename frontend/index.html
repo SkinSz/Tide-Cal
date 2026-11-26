@@ -83,7 +83,7 @@
         </label>
         <label class="check"><input type="checkbox" id="ev-allday" /> Whole day</label>
         <label class="check"><input type="checkbox" id="ev-repeat-on" /> Repeat</label>
-        <label class="check" id="ev-remind-row"><input type="checkbox" id="ev-remind-on" /> Remind me
+        <label class="check" id="ev-remind-row"><input type="checkbox" id="ev-remind-on" /> <span id="ev-remind-text">Remind me</span>
           <select id="ev-remind-minutes">
             <option value="5">5 minutes before</option>
             <option value="10">10 minutes before</option>
@@ -92,6 +92,11 @@
             <option value="60">1 hour before</option>
             <option value="1440">1 day before</option>
           </select>
+          <span class="time-wrap" id="ev-remind-time-wrap" style="display:none">
+            <input type="text" id="ev-remind-time" inputmode="numeric" maxlength="5" placeholder="20:00" autocomplete="off" style="display:none" />
+            <button type="button" class="time-arrow" data-for="ev-remind-time" title="Choose time">▾</button>
+            <button type="button" class="ampm-toggle" data-for="ev-remind-time" title="Switch AM/PM" hidden>AM</button>
+          </span>
         </label>
         <p id="ev-remind-note" class="muted" hidden></p>
         <div id="ev-time-row">

@@ -27,7 +27,7 @@ test("prod DB (v7, missing columns) repaired on open; set_reminder succeeds", ()
     // column named enabled") now succeeds:
     const first = events[0]!;
     core.setReminder(first.id, { minutesBefore: 15, enabled: true });
-    expect(core.reminderFor(first.id)).toEqual({ minutesBefore: 15, enabled: true });
+    expect(core.reminderFor(first.id)).toEqual({ minutesBefore: 15, enabled: true, atTime: null });
     core.clearReminder(first.id);
     expect(core.reminderFor(first.id)).toBeNull();
   } finally {

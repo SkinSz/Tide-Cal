@@ -177,8 +177,16 @@ Needed by: B14 (dialog).
   for whole-day events, label AM/PM of the 24h value; hidden in 24h). Today syncAmPmToggles hides every toggle on
   whole-day events: this one must be exempt.
 * Save on a whole-day event with the box ticked calls `setReminder(id, 0, "HH:MM")`; unticked calls `clearReminder(id)`;
-  invalid text (e.g. "25:00", "8", "abc", empty) writes nothing, saves nothing and shows the inline error
-  "Enter a time like 20:00." (via the existing showInlineError path above `menu`).
+  the time box is the "same control as Start" (DC-22 C.12; owner: the contract wins over this section): it accepts
+  and normalises EXACTLY what Start's `normalizeTime` (frontend/dialog.ts, exported) does, e.g. "9" -> "09:00",
+  "8:00" -> "08:00", "9:30pm" -> "21:30", "21.30" -> "21:30", and the normalised 24-hour value is what is saved.
+  Whatever `normalizeTime` rejects (e.g. "25:00", "24:00", "12:60", "930", "abc", empty) writes nothing, saves
+  nothing and shows the inline error "Enter a time like 20:00." (via the existing showInlineError path above
+  `menu`); the error line carries role="alert" set with the real `setAttribute("role","alert")` (the test DOM stubs
+  provide setAttribute/getAttribute).
+* Minutes list (M2): whenever the stored minutes value is not one of the list's options (5, 10, 15, 30, 60, 1440),
+  `#ev-remind-minutes` shows the list default 15 and saving writes 15 (never "" or 0 chosen silently). The test stub
+  for the select behaves like a browser select: assigning a non-option value leaves value "".
 * frontend/store.ts: `getReminder` result type gains `atTime`; `setReminder(eventId, minutesBefore, atTime?)` invokes
   `set_reminder` with `at_time` when given; without it the field is absent or null.
 * Rust (src-tauri/src/lib.rs): `set_reminder` takes `at_time: Option<String>` and forwards `"at_time": at_time` in the
@@ -188,3 +196,16 @@ Needed by: B14 (dialog).
 These pass today and go red the moment SCHEMA_VERSION becomes 13 (test-author did NOT touch them):
 tests/reliability_a_local_tables.test.ts (lines 29, 30, 54, 71: L1 asserts 12), tests/dc27_unpair.test.ts:1126,
 tests/gate_allday_end_date.test.ts:155, tests/smoke_v6_migration.test.ts:32, tests/sync_held_counter.test.ts:142.
+
+## S-8  Expansion work counter (M1, blind-review minor)   -- tests/recurrence_expansion_bounded.test.ts
+Needed by: M1 (all bound assertions). Minimal seam: an OPTIONAL fourth parameter of
+`expandOccurrences(series, windowStartId, windowEndId, stats?: { generated: number })`
+(src/domain/recurrence_conflicts.ts). When given, the function adds ONE to `stats.generated` for every candidate
+date a DAILY / WEEKLY / MONTHLY / YEARLY loop examines (kept, skipped as a short month / non-leap Feb 29 / before the
+base, or outside the window). Behaviour and return value are unchanged when it is absent. The tests require, for a
+window of a few days early in a ~27-year DAILY series (no end, UNTIL, COUNT=10000), `0 < generated <= (days from the
+base to the window end) + 12`, and for weekly / monthly / yearly a similarly small bound; and `generated >= 10000`
+for COUNT=10000 over the whole range (proves the counter counts). No exported counter, no timing.
+M1b (tests/stepb_note_check_cost.test.ts) needs NO seam: it counts calls of `buildTickSchedule`
+(src/application/reminder_tick.ts) through a counting vi.mock wrapper; a title-only change to an appointment whose
+reminder times are all in the future may call it at most once.

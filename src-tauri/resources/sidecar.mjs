@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "790fb4ef416b83434e6081e9f1a8db0a2f7b494d" : "unknown",
+    commit: true ? "3c30c41e42d4d151609bd780702789838f7afb2a" : "unknown",
     dirty: true ? true : false,
-    label: true ? "790fb4ef416b-dirty" : "unknown"
+    label: true ? "3c30c41e42d4-dirty" : "unknown"
   };
 }
 
@@ -20,7 +20,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 
 // src/persistence/schema.ts
-var SCHEMA_VERSION = 12;
+var SCHEMA_VERSION = 13;
 var DDL = `
 CREATE TABLE calendars (
     calendar_id   TEXT PRIMARY KEY,
@@ -85,6 +85,8 @@ CREATE TABLE reminders (
 -- DC-22 \xA72.4/D5: disabled reminders are STORED but INACTIVE (replicate,
 -- merge, show in UI; never scheduled). NULL/1 = active; 0 = disabled.
 ALTER TABLE reminders ADD COLUMN enabled INTEGER CHECK (enabled IN (0, 1));
+-- DC-22 C.1 / DC-07 amendment D.1: time of day ("HH:MM") of a whole-day reminder; NULL = none chosen (counts as the default at fire time).
+ALTER TABLE reminders ADD COLUMN at_time TEXT;
 
 -- DC-22 \xA75.4/D2: per-event day-before reminder time for all-day events
 -- ("HH:MM"). NULL = reminder not configured (opt-in per event, no default).
@@ -290,6 +292,16 @@ CREATE TABLE delivered_reminders (
     delivered_at_ms INTEGER NOT NULL
 );
 
+-- Reminder times that reached this device after their moment (DC-22 C.6, DC-07 amendment D.3).
+-- Written only inside the transaction that applies a change; removed once the occurrence has ended
+-- or its appointment is deleted. A key without a row counts as seen long ago.
+CREATE TABLE reminder_first_seen (
+    schedule_key  TEXT PRIMARY KEY,
+    event_id      TEXT NOT NULL,
+    first_seen_ms INTEGER NOT NULL,
+    ends_at_ms    INTEGER NOT NULL
+);
+
 -- Last sync outcome per paired device (TD-117), so the device line is right after a restart.
 CREATE TABLE peer_last_sync (
     device_id  TEXT PRIMARY KEY,
@@ -437,6 +449,525 @@ function deviceNameViews(rows, selfDeviceId) {
   });
   const labels = disambiguateLabels(base);
   return base.map((b, i) => ({ ...b, label: labels[i] }));
+}
+
+// src/application/reminder_engine.ts
+var DEFAULT_ALL_DAY_REMINDER_TIME = "20:00";
+var FIRST_SEEN_MARGIN_MS = 3e4;
+function rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs, firstSeen) {
+  const lateKey = (key, fireAt) => {
+    const seen = firstSeen?.get(key);
+    return seen !== void 0 && seen - fireAt > FIRST_SEEN_MARGIN_MS;
+  };
+  const out = [];
+  const byEntity = new Map(events.map((e) => [e.entity_id, e]));
+  for (const rem of reminders) {
+    const ev = byEntity.get(rem.entity_id);
+    if (ev === void 0) continue;
+    const startMs = ev.all_day === 1 || ev.utc_start_ms == null ? wallToMs(ev.start_wall) : ev.utc_start_ms;
+    if (!Number.isFinite(startMs)) continue;
+    const endMsFor = (fallbackMs) => ev.utc_end_ms != null ? ev.utc_end_ms : fallbackMs;
+    let fireAt;
+    if (ev.all_day === 1) {
+      const at = rem.at_time ?? DEFAULT_ALL_DAY_REMINDER_TIME;
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(at)) continue;
+      const first = new Date(startMs);
+      const dayBefore = new Date(first.getFullYear(), first.getMonth(), first.getDate() - 1);
+      fireAt = wallToMs(`${isoDate(dayBefore)}T${at}`);
+      if (!Number.isFinite(fireAt)) continue;
+      const endMs2 = endMsFor(startMs + 864e5);
+      if (fireAt > nowMs) {
+        out.push(makeFire(rem, ev, fireAt, false, endMs2));
+      } else if (endMs2 > nowMs) {
+        if (lateKey(fireKey(rem, fireAt), fireAt)) continue;
+        out.push(makeFire(rem, ev, fireAt, onTimeFromMs !== void 0 ? fireAt < onTimeFromMs : true, endMs2));
+      }
+      continue;
+    }
+    fireAt = startMs - rem.minutes_before * 6e4;
+    if (fireAt > nowMs) {
+      out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 36e5)));
+      continue;
+    }
+    if (lateKey(fireKey(rem, fireAt), fireAt)) continue;
+    const endMs = endMsFor(startMs + 36e5);
+    if (endMs > nowMs) {
+      const onTime = onTimeFromMs !== void 0 ? fireAt >= onTimeFromMs : lastTickMs != null && lastTickMs < fireAt;
+      out.push(makeFire(rem, ev, fireAt, !onTime, endMs));
+    }
+  }
+  return out.sort((a, b) => a.fire_at_ms - b.fire_at_ms);
+}
+function fireKey(rem, fireAtMs) {
+  return `${rem.member_id}|${rem.entity_id}|${fireAtMs}`;
+}
+function makeFire(rem, ev, fireAtMs, missed, eventEndMs) {
+  return {
+    key: fireKey(rem, fireAtMs),
+    member_id: rem.member_id,
+    entity_id: rem.entity_id,
+    title: ev.title,
+    // pkg10 F4 (D6): all-day events have no meaningful time-of-day — label
+    // the DAY, not a fabricated "00:00".
+    event_start_label: ev.all_day === 1 ? ev.start_wall.replace("T", " ").slice(0, "YYYY-MM-DD".length) : ev.start_wall.replace("T", " "),
+    fire_at_ms: fireAtMs,
+    missed,
+    event_end_ms: eventEndMs
+  };
+}
+function wallToMs(wall) {
+  const m = wall.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return NaN;
+  return new Date(
+    +m[1],
+    +m[2] - 1,
+    +m[3],
+    +m[4],
+    +m[5],
+    0,
+    0
+  ).getTime();
+}
+function isoDate(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function filterDelivered(schedule, delivered) {
+  return schedule.filter((f) => !delivered.has(f.key));
+}
+function renderNotification(f) {
+  return f.missed ? {
+    summary: `Missed reminder: ${f.title}`,
+    body: `Was due ${f.event_start_label}`
+  } : {
+    summary: f.title,
+    body: `Starts ${f.event_start_label}`
+  };
+}
+
+// src/domain/recurrence_conflicts.ts
+var DAY_NAMES = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+var JS_DAY_TO_NAME = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+function parseRule(rule) {
+  const parts = rule.split(";").map((p) => p.trim());
+  let freq = "DAILY";
+  let interval = 1;
+  let byDay = [];
+  let count = null;
+  let until = null;
+  for (const part of parts) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).toUpperCase();
+    const value = part.slice(eq + 1).trim();
+    switch (key) {
+      case "FREQ": {
+        const f = value.toUpperCase();
+        if (f === "DAILY" || f === "WEEKLY" || f === "MONTHLY" || f === "YEARLY") freq = f;
+        break;
+      }
+      case "INTERVAL":
+        interval = Math.max(1, parseInt(value, 10) || 1);
+        break;
+      case "BYDAY":
+        byDay = value.split(",").map((d) => d.trim().toUpperCase()).filter((d) => DAY_NAMES.includes(d));
+        break;
+      case "COUNT":
+        count = Math.max(1, parseInt(value, 10) || 1);
+        break;
+      case "UNTIL":
+        until = value.replace(/[-T:]/g, "").slice(0, 8);
+        break;
+    }
+  }
+  return { freq, interval, byDay, count, until };
+}
+function pad(n, width) {
+  return String(n).padStart(width, "0");
+}
+function formatId(d) {
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1, 2)}${pad(d.getUTCDate(), 2)}T${pad(d.getUTCHours(), 2)}${pad(d.getUTCMinutes(), 2)}${pad(d.getUTCSeconds(), 2)}`;
+}
+function dateOnlyId(d) {
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1, 2)}${pad(d.getUTCDate(), 2)}`;
+}
+function expandOccurrences(series, windowStartId, windowEndId, stats) {
+  const rule = parseRule(series.recurrence_rule);
+  const m = series.base_start_wall.match(
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/
+  );
+  if (!m) throw new Error(`bad base_start_wall: ${series.base_start_wall}`);
+  const base = new Date(
+    Date.UTC(
+      +m[1],
+      +m[2] - 1,
+      +m[3],
+      +m[4],
+      +m[5],
+      m[6] ? +m[6] : 0
+    )
+  );
+  const winLoDate = windowStartId.replace(/\D/g, "").slice(0, 8);
+  const winHiDate = windowEndId.replace(/\D/g, "").slice(0, 8);
+  const winLo = `${winLoDate}T000000`;
+  const winHi = `${winHiDate}T235959`;
+  const out = [];
+  const hardCap = 1e4;
+  const maxOccurrences = rule.count ?? hardCap;
+  let generated = 0;
+  const emit = (d) => {
+    const id = formatId(d);
+    generated++;
+    if (stats) stats.generated++;
+    if (id >= winLo && id <= winHi) out.push(id);
+    return generated >= maxOccurrences;
+  };
+  const weekIndex = (d) => Math.floor((d.getTime() / 864e5 - 4) / 7);
+  const baseWeek = weekIndex(base);
+  const baseDayName = JS_DAY_TO_NAME[base.getUTCDay()];
+  const examined = () => {
+    if (stats) stats.generated++;
+  };
+  const pastWindow = (d) => dateOnlyId(d) > winHiDate;
+  const baseMidnight = Date.UTC(
+    base.getUTCFullYear(),
+    base.getUTCMonth(),
+    base.getUTCDate()
+  );
+  const baseTOD = base.getTime() - baseMidnight;
+  if (rule.freq === "DAILY") {
+    for (let step = 0; ; step += rule.interval) {
+      const d = new Date(base.getTime() + step * 864e5);
+      if (rule.until !== null && dateOnlyId(d) > rule.until) break;
+      if (step > 0 && d.getTime() - base.getTime() > hardCap * 864e5) break;
+      if (pastWindow(d)) {
+        examined();
+        break;
+      }
+      if (emit(d)) break;
+    }
+    return out;
+  }
+  if (rule.freq === "WEEKLY") {
+    const days = rule.byDay.length > 0 ? rule.byDay : [baseDayName];
+    const nameToOffset = {
+      MO: 0,
+      TU: 1,
+      WE: 2,
+      TH: 3,
+      FR: 4,
+      SA: 5,
+      SU: 6
+    };
+    const offsets = days.map((n) => nameToOffset[n]).filter((o) => o !== void 0).sort((a, b) => a - b);
+    for (let w = 0; ; w += rule.interval) {
+      const weekStart = new Date((4 + (baseWeek + w) * 7) * 864e5 + baseTOD);
+      if (rule.until !== null) {
+        if (dateOnlyId(weekStart) > rule.until) break;
+      }
+      if (weekStart.getTime() - base.getTime() > hardCap * 864e5) break;
+      if (pastWindow(weekStart)) break;
+      for (const off of offsets) {
+        const d = new Date(weekStart.getTime() + off * 864e5);
+        if (d.getTime() < base.getTime()) {
+          examined();
+          continue;
+        }
+        if (rule.until !== null && dateOnlyId(d) > rule.until) break;
+        if (pastWindow(d)) {
+          examined();
+          return out;
+        }
+        if (emit(d)) return out;
+      }
+    }
+    return out;
+  }
+  if (rule.freq === "YEARLY") {
+    for (let yi = 0; ; yi += rule.interval) {
+      const d = new Date(
+        Date.UTC(
+          base.getUTCFullYear() + yi,
+          base.getUTCMonth(),
+          1,
+          base.getUTCHours(),
+          base.getUTCMinutes(),
+          base.getUTCSeconds()
+        )
+      );
+      d.setUTCDate(base.getUTCDate());
+      if (d.getUTCDate() !== base.getUTCDate()) {
+        examined();
+        continue;
+      }
+      if (rule.until !== null && dateOnlyId(d) > rule.until) break;
+      if (yi > hardCap * rule.interval) break;
+      if (pastWindow(d)) {
+        examined();
+        break;
+      }
+      if (emit(d)) break;
+    }
+    return out;
+  }
+  const dayOfMonth = base.getUTCDate();
+  for (let mi = 0; ; mi += rule.interval) {
+    const d = new Date(
+      Date.UTC(
+        base.getUTCFullYear(),
+        base.getUTCMonth() + mi,
+        1,
+        base.getUTCHours(),
+        base.getUTCMinutes(),
+        base.getUTCSeconds()
+      )
+    );
+    d.setUTCDate(dayOfMonth);
+    if (d.getUTCDate() !== dayOfMonth) {
+      examined();
+      continue;
+    }
+    if (rule.until !== null && dateOnlyId(d) > rule.until) break;
+    if (mi > hardCap * rule.interval) break;
+    if (pastWindow(d)) {
+      examined();
+      break;
+    }
+    if (emit(d)) break;
+  }
+  return out;
+}
+
+// src/domain/wall_time.ts
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+function msFromWallId(id) {
+  const digits = id.replace(/\D/g, "");
+  const y = +digits.slice(0, 4);
+  const mo = +digits.slice(4, 6);
+  const dd = +digits.slice(6, 8);
+  const hh = +digits.slice(8, 10) || 0;
+  const mi = +digits.slice(10, 12) || 0;
+  const ss = +digits.slice(12, 14) || 0;
+  return new Date(y, mo - 1, dd, hh, mi, ss, 0).getTime();
+}
+function baseStartWall(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+// src/application/reminder_tick.ts
+function formatTickProblem(p) {
+  return `[tide] reminder schedule: recurring event not expanded (${p.errorName}); only its first occurrence can fire: series=${p.seriesId} event=${p.eventId}`;
+}
+function allDayEndMs(endDate, startMs) {
+  const m = endDate?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return new Date(new Date(startMs).getFullYear(), new Date(startMs).getMonth(), new Date(startMs).getDate() + 1).getTime();
+  return new Date(+m[1], +m[2] - 1, +m[3] + 1).getTime();
+}
+function allDaySpanDays(startDate, endDate) {
+  const a = startDate?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const b = endDate?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!a || !b) return 1;
+  const days = Math.round((Date.UTC(+b[1], +b[2] - 1, +b[3]) - Date.UTC(+a[1], +a[2] - 1, +a[3])) / 864e5) + 1;
+  return Math.max(days, 1);
+}
+function buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs, opts = {}) {
+  const baseEvents = db.prepare(
+    `SELECT e.event_id AS entity_id, e.title,
+              e.utc_start_ms, e.utc_end_ms,
+              COALESCE(e.start_wall, e.start_date || 'T00:00') AS start_wall,
+              COALESCE(e.end_wall, e.end_date || 'T23:59')      AS end_wall,
+              e.all_day, e.start_date, e.end_date
+       FROM events e${opts.eventId !== void 0 ? " WHERE e.event_id = ?" : ""}`
+  ).all(...opts.eventId !== void 0 ? [opts.eventId] : []);
+  const seriesRows = db.prepare(`SELECT s.series_id, s.base_event_id, s.recurrence_rule FROM series s`).all();
+  const seriesByBase = new Map(seriesRows.map((s) => [s.base_event_id, s]));
+  const overridesFor = db.prepare(
+    `SELECT recurrence_id, cancelled, title, start_wall, end_wall
+     FROM occurrence_overrides WHERE series_id = ?`
+  );
+  const WIN_LO = `${new Date(nowMs - 25 * 36e5).getFullYear()}0101T000000`;
+  const WIN_HI = `${new Date(nowMs).getFullYear() + 1}1231T235959`;
+  const events = [];
+  const occurrencesOf = /* @__PURE__ */ new Map();
+  for (const ev0 of baseEvents) {
+    const allDay = ev0.all_day === 1;
+    const timed = !allDay && ev0.utc_start_ms != null;
+    let ev = timed ? { ...ev0, start_wall: baseStartWall(ev0.utc_start_ms) } : ev0;
+    const spanDays = allDay ? allDaySpanDays(ev0.start_date, ev0.end_date) : 1;
+    if (allDay) {
+      ev = { ...ev, utc_start_ms: null, utc_end_ms: allDayEndMs(ev0.end_date, wallMs(ev0.start_wall)) };
+    }
+    const row = seriesByBase.get(ev.entity_id);
+    if (!row || !(timed || allDay)) {
+      events.push(ev);
+      continue;
+    }
+    let occIds = [];
+    try {
+      occIds = expandOccurrences(
+        {
+          series_id: row.series_id,
+          base_start_wall: ev.start_wall,
+          // full "YYYY-MM-DDTHH:MM", as the calendar builds it
+          tz_id: "local",
+          recurrence_rule: row.recurrence_rule
+        },
+        WIN_LO,
+        WIN_HI
+      );
+    } catch (err2) {
+      onProblem?.({
+        kind: "series_expansion_failed",
+        seriesId: row.series_id,
+        eventId: ev.entity_id,
+        errorName: err2 instanceof Error ? err2.name : "Error"
+      });
+      events.push(ev);
+      continue;
+    }
+    if (occIds.length === 0) {
+      events.push(ev);
+      continue;
+    }
+    const overrides = new Map(
+      overridesFor.all(row.series_id).map((o) => [o.recurrence_id, o])
+    );
+    const durMs = Math.max((ev.utc_end_ms ?? 0) - ev.utc_start_ms, 0);
+    const kept = [];
+    for (const occId of occIds) {
+      const ov = overrides.get(occId);
+      if (ov?.cancelled) continue;
+      const startMs = ov?.start_wall ? msFromWallId(ov.start_wall) : msFromWallId(occId);
+      const id = `${ev.entity_id}#${occId}`;
+      kept.push(id);
+      if (allDay) {
+        const d0 = new Date(startMs);
+        const endMs2 = ov?.end_wall ? msFromWallId(ov.end_wall) : new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() + spanDays).getTime();
+        events.push({
+          ...ev,
+          entity_id: id,
+          title: ov?.title ?? ev.title,
+          start_wall: baseStartWall(startMs),
+          utc_start_ms: null,
+          utc_end_ms: endMs2
+        });
+        continue;
+      }
+      const endMs = ov?.end_wall ? msFromWallId(ov.end_wall) : startMs + durMs;
+      events.push({
+        ...ev,
+        entity_id: id,
+        title: ov?.title ?? ev.title,
+        start_wall: baseStartWall(startMs),
+        utc_start_ms: startMs,
+        utc_end_ms: endMs
+      });
+    }
+    occurrencesOf.set(ev.entity_id, kept);
+  }
+  const baseReminders = db.prepare(
+    // DC-22 D5: disabled reminders (enabled = 0) are stored but INACTIVE
+    // (NULL/1 = active). at_time: whole-day reminder time (DC-22 C.1).
+    `SELECT member_id, entity_id, minutes_before, at_time FROM reminders
+       WHERE (enabled IS NULL OR enabled = 1)${opts.eventId !== void 0 ? " AND entity_id = ?" : ""}`
+  ).all(...opts.eventId !== void 0 ? [opts.eventId] : []);
+  const reminders = [];
+  for (const rem of baseReminders) {
+    const occ = occurrencesOf.get(rem.entity_id);
+    if (occ === void 0) reminders.push(rem);
+    else for (const id of occ) reminders.push({ ...rem, entity_id: id });
+  }
+  const firstSeen = opts.ignoreNotes === true ? void 0 : loadFirstSeen(db);
+  return rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs, firstSeen);
+}
+function loadFirstSeen(db) {
+  const rows = db.prepare("SELECT schedule_key, first_seen_ms FROM reminder_first_seen").all();
+  return new Map(rows.map((r) => [r.schedule_key, r.first_seen_ms]));
+}
+function wallMs(wall) {
+  return msFromWallId(wall);
+}
+function computeDueReminders(db, nowMs, lastTickMs, delivered, onProblem, onTimeFromMs) {
+  const schedule = buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs);
+  return filterDelivered(schedule, delivered).filter((f) => f.fire_at_ms <= nowMs);
+}
+
+// src/persistence/reminder_first_seen.ts
+function affectedEvent(db, record) {
+  switch (record.entity_type) {
+    case "event":
+    case "reminder":
+      return record.entity_id;
+    case "series": {
+      const base = record.payload.base_event_id;
+      if (typeof base === "string") return base;
+      const r = db.prepare("SELECT base_event_id FROM series WHERE series_id = ?").get(record.entity_id);
+      return r?.base_event_id ?? null;
+    }
+    case "occurrence_override": {
+      const r = db.prepare("SELECT base_event_id FROM series WHERE series_id = ?").get(record.entity_id);
+      return r?.base_event_id ?? null;
+    }
+    default:
+      return null;
+  }
+}
+function scheduledTimes(db, eventId, nowMs) {
+  const hasReminder = db.prepare("SELECT 1 FROM reminders WHERE entity_id = ? LIMIT 1").get(eventId) !== void 0;
+  if (!hasReminder) return /* @__PURE__ */ new Map();
+  const out = /* @__PURE__ */ new Map();
+  for (const f of buildTickSchedule(db, nowMs, null, void 0, void 0, { eventId, ignoreNotes: true })) {
+    out.set(f.key, f);
+  }
+  return out;
+}
+function applyWithFirstSeen(db, record, apply) {
+  if (!db.inTransaction) throw new Error("applyWithFirstSeen must run inside the apply transaction");
+  const nowMs = Date.now();
+  const eventBefore = affectedEvent(db, record);
+  db.exec("SAVEPOINT first_seen_apply");
+  let result;
+  let eventAfter;
+  let candidates;
+  try {
+    result = apply();
+    eventAfter = affectedEvent(db, record) ?? eventBefore;
+    candidates = [];
+    if (eventAfter !== null) {
+      for (const [key, f] of scheduledTimes(db, eventAfter, nowMs)) {
+        if (nowMs - f.fire_at_ms <= FIRST_SEEN_MARGIN_MS) continue;
+        const end = f.event_end_ms;
+        if (end === void 0 || end <= nowMs) continue;
+        candidates.push([key, f]);
+      }
+    }
+    if (candidates.length === 0) {
+      db.exec("RELEASE first_seen_apply");
+      return result;
+    }
+    db.exec("ROLLBACK TO first_seen_apply");
+    const before = eventBefore === null ? /* @__PURE__ */ new Map() : scheduledTimes(db, eventBefore, nowMs);
+    result = apply();
+    db.exec("RELEASE first_seen_apply");
+    const insert = db.prepare(
+      "INSERT OR IGNORE INTO reminder_first_seen (schedule_key, event_id, first_seen_ms, ends_at_ms) VALUES (?,?,?,?)"
+    );
+    for (const [key, f] of candidates) {
+      if (before.has(key)) continue;
+      insert.run(key, eventAfter, nowMs, f.event_end_ms);
+    }
+    return result;
+  } catch (err2) {
+    try {
+      db.exec("ROLLBACK TO first_seen_apply");
+      db.exec("RELEASE first_seen_apply");
+    } catch {
+    }
+    throw err2;
+  }
 }
 
 // src/security/identity.ts
@@ -2412,6 +2943,7 @@ function initializeSchema(db) {
     db.transaction(() => ensurePeerNamesSchemaV10(db))();
     db.transaction(() => ensureHeldChangesSchema(db))();
     db.transaction(() => ensureLocalOnlyTablesV12(db))();
+    db.transaction(() => ensureReminderTimeSchemaV13(db))();
   } else if (row.version < SCHEMA_VERSION) {
     const tx = db.transaction(() => {
       if (row.version < 2) {
@@ -2500,10 +3032,25 @@ function initializeSchema(db) {
       if (row.version < 12) {
         ensureLocalOnlyTablesV12(db);
       }
+      if (row.version < 13) {
+        ensureReminderTimeSchemaV13(db);
+      }
       db.prepare("UPDATE schema_version SET version = ?").run(SCHEMA_VERSION);
     });
     tx();
   }
+}
+function ensureReminderTimeSchemaV13(db) {
+  const hasReminders = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reminders'").get() !== void 0;
+  if (hasReminders) {
+    const cols = db.prepare("PRAGMA table_info(reminders)").all().map((c) => c.name);
+    if (!cols.includes("at_time")) db.exec("ALTER TABLE reminders ADD COLUMN at_time TEXT");
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS reminder_first_seen (
+    schedule_key  TEXT PRIMARY KEY,
+    event_id      TEXT NOT NULL,
+    first_seen_ms INTEGER NOT NULL,
+    ends_at_ms    INTEGER NOT NULL)`);
 }
 function ensureLocalOnlyTablesV12(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS delivered_reminders (
@@ -2691,7 +3238,7 @@ function createLocalChange(db, selfDeviceId, input, mutate) {
       causality_clock: clock,
       schema_version: 1
     };
-    mutate?.(db, record);
+    if (mutate !== void 0) applyWithFirstSeen(db, record, () => mutate(db, record));
     insertChange.run(serializeChange(record));
     recordEntityVersion(db, record);
     upsertClock.run({ d: selfDeviceId, s: nextSeq });
@@ -3000,7 +3547,7 @@ function reapplyQuarantinedInPlace(db, record, mutate) {
       }
       const det = detectAndRecordConflict(db, record);
       if (det === "apply") {
-        const res = mutate?.(db, record);
+        const res = applyWithFirstSeen(db, record, () => mutate?.(db, record));
         if (res === "target_absent") {
           const pre = prerequisiteState(db, record);
           if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
@@ -3111,7 +3658,7 @@ function applyRemoteChangeDetailed(db, incoming, knowledge, mutate) {
           db.transaction(() => {
             const det = detectAndRecordConflict(db, record);
             if (det === "apply") {
-              const res = mutate?.(db, record);
+              const res = applyWithFirstSeen(db, record, () => mutate?.(db, record));
               if (res === "target_absent") {
                 const pre = prerequisiteState(db, record);
                 if (pre.missingOrigin !== null) throw new NotApplicableYet();
@@ -3634,16 +4181,20 @@ function deleteEventRows(db, eventId, seriesId) {
   db.prepare("DELETE FROM reminders WHERE entity_id = ?").run(eventId);
   db.prepare("DELETE FROM events WHERE event_id = ?").run(eventId);
 }
+function isReminderTime(v) {
+  return typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+}
 function upsertReminderRow(db, r) {
   db.prepare(
-    `INSERT INTO reminders (member_id, entity_id, collection_path, minutes_before, enabled, updated_hlc)
-     VALUES (?, ?, 'reminders', ?, ?, ?)
+    `INSERT INTO reminders (member_id, entity_id, collection_path, minutes_before, enabled, updated_hlc, at_time)
+     VALUES (?, ?, 'reminders', ?, ?, ?, ?)
      ON CONFLICT(member_id) DO UPDATE SET
        minutes_before = excluded.minutes_before,
        enabled = excluded.enabled,
-       updated_hlc = excluded.updated_hlc
+       updated_hlc = excluded.updated_hlc,
+       at_time = excluded.at_time
      WHERE reminders.entity_id = excluded.entity_id`
-  ).run(r.memberId, r.eventId, r.minutesBefore, r.enabled ? 1 : 0, r.hlc);
+  ).run(r.memberId, r.eventId, r.minutesBefore, r.enabled ? 1 : 0, r.hlc, r.atTime ?? null);
 }
 function deleteReminderRow(db, memberId) {
   db.prepare("DELETE FROM reminders WHERE member_id = ?").run(memberId);
@@ -3679,10 +4230,10 @@ var EventCore = class {
    */
   reminderFor(eventId) {
     const row = this.db.prepare(
-      "SELECT minutes_before, enabled FROM reminders WHERE entity_id = ? ORDER BY member_id LIMIT 1"
+      "SELECT minutes_before, enabled, at_time FROM reminders WHERE entity_id = ? ORDER BY member_id LIMIT 1"
     ).get(eventId);
     if (row === void 0) return null;
-    return { minutesBefore: row.minutes_before, enabled: row.enabled !== 0 };
+    return { minutesBefore: row.minutes_before, enabled: row.enabled !== 0, atTime: row.at_time ?? null };
   }
   /** How many reminders the event holds (the dialog warns when more than one). */
   reminderCountFor(eventId) {
@@ -3704,11 +4255,19 @@ var EventCore = class {
     if (!Number.isInteger(reminder.minutesBefore) || reminder.minutesBefore < 0) {
       throw new Error("setReminder: minutes_before must be a non-negative integer");
     }
+    const atTime = reminder.atTime ?? null;
+    if (atTime !== null && !isReminderTime(atTime)) {
+      throw new Error("setReminder: at_time must be HH:MM (24-hour) or empty");
+    }
     if (this.getEventRow(eventId) === void 0) {
       throw new Error(`setReminder: event not found: ${eventId}`);
     }
     const ids = this.reminderMemberIds(eventId);
-    const value = { minutes_before: reminder.minutesBefore, enabled: reminder.enabled ? 1 : 0 };
+    const value = {
+      minutes_before: reminder.minutesBefore,
+      enabled: reminder.enabled ? 1 : 0,
+      ...atTime !== null ? { at_time: atTime } : {}
+    };
     const keep = ids[0];
     const memberId = keep ?? `rem-${randomUUID2()}`;
     const hlc = this.hlc.now();
@@ -3724,7 +4283,7 @@ var EventCore = class {
         hlc_now: () => hlc
       },
       (db) => {
-        upsertReminderRow(db, { memberId, eventId, minutesBefore: reminder.minutesBefore, enabled: reminder.enabled, hlc });
+        upsertReminderRow(db, { memberId, eventId, minutesBefore: reminder.minutesBefore, enabled: reminder.enabled, hlc, atTime });
       }
     );
     for (const extra of ids.slice(1)) this.removeReminderMember(eventId, extra);
@@ -9717,7 +10276,7 @@ function localDateOf2(utcMs, tz) {
 function allDayStartMs(dateStr) {
   return (/* @__PURE__ */ new Date(`${dateStr}T00:00:00`)).getTime();
 }
-function allDayEndMs(dateStr) {
+function allDayEndMs2(dateStr) {
   return (/* @__PURE__ */ new Date(`${dateStr}T23:59:59.999`)).getTime();
 }
 function planImport(parsed, existing) {
@@ -9810,7 +10369,7 @@ function planImport(parsed, existing) {
     let endMs;
     if (e.allDay) {
       startMs = allDayStartMs(e.startDate);
-      endMs = allDayEndMs(e.endDate ?? e.startDate);
+      endMs = allDayEndMs2(e.endDate ?? e.startDate);
     } else {
       startMs = e.utcStartMs;
       endMs = e.utcEndMs;
@@ -10710,7 +11269,7 @@ function applyReminderChangeDetailed(db, record) {
   if (!db.prepare("SELECT 1 FROM events WHERE event_id = ?").get(eventId)) {
     return "target_absent";
   }
-  const row = db.prepare("SELECT entity_id, minutes_before, enabled, updated_hlc FROM reminders WHERE member_id = ?").get(memberId);
+  const row = db.prepare("SELECT entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE member_id = ?").get(memberId);
   if (record.operation === "member_remove") {
     if (row === void 0 || row.entity_id !== eventId) return "unchanged";
     deleteReminderRow(db, memberId);
@@ -10722,13 +11281,15 @@ function applyReminderChangeDetailed(db, record) {
   const minutes = v.minutes_before;
   if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 0) return "ignored";
   const enabled = v.enabled !== 0 && v.enabled !== false;
+  if (v.at_time !== void 0 && v.at_time !== null && !isReminderTime(v.at_time)) return "ignored";
+  const atTime = v.at_time ?? null;
   if (row !== void 0) {
     if (row.entity_id !== eventId) return "ignored";
-    if (row.minutes_before === minutes && row.enabled !== 0 === enabled && row.updated_hlc === record.hlc_timestamp) {
+    if (row.minutes_before === minutes && row.enabled !== 0 === enabled && (row.at_time ?? null) === atTime && row.updated_hlc === record.hlc_timestamp) {
       return "unchanged";
     }
   }
-  upsertReminderRow(db, { memberId, eventId, minutesBefore: minutes, enabled, hlc: record.hlc_timestamp });
+  upsertReminderRow(db, { memberId, eventId, minutesBefore: minutes, enabled, hlc: record.hlc_timestamp, atTime });
   return "written";
 }
 function applyReminderChange(db, record) {
@@ -10739,9 +11300,9 @@ function applyReminderChange(db, record) {
 var NoNetChange = class extends Error {
 };
 function snapshot(db, eventId) {
-  const rows = eventId === void 0 ? db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc FROM reminders").all() : db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc FROM reminders WHERE entity_id = ?").all(eventId);
+  const rows = eventId === void 0 ? db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders").all() : db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE entity_id = ?").all(eventId);
   return new Map(
-    rows.map((r) => [r.member_id, `${r.entity_id}|${r.minutes_before}|${r.enabled}|${r.updated_hlc}`])
+    rows.map((r) => [r.member_id, `${r.entity_id}|${r.minutes_before}|${r.enabled}|${r.updated_hlc}|${r.at_time}`])
   );
 }
 function replayReminderHistory(db, opts = {}) {
@@ -11326,370 +11887,6 @@ function startSchedulerRuntime(deps) {
   };
 }
 
-// src/application/reminder_engine.ts
-function rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs) {
-  const out = [];
-  const byEntity = new Map(events.map((e) => [e.entity_id, e]));
-  for (const rem of reminders) {
-    const ev = byEntity.get(rem.entity_id);
-    if (ev === void 0) continue;
-    const startMs = ev.all_day === 1 || ev.utc_start_ms == null ? wallToMs(ev.start_wall) : ev.utc_start_ms;
-    if (!Number.isFinite(startMs)) continue;
-    const endMsFor = (fallbackMs) => ev.utc_end_ms != null ? ev.utc_end_ms : fallbackMs;
-    let fireAt;
-    if (ev.all_day === 1) {
-      if (!ev.all_day_reminder_time) continue;
-      const dayBefore = new Date(startMs - 864e5);
-      fireAt = wallToMs(
-        `${isoDate(dayBefore)}T${ev.all_day_reminder_time}`
-      );
-      if (!Number.isFinite(fireAt)) continue;
-      if (fireAt > nowMs) {
-        out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 864e5)));
-      } else {
-        const endMs2 = endMsFor(startMs + 864e5);
-        if (endMs2 > nowMs) out.push(makeFire(rem, ev, fireAt, onTimeFromMs !== void 0 ? fireAt < onTimeFromMs : true, endMs2));
-      }
-      continue;
-    }
-    fireAt = startMs - rem.minutes_before * 6e4;
-    if (fireAt > nowMs) {
-      out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 36e5)));
-      continue;
-    }
-    if (rem.updated_hlc_ms != null && rem.updated_hlc_ms > fireAt) continue;
-    const endMs = endMsFor(startMs + 36e5);
-    if (endMs > nowMs) {
-      const onTime = onTimeFromMs !== void 0 ? fireAt >= onTimeFromMs : lastTickMs != null && lastTickMs < fireAt;
-      out.push(makeFire(rem, ev, fireAt, !onTime, endMs));
-    }
-  }
-  return out.sort((a, b) => a.fire_at_ms - b.fire_at_ms);
-}
-function makeFire(rem, ev, fireAtMs, missed, eventEndMs) {
-  return {
-    key: `${rem.member_id}|${rem.entity_id}|${fireAtMs}`,
-    member_id: rem.member_id,
-    entity_id: rem.entity_id,
-    title: ev.title,
-    // pkg10 F4 (D6): all-day events have no meaningful time-of-day — label
-    // the DAY, not a fabricated "00:00".
-    event_start_label: ev.all_day === 1 ? ev.start_wall.replace("T", " ").slice(0, "YYYY-MM-DD".length) : ev.start_wall.replace("T", " "),
-    fire_at_ms: fireAtMs,
-    missed,
-    event_end_ms: eventEndMs
-  };
-}
-function wallToMs(wall) {
-  const m = wall.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
-  if (!m) return NaN;
-  return new Date(
-    +m[1],
-    +m[2] - 1,
-    +m[3],
-    +m[4],
-    +m[5],
-    0,
-    0
-  ).getTime();
-}
-function isoDate(d) {
-  const p = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-function filterDelivered(schedule, delivered) {
-  return schedule.filter((f) => !delivered.has(f.key));
-}
-function renderNotification(f) {
-  return f.missed ? {
-    summary: `Missed reminder: ${f.title}`,
-    body: `Was due ${f.event_start_label}`
-  } : {
-    summary: f.title,
-    body: `Starts ${f.event_start_label}`
-  };
-}
-
-// src/domain/recurrence_conflicts.ts
-var DAY_NAMES = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
-var JS_DAY_TO_NAME = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-function parseRule(rule) {
-  const parts = rule.split(";").map((p) => p.trim());
-  let freq = "DAILY";
-  let interval = 1;
-  let byDay = [];
-  let count = null;
-  let until = null;
-  for (const part of parts) {
-    const eq = part.indexOf("=");
-    if (eq < 0) continue;
-    const key = part.slice(0, eq).toUpperCase();
-    const value = part.slice(eq + 1).trim();
-    switch (key) {
-      case "FREQ": {
-        const f = value.toUpperCase();
-        if (f === "DAILY" || f === "WEEKLY" || f === "MONTHLY" || f === "YEARLY") freq = f;
-        break;
-      }
-      case "INTERVAL":
-        interval = Math.max(1, parseInt(value, 10) || 1);
-        break;
-      case "BYDAY":
-        byDay = value.split(",").map((d) => d.trim().toUpperCase()).filter((d) => DAY_NAMES.includes(d));
-        break;
-      case "COUNT":
-        count = Math.max(1, parseInt(value, 10) || 1);
-        break;
-      case "UNTIL":
-        until = value.replace(/[-T:]/g, "").slice(0, 8);
-        break;
-    }
-  }
-  return { freq, interval, byDay, count, until };
-}
-function pad(n, width) {
-  return String(n).padStart(width, "0");
-}
-function formatId(d) {
-  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1, 2)}${pad(d.getUTCDate(), 2)}T${pad(d.getUTCHours(), 2)}${pad(d.getUTCMinutes(), 2)}${pad(d.getUTCSeconds(), 2)}`;
-}
-function dateOnlyId(d) {
-  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1, 2)}${pad(d.getUTCDate(), 2)}`;
-}
-function expandOccurrences(series, windowStartId, windowEndId) {
-  const rule = parseRule(series.recurrence_rule);
-  const m = series.base_start_wall.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/
-  );
-  if (!m) throw new Error(`bad base_start_wall: ${series.base_start_wall}`);
-  const base = new Date(
-    Date.UTC(
-      +m[1],
-      +m[2] - 1,
-      +m[3],
-      +m[4],
-      +m[5],
-      m[6] ? +m[6] : 0
-    )
-  );
-  const winLoDate = windowStartId.replace(/\D/g, "").slice(0, 8);
-  const winHiDate = windowEndId.replace(/\D/g, "").slice(0, 8);
-  const winLo = `${winLoDate}T000000`;
-  const winHi = `${winHiDate}T235959`;
-  const out = [];
-  const hardCap = 1e4;
-  const maxOccurrences = rule.count ?? hardCap;
-  let generated = 0;
-  const emit = (d) => {
-    const id = formatId(d);
-    generated++;
-    if (id >= winLo && id <= winHi) out.push(id);
-    return generated >= maxOccurrences;
-  };
-  const weekIndex = (d) => Math.floor((d.getTime() / 864e5 - 4) / 7);
-  const baseWeek = weekIndex(base);
-  const baseDayName = JS_DAY_TO_NAME[base.getUTCDay()];
-  const baseMidnight = Date.UTC(
-    base.getUTCFullYear(),
-    base.getUTCMonth(),
-    base.getUTCDate()
-  );
-  const baseTOD = base.getTime() - baseMidnight;
-  if (rule.freq === "DAILY") {
-    for (let step = 0; ; step += rule.interval) {
-      const d = new Date(base.getTime() + step * 864e5);
-      if (rule.until !== null && dateOnlyId(d) > rule.until) break;
-      if (step > 0 && d.getTime() - base.getTime() > hardCap * 864e5) break;
-      if (emit(d)) break;
-    }
-    return out;
-  }
-  if (rule.freq === "WEEKLY") {
-    const days = rule.byDay.length > 0 ? rule.byDay : [baseDayName];
-    const nameToOffset = {
-      MO: 0,
-      TU: 1,
-      WE: 2,
-      TH: 3,
-      FR: 4,
-      SA: 5,
-      SU: 6
-    };
-    const offsets = days.map((n) => nameToOffset[n]).filter((o) => o !== void 0).sort((a, b) => a - b);
-    for (let w = 0; ; w += rule.interval) {
-      const weekStart = new Date((4 + (baseWeek + w) * 7) * 864e5 + baseTOD);
-      if (rule.until !== null) {
-        if (dateOnlyId(weekStart) > rule.until) break;
-      }
-      if (weekStart.getTime() - base.getTime() > hardCap * 864e5) break;
-      for (const off of offsets) {
-        const d = new Date(weekStart.getTime() + off * 864e5);
-        if (d.getTime() < base.getTime()) continue;
-        if (rule.until !== null && dateOnlyId(d) > rule.until) break;
-        if (emit(d)) return out;
-      }
-    }
-    return out;
-  }
-  const dayOfMonth = base.getUTCDate();
-  for (let mi = 0; ; mi += rule.interval) {
-    const d = new Date(
-      Date.UTC(
-        base.getUTCFullYear(),
-        base.getUTCMonth() + mi,
-        1,
-        base.getUTCHours(),
-        base.getUTCMinutes(),
-        base.getUTCSeconds()
-      )
-    );
-    d.setUTCDate(dayOfMonth);
-    if (d.getUTCDate() !== dayOfMonth) continue;
-    if (rule.until !== null && dateOnlyId(d) > rule.until) break;
-    if (mi > hardCap * rule.interval) break;
-    if (emit(d)) break;
-  }
-  if (rule.freq === "YEARLY") {
-    for (let yi = 0; ; yi += rule.interval) {
-      const d = new Date(
-        Date.UTC(
-          base.getUTCFullYear() + yi,
-          base.getUTCMonth(),
-          1,
-          base.getUTCHours(),
-          base.getUTCMinutes(),
-          base.getUTCSeconds()
-        )
-      );
-      d.setUTCDate(base.getUTCDate());
-      if (d.getUTCDate() !== base.getUTCDate()) continue;
-      if (rule.until !== null && dateOnlyId(d) > rule.until) break;
-      if (yi > hardCap * rule.interval) break;
-      if (emit(d)) break;
-    }
-    return out;
-  }
-  return out;
-}
-
-// src/domain/wall_time.ts
-function pad2(n) {
-  return String(n).padStart(2, "0");
-}
-function msFromWallId(id) {
-  const digits = id.replace(/\D/g, "");
-  const y = +digits.slice(0, 4);
-  const mo = +digits.slice(4, 6);
-  const dd = +digits.slice(6, 8);
-  const hh = +digits.slice(8, 10) || 0;
-  const mi = +digits.slice(10, 12) || 0;
-  const ss = +digits.slice(12, 14) || 0;
-  return new Date(y, mo - 1, dd, hh, mi, ss, 0).getTime();
-}
-function baseStartWall(ms) {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-}
-
-// src/application/reminder_tick.ts
-function formatTickProblem(p) {
-  return `[tide] reminder schedule: recurring event not expanded (${p.errorName}); only its first occurrence can fire: series=${p.seriesId} event=${p.eventId}`;
-}
-function buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs) {
-  const baseEvents = db.prepare(
-    `SELECT e.event_id AS entity_id, e.title,
-              e.utc_start_ms, e.utc_end_ms,
-              COALESCE(e.start_wall, e.start_date || 'T00:00') AS start_wall,
-              COALESCE(e.end_wall, e.end_date || 'T23:59')      AS end_wall,
-              e.all_day, e.all_day_reminder_time
-       FROM events e`
-  ).all();
-  const seriesRows = db.prepare(`SELECT s.series_id, s.base_event_id, s.recurrence_rule FROM series s`).all();
-  const seriesByBase = new Map(seriesRows.map((s) => [s.base_event_id, s]));
-  const overridesFor = db.prepare(
-    `SELECT recurrence_id, cancelled, title, start_wall, end_wall
-     FROM occurrence_overrides WHERE series_id = ?`
-  );
-  const WIN_LO = `${new Date(nowMs - 25 * 36e5).getFullYear()}0101T000000`;
-  const WIN_HI = `${new Date(nowMs).getFullYear() + 1}1231T235959`;
-  const events = [];
-  const occurrencesOf = /* @__PURE__ */ new Map();
-  for (const ev0 of baseEvents) {
-    const timed = ev0.all_day !== 1 && ev0.utc_start_ms != null;
-    const ev = timed ? { ...ev0, start_wall: baseStartWall(ev0.utc_start_ms) } : ev0;
-    const row = seriesByBase.get(ev.entity_id);
-    if (!row || !timed) {
-      events.push(ev);
-      continue;
-    }
-    let occIds = [];
-    try {
-      occIds = expandOccurrences(
-        {
-          series_id: row.series_id,
-          base_start_wall: ev.start_wall,
-          // full "YYYY-MM-DDTHH:MM", as the calendar builds it
-          tz_id: "local",
-          recurrence_rule: row.recurrence_rule
-        },
-        WIN_LO,
-        WIN_HI
-      );
-    } catch (err2) {
-      onProblem?.({
-        kind: "series_expansion_failed",
-        seriesId: row.series_id,
-        eventId: ev.entity_id,
-        errorName: err2 instanceof Error ? err2.name : "Error"
-      });
-      events.push(ev);
-      continue;
-    }
-    if (occIds.length === 0) {
-      events.push(ev);
-      continue;
-    }
-    const overrides = new Map(
-      overridesFor.all(row.series_id).map((o) => [o.recurrence_id, o])
-    );
-    const durMs = Math.max((ev.utc_end_ms ?? 0) - ev.utc_start_ms, 0);
-    const kept = [];
-    for (const occId of occIds) {
-      const ov = overrides.get(occId);
-      if (ov?.cancelled) continue;
-      const startMs = ov?.start_wall ? msFromWallId(ov.start_wall) : msFromWallId(occId);
-      const endMs = ov?.end_wall ? msFromWallId(ov.end_wall) : startMs + durMs;
-      const id = `${ev.entity_id}#${occId}`;
-      kept.push(id);
-      events.push({
-        ...ev,
-        entity_id: id,
-        title: ov?.title ?? ev.title,
-        start_wall: baseStartWall(startMs),
-        utc_start_ms: startMs,
-        utc_end_ms: endMs
-      });
-    }
-    occurrencesOf.set(ev.entity_id, kept);
-  }
-  const baseReminders = db.prepare(
-    // DC-22 D5: disabled reminders (enabled = 0) are stored but INACTIVE
-    // (NULL/1 = active). updated_hlc feeds the late-configuration discard.
-    "SELECT member_id, entity_id, minutes_before, updated_hlc AS updated_hlc_ms FROM reminders WHERE enabled IS NULL OR enabled = 1"
-  ).all();
-  const reminders = [];
-  for (const rem of baseReminders) {
-    const occ = occurrencesOf.get(rem.entity_id);
-    if (occ === void 0) reminders.push(rem);
-    else for (const id of occ) reminders.push({ ...rem, entity_id: id });
-  }
-  return rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs);
-}
-function computeDueReminders(db, nowMs, lastTickMs, delivered, onProblem, onTimeFromMs) {
-  const schedule = buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs);
-  return filterDelivered(schedule, delivered).filter((f) => f.fire_at_ms <= nowMs);
-}
-
 // src/application/reminder_runtime.ts
 var REMINDER_CHECK_INTERVAL_MS = 3e4;
 function createReminderRuntime(deps) {
@@ -11716,6 +11913,9 @@ function createReminderRuntime(deps) {
         guard.delete(r.schedule_key);
       }
     }
+    db.prepare(
+      "DELETE FROM reminder_first_seen WHERE ends_at_ms <= ? OR event_id NOT IN (SELECT event_id FROM events)"
+    ).run(nowMs);
   };
   const tick = () => {
     try {
@@ -13298,9 +13498,13 @@ function makeDispatcher(core, sync) {
           fail("set_reminder: args.minutes_before must be a non-negative integer");
         }
         if (typeof args.enabled !== "boolean") fail("set_reminder: args.enabled must be a boolean");
+        if (args.at_time !== void 0 && args.at_time !== null && typeof args.at_time !== "string") {
+          fail("set_reminder: args.at_time must be a string or null");
+        }
         core.setReminder(args.event_id, {
           minutesBefore: args.minutes_before,
-          enabled: args.enabled
+          enabled: args.enabled,
+          atTime: args.at_time ?? null
         });
         return { set: true };
       }
@@ -13820,6 +14024,13 @@ async function handleLine(dispatcher, line) {
   return JSON.stringify(response);
 }
 function main() {
+  const clockOffsetRaw = process.env.TIDE_TEST_CLOCK_OFFSET_MS;
+  if (clockOffsetRaw !== void 0 && /^-?\d+$/.test(clockOffsetRaw.trim())) {
+    const offsetMs = Number(clockOffsetRaw.trim());
+    const realDateNow = Date.now.bind(Date);
+    Date.now = () => realDateNow() + offsetMs;
+    console.error("[tide] test clock offset active");
+  }
   const dbPath = process.env.TIDE_DB_PATH;
   if (!dbPath) {
     console.error("tide-sidecar: TIDE_DB_PATH is required");

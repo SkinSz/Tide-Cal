@@ -27,7 +27,7 @@ describe("DC-22: reminder member write path (set/clear replicate as members)", (
       // Set: member row + replicable change record (member_add).
       core.setReminder(created.id, { minutesBefore: 15, enabled: true });
       const rem = core.reminderFor(created.id);
-      expect(rem).toEqual({ minutesBefore: 15, enabled: true });
+      expect(rem).toEqual({ minutesBefore: 15, enabled: true, atTime: null });
 
       // Update (same member identity, changed minutes).
       core.setReminder(created.id, { minutesBefore: 30, enabled: true });
@@ -35,7 +35,7 @@ describe("DC-22: reminder member write path (set/clear replicate as members)", (
 
       // Disabled reminder is stored-but-inactive (D5) and still present.
       core.setReminder(created.id, { minutesBefore: 30, enabled: false });
-      expect(core.reminderFor(created.id)).toEqual({ minutesBefore: 30, enabled: false });
+      expect(core.reminderFor(created.id)).toEqual({ minutesBefore: 30, enabled: false, atTime: null });
 
       // Clear: member_remove, idempotent.
       core.clearReminder(created.id);

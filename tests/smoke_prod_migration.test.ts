@@ -29,13 +29,13 @@ describe("runtime migration proof on a copy of the real production DB", () => {
       // The previously-missing columns now exist — set_reminder works.
       const first = events[0]!;
       core.setReminder(first.id, { minutesBefore: 15, enabled: true });
-      expect(core.reminderFor(first.id)).toEqual({ minutesBefore: 15, enabled: true });
+      expect(core.reminderFor(first.id)).toEqual({ minutesBefore: 15, enabled: true, atTime: null });
       core.clearReminder(first.id);
       expect(core.reminderFor(first.id)).toBeNull();
       // Schema at 10 (v9 = DC-27 revocation cutoff + ACK store; v10 =
       // DC-28 peers.announced_name).
       const v = (core.db.prepare("SELECT version FROM schema_version").get() as { version: number }).version;
-      expect(v).toBe(12);
+      expect(v).toBe(13);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
