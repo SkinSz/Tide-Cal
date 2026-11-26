@@ -588,9 +588,15 @@ export class EventCore {
           `SELECT event_id, title, description, all_day, start_date, end_date,
                   start_wall, end_wall, utc_start_ms, utc_end_ms
            FROM events WHERE utc_start_ms IS NOT NULL
-             AND utc_start_ms < ? AND utc_end_ms > ?
+             AND utc_start_ms < ?
+             AND (utc_end_ms > ?
+                  OR event_id IN (SELECT base_event_id FROM series))
            ORDER BY utc_start_ms`,
         )
+        // TD-129: a series' stored row is its FIRST occurrence, so a series
+        // that began before the range end is returned even when its own
+        // first date is earlier than the range; the calendar's expansion
+        // step decides which (if any) occurrences fall inside the range.
         .all(range.toMs, range.fromMs);
     } else {
       rows = this.db

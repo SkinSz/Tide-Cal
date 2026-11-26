@@ -366,17 +366,19 @@ describe("DC-12 render: occurrence chips carry glyph + tooltip, honour overrides
 // ---------------------------------------------------------------------------
 
 describe("DC-12 render: Until picker auto-close wiring", () => {
-  test("focus adds .until-picking; change blurs the field and removes it", () => {
+  test("focus adds .until-picking; a pointer click on a different day blurs the field and removes it (owner spec; was: any change blurs)", () => {
     const dlg = byId.get("event-dialog")!;
     const until = byId.get("ev-until")!;
     let blurs = 0;
     until.blur = () => {
       blurs++;
+      until.dispatch("blur"); // a real blur fires the blur event
     };
-
+    until.value = "2026-09-10";
     until.dispatch("focus");
     expect(dlg.classList.contains("until-picking")).toBe(true);
 
+    until.dispatch("pointerdown");
     until.value = "2026-09-15";
     until.dispatch("change");
     expect(blurs).toBe(1); // auto-blur closes the WebKit popover
@@ -390,5 +392,98 @@ describe("DC-12 render: Until picker auto-close wiring", () => {
     expect(dlg.classList.contains("until-picking")).toBe(true);
     until.dispatch("blur");
     expect(dlg.classList.contains("until-picking")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Date fields (Day ev-date, Until ev-until): the popup stays open while the year is changed or typed, and closes
+//    only when a day is clicked. Keyboard-originated changes never blur; a pointer-originated change blurs only when
+//    the day of month changed to a non-empty value.
+// ---------------------------------------------------------------------------
+
+describe.each([
+  ["ev-date", "date-picking"],
+  ["ev-until", "until-picking"],
+])("date field %s: popup stays open for year changes, closes on a day click", (id, pickClass) => {
+  function setup(initial: string): { el: DomEl; blurs: () => number; dlg: DomEl } {
+    const el = byId.get(id)!;
+    const dlg = byId.get("event-dialog")!;
+    let n = 0;
+    el.blur = () => {
+      n++;
+      el.dispatch("blur");
+    };
+    el.value = initial;
+    el.dispatch("focus");
+    return { el, blurs: () => n, dlg };
+  }
+  const set = (el: DomEl, v: string): void => {
+    el.value = v;
+    el.dispatch("change");
+  };
+
+  test("(e) control: focus adds the picking class and a pointer click on a new day does blur (the harness can see a blur)", () => {
+    const { el, blurs, dlg } = setup("2026-09-10");
+    expect(dlg.classList.contains(pickClass)).toBe(true);
+    el.dispatch("pointerdown");
+    set(el, "2026-09-11");
+    expect(blurs()).toBe(1);
+    expect(dlg.classList.contains(pickClass)).toBe(false);
+  });
+
+  test("(a) keydown, then the year changes: no blur, popup (picking class) stays", () => {
+    const { el, blurs, dlg } = setup("2026-09-10");
+    el.dispatch("keydown");
+    set(el, "2027-09-10");
+    expect(blurs()).toBe(0);
+    expect(dlg.classList.contains(pickClass)).toBe(true);
+  });
+
+  test("(b) typing a 4-digit year digit by digit (a change after each digit): never blurs, final value has the full year", () => {
+    const { el, blurs, dlg } = setup("2026-09-10");
+    for (const v of ["0002-09-10", "0020-09-10", "0202-09-10", "2027-09-10"]) {
+      el.dispatch("keydown");
+      set(el, v);
+      expect(blurs(), `after ${v}`).toBe(0);
+    }
+    expect(el.value).toBe("2027-09-10");
+    expect(dlg.classList.contains(pickClass)).toBe(true);
+  });
+
+  test("(b2) typing a year while the day changes with it (e.g. clamped 31 -> 30) still never blurs on keyboard", () => {
+    const { el, blurs } = setup("2026-01-31");
+    el.dispatch("keydown");
+    set(el, "2026-02-28");
+    expect(blurs()).toBe(0);
+  });
+
+  test("(c) pointerdown, then a year step with the same day: no blur", () => {
+    const { el, blurs, dlg } = setup("2026-09-10");
+    el.dispatch("pointerdown");
+    set(el, "2027-09-10");
+    expect(blurs()).toBe(0);
+    expect(dlg.classList.contains(pickClass)).toBe(true);
+  });
+
+  test("(c2) pointerdown, then a month step with the same day: no blur", () => {
+    const { el, blurs } = setup("2026-09-10");
+    el.dispatch("pointerdown");
+    set(el, "2026-10-10");
+    expect(blurs()).toBe(0);
+  });
+
+  test("(d) pointerdown, then a different day: blur, and the picking class is removed", () => {
+    const { el, blurs, dlg } = setup("2026-09-10");
+    el.dispatch("pointerdown");
+    set(el, "2026-09-22");
+    expect(blurs()).toBe(1);
+    expect(dlg.classList.contains(pickClass)).toBe(false);
+  });
+
+  test("(d2) pointerdown, then the field is cleared (empty value): no blur", () => {
+    const { el, blurs } = setup("2026-09-10");
+    el.dispatch("pointerdown");
+    set(el, "");
+    expect(blurs()).toBe(0);
   });
 });

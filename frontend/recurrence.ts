@@ -213,28 +213,3 @@ export function overrideMarker(info: SeriesInfo): string {
   if (cancelled > 0) bits.push(`${cancelled} cancelled occurrence${cancelled === 1 ? "" : "s"}`);
   return bits.join(", ");
 }
-
-/**
- * Edit-dialog info line (read-only, DC-12 §5.x / deferred #12 surface).
- * States series membership + the rule + the THIS-occurrence-vs-SERIES
- * distinction. v1 editing (frontend/store.ts updateEvent) rewrites the base
- * event row only — occurrence overrides are separate rows and are never
- * touched by it — so the line says exactly that, without overpromising a
- * "this and following"/per-occurrence editor that does not exist (DC-12 R6).
- * Returns "" when the event is not part of a series.
- */
-export function dialogRecurrenceLine(info: SeriesInfo): string {
-  const ruleText = describeRule(info.rule);
-  const marker = overrideMarker(info);
-  const overrideNote =
-    marker !== ""
-      ? ` Overrides on this series: ${marker}.`
-      : "";
-  return (
-    `Part of a recurring series — ${ruleText}. ` +
-    `“Apply to: Whole series” edits the series' base event (every occurrence); ` +
-    `“This occurrence only” writes an override for just this occurrence ` +
-    `(DC-12: the override keeps its original identity; no “this and following”).` +
-    overrideNote
-  );
-}

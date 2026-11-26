@@ -238,8 +238,11 @@ export function expandSeriesEvents(
     }
     if (occIds.length === 0) {
       // Rule yields nothing in-window (e.g. base predates an edited rule) —
-      // keep the base chip so the event never silently disappears.
-      out.push(ev);
+      // keep the base chip so the event never silently disappears, but ONLY
+      // when the base event itself lies in this window. The range load also
+      // returns series that began earlier (TD-129); an ended series must
+      // not leave a stray base chip in a later view.
+      if (ev.startMs < rangeEnd.getTime() && ev.endMs > rangeStart.getTime()) out.push(ev);
       continue;
     }
     const overrides = new Map(row.overrides.map((o) => [o.recurrenceId, o]));

@@ -16,7 +16,6 @@ import {
   parseRRule,
   recurrenceBadge,
   overrideMarker,
-  dialogRecurrenceLine,
   type SeriesInfo,
 } from "../frontend/recurrence.ts";
 import {
@@ -326,35 +325,3 @@ describe("recurrenceBadge / overrideMarker — grid surfacing", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Edit-dialog distinction line (THIS occurrence vs SERIES)
-// ---------------------------------------------------------------------------
-
-describe("dialogRecurrenceLine — dialog distinction", () => {
-  test("series event line states rule + series/base-event scope honestly", () => {
-    const line = dialogRecurrenceLine(info({ rule: "FREQ=WEEKLY;BYDAY=MO" }));
-    expect(line).toContain("Part of a recurring series");
-    expect(line).toContain("Repeats weekly on Monday");
-    // Distinction visible: saving touches the SERIES base event, not a
-    // single occurrence; no per-occurrence editing is claimed.
-    expect(line).toContain("base event");
-    // DC-12 occurrence-override editing: the line names the scope choice and
-    // the R2 anchoring + R6 exclusion explicitly.
-    expect(line).toContain("This occurrence only");
-    expect(line).toContain("no “this and following”");
-  });
-
-  test("line mentions overrides when the series has them", () => {
-    const line = dialogRecurrenceLine(
-      info({ overrides: [{ recurrenceId: "20260902T090000", cancelled: false }] }),
-    );
-    expect(line).toContain("Overrides on this series: 1 changed occurrence");
-  });
-
-  test("raw fallback inside the dialog line too (never misrepresent)", () => {
-    const rule = "FREQ=YEARLY;BYYEARDAY=100";
-    const line = dialogRecurrenceLine(info({ rule }));
-    expect(line).toContain(rule);
-    expect(line).not.toContain("Repeats");
-  });
-});

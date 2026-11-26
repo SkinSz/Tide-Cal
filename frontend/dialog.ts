@@ -21,7 +21,7 @@ import {
   type SeriesRow,
 } from "./store.ts";
 import { getSelectedDate, returnFocusToGridIfLost } from "./calendar.ts";
-import { dialogRecurrenceLine, describeRule } from "./recurrence.ts";
+import { describeRule } from "./recurrence.ts";
 import {
   buildRRule,
   draftFromRule,
@@ -170,34 +170,18 @@ let dialogEvent: CalendarEvent | undefined;
 let dialogOccurrenceId: string | null = null;
 
 /**
- * READ-ONLY recurrence info line (DC-12 §2 / deferred #12 surface): when the
- * edited event is a series' base event, state the rule in plain language and
- * make the THIS-occurrence-vs-SERIES distinction visible. Also drives the
+ * Looks up the edited event's series (if it is a series base) to drive the
  * rule-builder prefill + the Apply-to scope selector. Best-effort: failures
- * simply leave the line hidden and the builder in its default state.
+ * leave the builder in its default state.
  */
 function syncRecurrenceLine(existing?: CalendarEvent): void {
   currentSeries = null;
-  const line = document.getElementById("ev-recurrence-info");
-  if (line) {
-    line.hidden = true;
-    line.textContent = "";
-  }
   if (!existing) return;
   listSeries()
     .then((rows) => {
       const info = rows.find((r) => r.baseEventId === existing.id);
       if (!info) return;
       currentSeries = info;
-      if (line) {
-        line.textContent = dialogRecurrenceLine({
-          seriesId: info.seriesId,
-          baseEventId: info.baseEventId,
-          rule: info.recurrenceRule,
-          overrides: info.overrides,
-        });
-        line.hidden = false;
-      }
       syncRecurrenceControls(existing);
     })
     .catch((e) => console.warn("[tide] series lookup unavailable:", e));
@@ -438,8 +422,36 @@ function flipAmPm(btn: HTMLButtonElement): void {
   syncAmPmToggles();
 }
 
+/**
+ * Auto-close policy for the native date popup (WebKit closes it only on
+ * blur). Keyboard-originated changes (typing a year, arrow-stepping a
+ * segment) never close it; pointer-originated changes close it only when
+ * the day-of-month changed (a day click) — a year/month step in the popover
+ * keeps it open.
+ */
+const lastInputSource = new Map<string, "key" | "pointer">();
+const lastDayOfMonth = new Map<string, string>();
+
+function trackDateField(id: string): void {
+  const inp = field<HTMLInputElement>(id);
+  const day = (): string => inp.value.split("-")[2] ?? "";
+  inp.addEventListener("keydown", () => lastInputSource.set(id, "key"));
+  inp.addEventListener("pointerdown", () => lastInputSource.set(id, "pointer"));
+  inp.addEventListener("focus", () => lastDayOfMonth.set(id, day()));
+}
+
+function maybeCloseDateField(id: string): void {
+  const inp = field<HTMLInputElement>(id);
+  const day = inp.value.split("-")[2] ?? "";
+  const prev = lastDayOfMonth.get(id) ?? "";
+  lastDayOfMonth.set(id, day);
+  if (lastInputSource.get(id) === "pointer" && day !== "" && day !== prev) {
+    inp.blur();
+  }
+}
+
 function commitDateField(): void {
-  field<HTMLInputElement>("ev-date").blur();
+  maybeCloseDateField("ev-date");
 }
 
 /**
@@ -448,7 +460,7 @@ function commitDateField(): void {
  * closes it; the Done button stays available while the picker is open.
  */
 function commitUntilField(): void {
-  field<HTMLInputElement>("ev-until").blur();
+  maybeCloseDateField("ev-until");
 }
 
 /**
@@ -767,9 +779,9 @@ export function initDialog(): void {
   // escape hatch — it appeared uselessly whenever the picker was open).
   field("ev-date").addEventListener("focus", () => dlg().classList.add("date-picking"));
   field("ev-date").addEventListener("blur", () => dlg().classList.remove("date-picking"));
+  trackDateField("ev-date");
   field("ev-date").addEventListener("change", () => {
     commitDateField();
-    dlg().classList.remove("date-picking");
   });
 
   // Until picker: same WebKitGTK treatment as the Day picker (owner bug —
@@ -777,10 +789,10 @@ export function initDialog(): void {
   // closes it.
   field("ev-until").addEventListener("focus", () => dlg().classList.add("until-picking"));
   field("ev-until").addEventListener("blur", () => dlg().classList.remove("until-picking"));
+  trackDateField("ev-until");
   field("ev-until").addEventListener("change", () => {
     syncRepeatVisibility();
     commitUntilField();
-    dlg().classList.remove("until-picking");
   });
 
   // Time fields: free typing in the native input OR the ▾ 15-min dropdown.

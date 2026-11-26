@@ -162,13 +162,14 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-126 | Yearly repeating appointments expand like monthly ones (calendar view and reminders) | FIXED | TD-081 |
 | TD-127 | Applying a large pull of changes on repeating appointments with reminders blocks the backend in proportion to its size | OPEN | TD-081, TD-128 |
 | TD-128 | A daily repeating appointment that started more than about 27 years ago shows no dates | OPEN | TD-127 |
-| TD-129 | The calendar shows no dates of a repeating appointment in views after the one holding its first date | OPEN | TD-126 |
+| TD-129 | The calendar shows no dates of a repeating appointment in views after the one holding its first date | FIXED | TD-126 |
+| TD-130 | Feature request: type a year into the date fields with the number keys | OPEN | - |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 48 |
+| FIXED | 49 |
 | OPEN | 48 |
 | PARTLY FIXED | 1 |
 | CONFLICT ENGINE | 11 |
@@ -177,7 +178,7 @@ Count per status:
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 7 |
 | MERGED | 2 |
-| **Total** | **128** |
+| **Total** | **129** |
 
 ---
 
@@ -1204,4 +1205,10 @@ Count per status:
 - **ID:** TD-129
 - **Title:** The calendar loads appointments for the visible range with `list_events` (src/persistence/bridges/event_core.ts:586-594), which returns only appointments whose own first date overlaps that range. A repeating appointment's stored row is its first date, so in any later view it is not returned and the calendar never expands it (frontend/calendar.ts render -> expandSeriesEvents). PROVEN on a real database: a yearly series starting 26 Nov 2026 is returned for a November 2026 view and not for a November 2027 view (0 rows), although the expansion yields 26 Nov 2027. Affects every repeat frequency. Display only: reminders read the repeat rules directly. Present since the first public import.
 - **Priority:** 8/10 — HIGH (repeating appointments disappear from the calendar)
-- **Status:** OPEN. Fix direction: the range query also returns repeating appointments that start before the range end and can still have dates in it.
+- **Status:** FIXED (2026-11-27, branch fix/td129-ui): the range query also returns the first-date row of every repeating appointment that starts before the range end; the calendar's expansion decides which dates fall in the view, and the first-date fallback chip is kept only in the view that holds that first date (an ended series leaves nothing in later views). Tests: tests/td129_series_in_view.test.ts (all frequencies in later views, plus guards: ended series, plain appointments outside the range, cancelled and edited dates). Checked in the running app: a yearly series shows in November 2027 and November 2030.
+
+## TD-130 — Feature request: type a year into the date fields with the number keys
+- **ID:** TD-130
+- **Title:** In the event dialog's Day and Until date fields, a year cannot be typed with the number keys in the Linux app (WebKitGTK webview). Since fix/td129-ui, changing the year or month in the date popup keeps it open and clicking a day closes it; typing remains unavailable. The unit tests in tests/dc12_render.test.ts ("typing ... 4-digit year") prove only that keyboard-originated changes never close the field, using a simulated input; they do not prove that the real webview accepts typed digits.
+- **Priority:** 2/10 — LOW (small feature request; the year can be changed in the popup)
+- **Status:** OPEN.

@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "3c30c41e42d4d151609bd780702789838f7afb2a" : "unknown",
+    commit: true ? "09d6efd896ca9b0ec7c87517289bd8fdf2fa2dcb" : "unknown",
     dirty: true ? true : false,
-    label: true ? "3c30c41e42d4-dirty" : "unknown"
+    label: true ? "09d6efd896ca-dirty" : "unknown"
   };
 }
 
@@ -4357,7 +4357,9 @@ var EventCore = class {
         `SELECT event_id, title, description, all_day, start_date, end_date,
                   start_wall, end_wall, utc_start_ms, utc_end_ms
            FROM events WHERE utc_start_ms IS NOT NULL
-             AND utc_start_ms < ? AND utc_end_ms > ?
+             AND utc_start_ms < ?
+             AND (utc_end_ms > ?
+                  OR event_id IN (SELECT base_event_id FROM series))
            ORDER BY utc_start_ms`
       ).all(range.toMs, range.fromMs);
     } else {
