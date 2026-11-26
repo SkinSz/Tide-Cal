@@ -114,7 +114,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-078 | Revalidation allow-list matches invalid-record reasons by text prefix | OPEN | - |
 | TD-079 | A device restored from an older backup reuses sequence numbers (silent divergence) | OPEN | TD-077 |
 | TD-080 | Reminders can fire twice after a restart; two labels wrong | FIXED | - |
-| TD-081 | All-day reminders never fire | OPEN | - |
+| TD-081 | All-day reminders never fire | FIXED | - |
 | TD-082 | Fresh worktree has no dist/sidecar.mjs; one test depends on another having built it | OPEN | - |
 | TD-083 | Applying a full-state snapshot deletes events but not their reminders | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052 |
 | TD-084 | Recurring event that cannot be expanded for the alarm is only logged | OPEN | - |
@@ -169,8 +169,8 @@ Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 49 |
-| OPEN | 48 |
+| FIXED | 50 |
+| OPEN | 47 |
 | PARTLY FIXED | 1 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
@@ -907,7 +907,7 @@ Count per status:
 - **ID:** TD-081
 - **Title:** An all-day reminder fires the day before at a time picked per event (DC-22 D2, section 5.4), stored in `events.all_day_reminder_time`. Nothing writes that column and it is not part of the change-record vocabulary, so an all-day event never gets a fire time and the reminder never fires. The event dialog hides "Remind me" for whole-day events; saving a whole-day event leaves any existing reminder unchanged. To build: a per-event time field in the dialog, a change record that carries it, and the fire rule in the alarm engine.
 - **Priority:** 4/10 — MEDIUM-LOW (feature missing; the option is hidden so users are not misled)
-- **Status:** OPEN.
+- **Status:** FIXED (2026-11-26, commit 09d6efd): whole-day reminders ring once, the day before, at a chosen time (default 20:00); a reminder time that reaches a device after its moment stays silent (first-seen rule). Checked in the running app.
 
 ## TD-082 — A fresh worktree has no dist/sidecar.mjs and one test depends on another having built it
 - **ID:** TD-082
