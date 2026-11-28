@@ -155,7 +155,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-119 | A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording | OPEN | TD-064 |
 | TD-120 | Small batch after TD-064: each Sync now gets the result of its own sync; Sync now and the device line agree; two wording nits | FIXED | TD-064, TD-117 |
 | TD-121 | Dev backend crashes (SIGSEGV) under Node.js v26.7.0; decide the supported Node version on Linux | MERGED | TD-114 |
-| TD-122 | Tide notifications do not stay in the KDE notification history | OPEN | - |
+| TD-122 | Tide notifications do not stay in the KDE notification history | FIXED | - |
 | TD-123 | Tests that listen on fixed ports inside the OS ephemeral range fail at random | FIXED | - |
 | TD-124 | Reminders of appointments deleted before 2026-11-19 stay in the reminders table | OPEN | - |
 | TD-125 | Real-backend tests draw ports with a check-then-use race (and a T5e relay timer race) | FIXED | - |
@@ -169,8 +169,8 @@ Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 50 |
-| OPEN | 47 |
+| FIXED | 51 |
+| OPEN | 46 |
 | PARTLY FIXED | 1 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
@@ -1160,9 +1160,9 @@ Count per status:
 
 ## TD-122 — Tide notifications do not stay in the KDE notification history
 - **ID:** TD-122
-- **Title:** On KDE Plasma (Nobara, 2026-11-23) a Tide reminder appears as a popup for its 10 seconds and is then gone: it is not kept in the notification history (bell icon). OBSERVED: a reminder delivered at 22:32 (notify-send exit 0, logged as delivered) left no history entry, and a manual `notify-send --app-name=Tide --category=calendar --expire-time=10000` test that the user saw on screen left no entry either. Do Not Disturb was off. A user who is away from the screen for those 10 seconds misses the reminder without any trace. HYPOTHESIS: Plasma keeps history only for notifications it can tie to an application, and Tide sends no `desktop-entry` hint naming its desktop file; not checked against Plasma's history settings. Not caused by the Step A batch (delivery arguments unchanged since TD-022). Windows not checked.
+- **Title:** On KDE Plasma (Nobara, 2026-11-23) a Tide reminder appears as a popup for its 10 seconds and is then gone: it is not kept in the notification history (bell icon). OBSERVED: a reminder delivered at 22:32 (notify-send exit 0, logged as delivered) left no history entry, and a manual `notify-send --app-name=Tide --category=calendar --expire-time=10000` test that the user saw on screen left no entry either. Do Not Disturb was off. A user who is away from the screen for those 10 seconds misses the reminder without any trace. CAUSE PROVEN (2026-11-27, owner visual check): notifications sent with a `desktop-entry` hint naming an installed .desktop file stay in the history; Tide's, sent without hints, do not. Both ids worked: `Tide` (installed rpm, /usr/share/applications/Tide.desktop) and `com.tide.app` (dev profile). Not caused by the Step A batch (delivery arguments unchanged since TD-022). Windows not checked.
 - **Priority:** 4/10 — MEDIUM-LOW (reminders are shown, but a missed popup leaves no trace)
-- **Status:** OPEN (OBSERVED on KDE Plasma; cause HYPOTHESIS)
+- **Status:** FIXED (2026-11-27, branch fix/td122-kde-history), pending the owner's check on KDE. The shell sets `TIDE_DESKTOP_ENTRY` when it starts the backend (`Tide` in release builds, `com.tide.app` in debug builds); the backend adds it as a `desktop-entry` hint to all three Linux delivery strategies (notify-send, gdbus, dbus-send). Absent, empty or invalid (not `[A-Za-z0-9._-]`) value: no hint, as before. Windows unchanged (Action Center history may need an AppUserModelID; not addressed).
 
 
 ## TD-123 — Tests that listen on fixed ports inside the OS ephemeral range fail at random

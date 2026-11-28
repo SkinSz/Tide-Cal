@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "09d6efd896ca9b0ec7c87517289bd8fdf2fa2dcb" : "unknown",
+    commit: true ? "35c678d073169c59ed0e3853e70dd172ccac9340" : "unknown",
     dirty: true ? true : false,
-    label: true ? "09d6efd896ca-dirty" : "unknown"
+    label: true ? "35c678d07316-dirty" : "unknown"
   };
 }
 
@@ -11965,11 +11965,22 @@ function createReminderRuntime(deps) {
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 var deadStrategies = /* @__PURE__ */ new Set();
+function desktopEntry() {
+  const v = process.env.TIDE_DESKTOP_ENTRY;
+  if (v === void 0 || v === "") return null;
+  if (!/^[A-Za-z0-9._-]+$/.test(v)) {
+    console.error("[tide] notifications: ignoring invalid TIDE_DESKTOP_ENTRY (allowed: A-Z a-z 0-9 . _ -)");
+    return null;
+  }
+  return v;
+}
 function argsFor(strategy, urgent, summary, body) {
+  const entry = desktopEntry();
   switch (strategy) {
     case "notify-send":
       return [
         "--app-name=Tide",
+        ...entry ? [`--hint=string:desktop-entry:${entry}`] : [],
         "--category=calendar",
         "--expire-time=10000",
         ...urgent ? ["--urgency=normal"] : [],
@@ -11992,7 +12003,7 @@ function argsFor(strategy, urgent, summary, body) {
         summary,
         body,
         "[]",
-        "{}",
+        entry ? `{'desktop-entry': <'${entry}'>}` : "{}",
         "10000"
       ];
     case "dbus-send":
@@ -12008,7 +12019,7 @@ function argsFor(strategy, urgent, summary, body) {
         `string:${summary}`,
         `string:${body}`,
         "array:string:",
-        "dict:string:variant:",
+        entry ? `dict:string:variant:desktop-entry,string:${entry}` : "dict:string:variant:",
         "int32:10000"
       ];
     default:

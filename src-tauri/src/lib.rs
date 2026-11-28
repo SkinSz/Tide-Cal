@@ -375,6 +375,17 @@ impl TideSettings {
 /// Every profile-sensitive filesystem path MUST derive from this function —
 /// no unrelated string literals of the identifier in path-resolution code.
 /// No env escape hatch in v1 (debug cannot be pointed at production state).
+/// TD-122: id of the installed .desktop file, handed to the sidecar so its Linux notifications carry
+/// a `desktop-entry` hint (KDE keeps hinted notifications in its history). The bundler names the
+/// rpm/deb file after productName ("Tide.desktop"); the dev profile's file is "com.tide.app.desktop".
+fn desktop_entry_id() -> &'static str {
+    if cfg!(debug_assertions) {
+        "com.tide.app"
+    } else {
+        "Tide"
+    }
+}
+
 fn profile_id() -> &'static str {
     if cfg!(debug_assertions) {
         "com.tide.app.dev"
@@ -735,6 +746,7 @@ fn service_command(
     // the profile's data dir.
     cmd.env("TIDE_DATA_DIR", data_dir);
     cmd.env("TIDE_NOTIFY_ATTENTION", if notify_attention { "1" } else { "0" });
+    cmd.env("TIDE_DESKTOP_ENTRY", desktop_entry_id());
     cmd.arg(path);
     cmd
 }
@@ -2565,6 +2577,19 @@ mod stepa_review_fix_tests {
         };
         assert_eq!(env_of(true).as_deref(), Some("1"));
         assert_eq!(env_of(false).as_deref(), Some("0"));
+    }
+
+    /// TD-122: the sidecar is told which desktop file id to put in its notification hint.
+    #[test]
+    fn service_command_sets_the_desktop_entry_id() {
+        let c = service_command("node", std::path::Path::new("s.mjs"), std::path::Path::new("d.db"), std::path::Path::new("dir"), true);
+        let v = c
+            .get_envs()
+            .find(|(k, _)| *k == "TIDE_DESKTOP_ENTRY")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        let want = if cfg!(debug_assertions) { "com.tide.app" } else { "Tide" };
+        assert_eq!(v.as_deref(), Some(want));
+        assert!(v.unwrap().chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
     }
 
     /// MINOR-1: what launch and replay push is exactly the saved scheduler settings plus the switch.

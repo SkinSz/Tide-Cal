@@ -27,17 +27,36 @@ import { renderNotification, type ScheduledFire } from "./reminder_engine.ts";
 /** Delivery strategies that failed this session; skipped thereafter. */
 const deadStrategies = new Set<string>();
 
+/**
+ * TD-122: id of Tide's installed .desktop file, given by the shell in TIDE_DESKTOP_ENTRY. KDE keeps a
+ * notification in its history only when it can tie it to an application via the `desktop-entry`
+ * hint. Absent/empty (tests, plain runs): no hint. Anything outside [A-Za-z0-9._-] is ignored and
+ * logged, so nothing odd reaches an argument.
+ * (Windows: Action Center history may need an AppUserModelID; out of scope here.)
+ */
+function desktopEntry(): string | null {
+  const v = process.env.TIDE_DESKTOP_ENTRY;
+  if (v === undefined || v === "") return null;
+  if (!/^[A-Za-z0-9._-]+$/.test(v)) {
+    console.error("[tide] notifications: ignoring invalid TIDE_DESKTOP_ENTRY (allowed: A-Z a-z 0-9 . _ -)");
+    return null;
+  }
+  return v;
+}
+
 /** Shell-free arg vector for each strategy (no injection surface). */
-function argsFor(
+export function argsFor(
   strategy: string,
   urgent: boolean,
   summary: string,
   body: string,
 ): string[] | null {
+  const entry = desktopEntry();
   switch (strategy) {
     case "notify-send":
       return [
         "--app-name=Tide",
+        ...(entry ? [`--hint=string:desktop-entry:${entry}`] : []),
         "--category=calendar",
         "--expire-time=10000",
         ...(urgent ? ["--urgency=normal"] : []),
@@ -60,7 +79,7 @@ function argsFor(
         summary,
         body,
         "[]",
-        "{}",
+        entry ? `{'desktop-entry': <'${entry}'>}` : "{}",
         "10000",
       ];
     case "dbus-send":
@@ -77,7 +96,7 @@ function argsFor(
         `string:${summary}`,
         `string:${body}`,
         "array:string:",
-        "dict:string:variant:",
+        entry ? `dict:string:variant:desktop-entry,string:${entry}` : "dict:string:variant:",
         "int32:10000",
       ];
     default:
