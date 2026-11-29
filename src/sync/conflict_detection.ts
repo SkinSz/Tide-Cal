@@ -1,5 +1,10 @@
 // Tide DC-03: Scalar conflict detection + conflict records.
 // Pure decision logic per APPROVED contract DC-03 (v2: §3.2a). The caller owns storage.
+//
+// Batch A1 (DC-03 3.8): the product no longer calls detect(). The conflict set is a pure function of STORED history
+// (src/persistence/conflict_state.ts): participants are the changes no other change dominates, recomputed whenever a
+// change is stored, and an identical-value change stays a participant. detect() and its "noop" outcome are kept as pure
+// helpers for the DC-03 unit tests; the noop-before-membership rule must not be used to decide membership.
 
 import type { ChangeRecord, VectorClock } from "./change_record.ts";
 import { concurrent, sameOrDescendant, equalClocks } from "./vector_clock.ts";

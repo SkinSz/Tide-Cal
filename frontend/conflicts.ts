@@ -371,6 +371,7 @@ export type FieldKind =
   | { kind: "event" }
   | { kind: "title" }
   | { kind: "calendar_title" }
+  | { kind: "calendar_colour" }
   | { kind: "repeat" }
   | { kind: "override"; date: string | null; rid: string; field: string }
   | { kind: "reminder" }
@@ -388,6 +389,7 @@ export function classifyField(
   if (fp === "event") return { kind: "event" };
   if (fp === "recurrence_rule") return { kind: "repeat" };
   if (fp === "title") return entityKind === "calendar" ? { kind: "calendar_title" } : { kind: "title" };
+  if (fp === "color" && entityKind === "calendar") return { kind: "calendar_colour" };
   if (/^reminders\.[^.]+$/.test(fp)) return { kind: "reminder" };
   const ov = /^overrides\.((\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2}))\.(title|start_wall|end_wall|cancelled)$/.exec(fp);
   // The occurrence id must be a real date/time; garbage reads "Other change"
@@ -432,6 +434,8 @@ export function fieldLabel(fk: FieldKind, o: FormatOptions): string {
       return "Title";
     case "calendar_title":
       return "Calendar name";
+    case "calendar_colour":
+      return "Calendar colour";
     case "repeat":
       return "Repeat";
     case "override":
@@ -559,6 +563,8 @@ export function renderValue(
       return one(textValue(value, "(no title)"));
     case "calendar_title":
       return one(textValue(value, "(empty)"));
+    case "calendar_colour":
+      return one(textValue(value, "Default colour"));
     case "repeat": {
       const words = describeRepeat(value, o);
       return words === null
@@ -676,6 +682,7 @@ export function inferEntityKind(
   eventIds: ReadonlySet<string> | null,
 ): ConflictEntityKind {
   if (fieldPath === "recurrence_rule" || fieldPath.startsWith("overrides.")) return "series";
+  if (fieldPath === "color") return "calendar";
   if (fieldPath.startsWith("reminders.")) return "event";
   if (eventIds !== null && eventIds.has(entityId)) return "event";
   if (
@@ -1124,7 +1131,7 @@ async function actResolve(
   } catch (err) {
     // In-app inline error (no native alert() — owner flagged the WebKit
     // popup chrome). Shown above the conflict detail; cleared on re-render.
-    showError(`Failed to resolve conflict: ${String(err)}`);
+    showError(`Couldn't save your choice: ${String(err)}`);
     return;
   }
   await renderList(); // re-renders empty detail

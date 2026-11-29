@@ -4,6 +4,8 @@ Status: APPROVED by project owner (2026-08-25); AMENDED v2 by project
         owner (2026-09-02) — see Appendix A (session-end barrier,
         CHANGES_ACK semantics). Amendment supersedes §3.4 rule 3 and
         §5.4 where they conflict.
+AMENDED v4 (2026-11-27, owner-approved design A1): §3.5 CONFLICT_RECORDS is
+        withdrawn; see the end of this file.
 AMENDED v3 by project owner (2026-11-14, via DC-27 Appendix B). See
         Appendix B (additive "applied_upto" on the full-state carriers);
         supersedes the §3.6 clock rule for producers with a held cutoff.
@@ -93,8 +95,7 @@ already proved.
          receiving it twice changes nothing.
        - CHANGES_ACK applies element-wise max to lastKnownClock
          (DC-06 §2.1); duplicates are no-ops.
-       - CONFLICT_RECORDS upsert by conflict identity + participant
-         payloads; REVOCATION_RECORDS verify-and-store-once.
+       - REVOCATION_RECORDS verify-and-store-once.
        - FULL_STATE_SNAPSHOT application sets applied_upto := sender
          clock by dominated merge (DC-02 §4.3 / DC-06 §3.4);
          re-applying the same snapshot converges identically.
@@ -161,8 +162,8 @@ Rules:
     producer whose changes the peer may hold (possibly as relay) —
     see §2.3; it is never a sender claim.
   - An empty "ranges" array is valid and means "nothing incremental
-    needed"; it still elicits piggyback records (CONFLICT_RECORDS /
-    REVOCATION_RECORDS) if the sender has any pending.
+    needed"; it still elicits piggyback records (REVOCATION_RECORDS)
+    if the sender has any pending.
   - A request for ranges of a device the RECEIVER has never heard of
     is answered with whatever matching records exist (likely none) —
     never an error.
@@ -247,64 +248,14 @@ Rules:
     after each batch is fully processed, not coalesced across sessions.
 
 --------------------------------------------------
-3.5  CONFLICT_RECORDS
+3.5  CONFLICT_RECORDS — WITHDRAWN (2026-11-27)
 --------------------------------------------------
 
-Carries synchronizable conflict metadata per DC-03 §4.2: unresolved
-conflicts (so peers can DISPLAY them without re-detecting) and
-resolution outcomes (so a user resolves once, everywhere).
-
-    {
-      "v": 1,
-      "type": "CONFLICT_RECORDS",
-      "conflicts": [
-        {
-          "conflict_id": "c-77e0...",
-          "conflict_entity": {
-            "entity_id": "e-a1b2...",
-            "field_path": "reminders.r-88a1..."
-          },
-          "participants": [
-            { "change_id": "d-phone:186", "device_id": "d-phone",
-              "local_seq": 186, "causality_clock": { "...": 0 },
-              "payload": { "member_id": "r-88a1...",
-                           "value": { "minutes_before": 30 } } }
-          ],
-          "detected_at_hlc": 1724600010000,
-          "status": "unresolved"
-        },
-        {
-          "conflict_id": "c-51a9...",
-          "conflict_entity": { "entity_id": "e-c3d4...",
-                               "field_path": "title" },
-          "participants": [ { "...": "..." } ],
-          "detected_at_hlc": 1724600020000,
-          "status": "resolved_keep_incoming",
-          "resolved_value": "Dentist, Thursday",
-          "resolved_at_hlc": 1724600090000
-        }
-      ]
-    }
-
-Rules:
-  - Record shape is DC-03 §4 verbatim. Participants carry their
-    ORIGINAL change identities (change_id/device_id/local_seq/
-    causality_clock/payload) so the receiver can correlate against
-    its own history without trusting the carrier's interpretation.
-  - Upsert semantics keyed by conflict_entity + participant set
-    (device-local conflict_ids differ per detector and are NOT merged
-    across devices — DC-04 §7). An arriving unresolved record never
-    overwrites a locally resolved status, and vice versa: resolution
-    outcomes propagate forward in time by resolved_at_hlc comparison
-    ONLY as presentation metadata — the STATUS transition accepted
-    over the mesh is unresolved->resolved_* only, mirroring DC-05
-    §7.2's one-way transitions. A stale "unresolved" arriving after a
-    local resolution is ignored.
-  - These records are METADATA. Receiving one triggers NO detection
-    run and NO state mutation beyond storage/display availability.
-  - Sent opportunistically (piggybacked after batches, §4) whenever
-    the sender holds conflict records the receiver has not yet
-    acknowledged knowledge of.
+There is no conflict-record message. A conflict is derived on every device
+from the stored changes (DC-03 3.8); a resolution reaches other devices as
+the resolution change itself in a normal CHANGES_BATCH (DC-03 4.2, 4.4;
+DC-14 6.3). A receiver that gets a message of type CONFLICT_RECORDS treats
+it as an unknown type (§5, TR-5): logged and ignored.
 
 --------------------------------------------------
 3.6  FULL_STATE_OFFER / FULL_STATE_ACCEPT / FULL_STATE_SNAPSHOT
@@ -448,8 +399,8 @@ direction plus the mirrored one):
     |-- CHANGES_BATCH(es) ------------------->|
     |<-- CHANGES_ACK -------------------------|
     |                                         |
-    |-- CONFLICT_RECORDS (piggyback) -------->|   (either direction,
-    |<-- REVOCATION_RECORDS (piggyback) ------|    any order)
+    |<-- REVOCATION_RECORDS (piggyback) ------|   (either direction,
+    |                                         |    any order)
     |                                         |
     |   [optional FULL_STATE_OFFER/ACCEPT/SNAPSHOT per #7 thresholds]
     |   [optional PING/PONG keepalive]
@@ -623,12 +574,12 @@ TR-7  MID-SESSION REVOCATION CUTOFF: delivering a valid
       requests/batches/ACKs observed on the wire); future sessions
       get DENY_REVOKED.
 
-TR-8  CONFLICT PROPAGATION WITHOUT RE-DETECTION: A and B produce a
-      genuine scalar conflict; when C later syncs with either, C
-      displays the unresolved conflict from the CONFLICT_RECORDS
-      message alone, having performed ZERO local detection runs for
-      it (instrumented counter == 0), and C's record preserves both
-      participant payloads.
+TR-8  (withdrawn 2026-11-27, replaced by DC-03 3.8 and DC-14 TR-4)
+      CONFLICT CONVERGENCE FROM CHANGES: A and B produce a genuine scalar
+      conflict; when C later receives both changes (directly or through
+      either), C's open conflict has the same entity and the same
+      participants as A's and B's, derived from the stored changes alone
+      (no conflict message exists), in every arrival order.
 
 TR-9  BATCH LIMIT + CONTINUATION: generating >256-change requests,
       sender chunks at the limit with remaining_ranges accurate;
@@ -651,7 +602,7 @@ TR-11 VERSION MISMATCH FAILS CLOSED: a session where either side
 
 TR-12 IDEMPOTENT REPLAY: redelivering any captured legal message k>=1
       times, in any interleaving, leaves state identical to single
-      delivery (covers HELLO, ACK, CONFLICT_RECORDS,
+      delivery (covers HELLO, ACK,
       REVOCATION_RECORDS, FULL_STATE_SNAPSHOT).
 
 TR-13 SNAPSHOT CLOCK EXCHANGE: after FULL_STATE_SNAPSHOT application,
@@ -726,7 +677,7 @@ A.2  CHANGES_ACK — AMENDED SEMANTICS (supersedes §3.4 rule 3)
   2. BARRIER MODE. After sending its own ACK, a side enters the
      barrier serve phase: it keeps serving the peer's pull
      (CHANGES_REQUEST / CHANGES_BATCH / FULL_STATE_OFFER /
-     FULL_STATE_SNAPSHOT / CONFLICT_RECORDS / REVOCATION_RECORDS)
+     FULL_STATE_SNAPSHOT / REVOCATION_RECORDS)
      until it receives the peer's CHANGES_ACK — the JOINT
      TERMINATOR — or a clean EOF.
 
@@ -1407,6 +1358,15 @@ D.8  TESTS
      T8 previous build vs new build: refused (version tag).
      tests/td064_sync_lines.test.ts: the lines of A2 and of a manual Sync
      now, and the shell event "tide://sync-results".
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): NO CONFLICT_RECORDS MESSAGE
+==================================================
+
+Changed: 3.5 (withdrawn: a conflict is derived from stored changes and a
+resolution is an ordinary change); 2.4 and the CHANGES_REQUEST rule (piggyback wording), the §4
+exchange diagram, the joint-terminator list and TR-8 were rewritten in
+place to match. The wire carries no conflict status.
 
 ==================================================
 APPENDIX E — AMENDMENT 2026-11-27 (owner-approved design A2): RESTORE DETECTION

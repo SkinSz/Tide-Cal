@@ -299,6 +299,7 @@ describe("sidecar dispatcher: DC-12 ops", () => {
     expect(d("update_series_rule", { series_id: sid, rule: "FREQ=WEEKLY" })).toEqual({
       seriesId: sid,
       recurrenceRule: "FREQ=WEEKLY",
+      separated: 0, // batch A1 (8.7): how many changed dates became their own appointment through this call
     });
     expect(() =>
       d("update_series_rule", { series_id: sid, rule: "GARBAGE" }),

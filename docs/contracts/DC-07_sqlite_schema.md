@@ -3,9 +3,11 @@
 Status: APPROVED by project owner (2026-08-25)
 AMENDED (schema additions) by project owner (2026-11-14). See Appendix
         X (DC-27 P5, DC-28 P9).
-AMENDED by project owner (2026-11-27, via DC-27 §4.16). See the last
+AMENDED by project owner (2026-11-27, via DC-27 §4.16). See the A2 (F)
         amendment note (no table change; identity table in use;
         synchronous = FULL; allocator).
+AMENDED 2026-11-27 (owner-approved design A1): schema version 14, local-only
+        table local_notices (see the end of this file).
 
 OWNER DECISION (2026-08-25), resolves the §12 encryption-at-rest open item:
 The calendar database MUST be encrypted at rest using SQLCipher-style
@@ -302,7 +304,8 @@ CREATE TABLE conflict_participants (
     payload         TEXT NOT NULL,              -- JSON, verbatim participant
     PRIMARY KEY (conflict_id, change_id)
 );
--- Participants are immutable once added (DC-03 §4); no UPDATE path exists.
+-- Participants are recomputed from stored history (DC-03 3.8); the rows of
+-- an open conflict equal its current participant set.
 
 4.8  Peers / trust store (DC-05 §3.1 + DC-06 §2.1 lastKnownClock(P))
 
@@ -741,6 +744,26 @@ D.4 Fresh DDL (schema.ts), migration 12 -> 13, and idempotent repair at the curr
     (project convention) for BOTH D.1 and D.3. No data rewriting. The migration inserts NO rows into
     reminder_first_seen: reminders that exist before the upgrade have no note and count as seen long
     ago (DC-22 C.6), so none of them is silenced by the upgrade.
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1) - SCHEMA VERSION 14: local_notices
+==================================================
+
+E.1 LOCAL-ONLY table (joins C.1-C.3 and D.3), never part of a change record, never synced, never
+    exported, never included in a full-state copy:
+      local_notices
+        notice_id   TEXT PRIMARY KEY   -- stable per notice (the id of the separate appointment it is about)
+        kind        TEXT NOT NULL      -- "separate_appointment" (DC-12 R1)
+        created_at  INTEGER NOT NULL   -- this device's clock, epoch ms
+        seen        INTEGER NOT NULL DEFAULT 0  -- 0 = not shown yet, 1 = shown once
+E.2 Written when a separate appointment appears on this device because of a change that arrived from
+    another device (DC-12 R1). NOT written at start-up (dates converted at the first start after an
+    upgrade get one log line with the count and no notice) and NOT written on the device where the
+    user saved the change (that device shows the note at save). The application shows the one-line notice once per
+    unseen row ("1 date you changed separately is now its own appointment.") and then sets seen = 1.
+E.3 Fresh DDL (schema.ts), migration 13 -> 14, and idempotent repair at the current-version branch
+    (project convention). Additive only (8.2); no data rewriting; the migration inserts no rows.
+E.4 The comment under conflict_participants (4.7) was rewritten in place: participants are recomputed from stored history (DC-03 3.8).
 
 ==================================================
 AMENDMENT 2026-11-27 (owner-approved design A2) — NO TABLE CHANGE

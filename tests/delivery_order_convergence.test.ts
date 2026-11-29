@@ -588,7 +588,7 @@ register(S3, { changes: "pass", state: "fail", conflicts: "pass" }, {});
 // S4: concurrent delete vs edit. (b) EXPECTED FAILURE (devices
 // disagree on whether the event exists). (c) EXPECTED FAILURE: evidence that conflict
 // contents depend on arrival order (A holds a conflict that B lacks, and vice versa).
-register(S4, { changes: "pass", state: "fail", conflicts: "fail" }, {});
+register(S4, { changes: "pass", state: "fail", conflicts: "pass" }, {});
 // S5: (b) EXPECTED FAILURE, unresolved conflicts (180 of 180 orders: each
 // device keeps its own latest edit, the conflict never reaches the row).
 // (a) and (c) PASS on current code, so they are plain tests.

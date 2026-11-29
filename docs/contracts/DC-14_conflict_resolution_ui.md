@@ -7,6 +7,9 @@ AMENDED v3 by project owner (2026-11-14): the A.4 short device id skips
         the "d-" prefix ("Device 2ee25c62", as in the A.1 example), and is
         superseded by DC-28 device names where one exists.
 
+AMENDED v4 (2026-11-27, owner-approved design A1): 4.4, 6.1, 6.2, 6.3, 6.4,
+        6.5, 7.1; see the end of this file.
+
 OWNER AMENDMENTS (2026-08-25):
 - A dedicated "Conflicts" GUI button/entry point opening the conflict
   list view (§5.2), with sequential one-after-another resolution, is
@@ -58,17 +61,12 @@ P2  NO BLOCKING. A conflict NEVER blocks local calendar use (INVARIANT 1).
     event. No modal dialog may interrupt editing, viewing, or syncing
     because a conflict exists.
 
-P3  RECOVERABILITY UNTIL PROPAGATION. Every resolution option MUST be
-    undoable within a local undo window (default: until the resolution's
-    change record has been propagated — proven by the DC-06 §4.2
-    knowledge machinery — with a minimum presentation window; exact
-    duration is a presentation parameter). Undo restores BOTH the prior
-    conflict status ("unresolved") AND the prior effective value, via new
-    normal change records — never by deleting history. After the
-    resolution has propagated to peers, undo is no longer offered (the
-    outcome has become shared history); a user who changes their mind
-    after that simply makes a NEW edit, which propagates causally like
-    any edit (and may itself conflict if concurrent).
+P3  RECOVERABILITY (amended 2026-11-27). Every resolution option MUST be
+    undoable: undo writes the prior value as a new normal change record —
+    never by deleting history — and does not reopen the conflict (6.2).
+    A user who changes their mind later simply makes a NEW edit, which
+    propagates causally like any edit (and may itself conflict if
+    concurrent).
 
 P4  NO TIMESTAMP WINNERS IN THE SURFACE. The UI never orders options by
     recency or pre-selects a winner based on hlc_timestamp/wall-clock
@@ -167,6 +165,11 @@ Rules:
      entity gets its own explicit decision (bulk operations, §5, are
      still N individual decisions — see 5.3).
 
+4.4  (Amendment 2026-11-27) A device that has no local participant in a
+     conflict (for example a device that only relays changes, or never
+     edited the item) offers only "Keep <device name>'s version", never
+     "Keep mine".
+
 ==================================================
 5. BULK OPERATIONS
 ==================================================
@@ -208,73 +211,49 @@ Rules:
      Crash safety: a kill between steps can never yield a resolved status
      without its change record or vice versa (WAL rollback, DC-07 §7).
 
-6.2  UNDO
+     (Amendment 2026-11-27) The resolution is written with the entity
+     mutator in the same transaction, so the resolver's own stored row
+     changes together with the change record; a failing mutator leaves
+     no change, no status and no clock advance.
 
-     Undo within the window (P3) writes ANOTHER normal change record
-     restoring the prior effective value, and flips status back to
-     "unresolved", in one transaction. Undo never deletes or rewrites
-     history. Status transitions accepted locally are therefore:
-     unresolved -> resolved_*, and resolved_* -> unresolved (undo only,
-     pre-propagation). After propagation proof (DC-06 §4.2 machinery),
-     undo is withheld.
+6.2  UNDO (amended 2026-11-27)
 
-6.3  PROPAGATION TO PEERS (DC-08 §3.5)
+     Undo writes the prior value as an ordinary new change record and
+     does not reopen the conflict. Undo never deletes or rewrites
+     history.
 
-     The resolved conflict record travels via CONFLICT_RECORDS. On
-     receipt, a peer applies this DEDUP / RESOLVED-ON-RECEIPT rule:
+6.3  PROPAGATION TO PEERS (amended 2026-11-27)
 
-       IF the peer holds a conflict record matching by
-       conflict_entity + participant set (DC-08 §3.5 upsert key)
-         AND the peer's copy is still status="unresolved"
-         AND the arriving record's participants match its own
-         THEN mark its copy resolved with the arrived outcome
-              (resolved-on-receipt): suppress any pending badge/prompt
-              for it; do NOT re-prompt its user; do NOT re-detect.
+     Closure is derived from history. A resolution reaches other devices
+     as the resolution change itself (DC-03 4.4); a device closes its
+     copy of the conflict exactly when it stores a change that dominates
+     all the participants. No separate conflict-record message is sent
+     and no status is carried between devices.
 
-       ELSE (participants don't match, i.e., the peer independently
-       detected its own variant of the conflict): treat as a separate
-       local conflict; its own user decides. Detection results are never
-       overwritten by metadata.
+6.4  RACING RESOLUTIONS (amended 2026-11-27)
 
-     Receiving a resolution NEVER mutates entity data on the peer. If the
-     peer wants its stored value to match the resolution, the resolution
-     change record arrives through the NORMAL CHANGES_BATCH causal path
-     and applies per DC-02 §7 (including possibly conflicting again if
-     the peer made a concurrent divergent edit — which is then a genuine
-     new conflict, surfaced normally).
+     If two devices resolve the same conflict with the same value, the
+     conflict is closed everywhere. If they resolve it differently
+     before either sees the other, two newest changes remain that no
+     other change dominates: that is one new conflict between those two
+     resolutions, shown and decided like any other.
 
-6.4  RACING RESOLUTIONS (second-order problem) — ACCEPTED LIMITATION
+6.5  EDITING A CONFLICTED ITEM (amendment 2026-11-27)
 
-     Question: if devices A and B resolve the SAME conflict DIFFERENTLY
-     before either sees the other's resolution, is the divergence a
-     second-order conflict?
-
-     v1 RULE — FIRST RESOLUTION WINS BY ARRIVAL:
-       - A peer applies an arriving remote resolution only if its local
-         copy is still unresolved (per 6.3).
-       - If its user ALREADY resolved locally, an arriving stale
-         resolution is RECORDED but does NOT overwrite the local
-         resolved status, value, or change record.
-       - Consequence: devices that resolve concurrently and divergently
-         converge deterministically to whichever resolution ARRIVED
-         first locally — different devices may retain different
-         outcomes, and the underlying entity values converge only
-         through the normal causal application of the resolution change
-         records (later concurrent edits may legitimately conflict again
-         and be surfaced normally).
-
-     This asymmetry is ACCEPTED FOR V1. It is deterministic, requires no
-     second-round UX, never discards data silently (both resolutions
-     remain in history), and honors P1/P4 (no timestamp arbitration —
-     arrival order is mesh order, not clock order). A future contract
-     MAY add explicit second-order reconciliation; it MUST NOT be
-     invented during implementation.
+     A user who types a new value on an item with an open conflict wins
+     on all devices and closes the conflict (DC-03 4.3); the other
+     values stay in history.
 
 ==================================================
 7. EDGE CASES
 ==================================================
 
 7.1  CONFLICT ON DELETED ENTITY (obsolete closure)
+
+     (Amendment 2026-11-27) "obsolete" means: no longer a conflict in
+     stored history (for example a later edit or delete from another
+     device dominated all participants). A device-local closure of this
+     kind is recorded as obsolete, not as a resolved_* value.
 
      If the entity parent to a conflict entity is tombstoned elsewhere
      while the conflict is unresolved, the conflict AUTO-CLOSES as
@@ -311,16 +290,16 @@ Rules:
 
      Resolution is a purely local transaction (§6.1): fully functional
      offline (INVARIANT 1). The change record queues and propagates on
-     the next sync window. Undo remains available until the propagation
-     proof of P3; offline, that simply means the whole offline period.
+     the next sync window. Undo (6.2) is available at any time, as an
+     ordinary new change.
 
 7.4  RESTART / SYNC INTERACTION
 
-     Unresolved conflicts survive restart byte-identical (DC-03 TR-8).
-     Sync apply paths (T2/T3) never touch conflict status except
-     creating/updating records as "unresolved"; resolved-on-receipt
-     (§6.3) is the sole sync-driven status transition and only targets
-     still-unresolved copies.
+     Open conflicts survive restart with the same content (DC-03 TR-8).
+     Sync apply paths (T2/T3) recompute the conflict from stored history
+     (DC-03 3.8): a conflict opens, changes its participant set, or
+     closes only because the stored changes require it (DC-03 4.3). No
+     conflict status is carried between devices.
 
 ==================================================
 8. TESTABLE REQUIREMENTS
@@ -337,23 +316,23 @@ TR-1  OPTION-TO-STATUS EXACTNESS: executing Keep mine / Keep theirs /
 TR-2  SKIP IS A NO-OP: Skip leaves status "unresolved", writes zero
       change records, mutates no entity data, and the badge persists.
 
-TR-3  UNDO RESTORES FULLY: undo within the window restores prior
-      effective value AND status "unresolved", via additional normal
-      change records (history append-only — verified by audit that no
-      rows were updated/deleted in `changes`); after a simulated
-      propagation proof, undo is unavailable.
+TR-3  UNDO RESTORES FULLY (amended 2026-11-27): undo restores the prior
+      effective value via an additional normal change record (history
+      append-only — verified by audit that no rows were updated/deleted
+      in `changes`); the conflict is not reopened.
 
-TR-4  PROPAGATION WITHOUT REPROMPTING (extends DC-08 TR-8): devices A,B
-      share conflict X; A resolves X; C — which had displayed X
-      unresolved from CONFLICT_RECORDS — on next sync with A marks X
-      resolved-on-receipt WITHOUT prompting its user (instrumented:
-      zero resolution-UI invocations) and without running detection.
+TR-4  CLOSURE WITHOUT REPROMPTING (amended 2026-11-27; extends DC-08
+      TR-8): devices A, B, C hold conflict X; A resolves X; C, on next
+      sync with A (or through B), stores the resolution change and closes
+      X WITHOUT prompting its user (instrumented: zero resolution-UI
+      invocations). A device that has not stored the resolution change
+      keeps X open.
 
-TR-5  STALE RESOLUTION DOESN'T OVERWRITE: A and B resolve the same
-      conflict differently out-of-band; whichever resolution arrives
-      second at a given device is persisted as received-but-not-applied
-      metadata and the device's own earlier resolution status/value/
-      change record are unchanged (byte-compare before/after).
+TR-5  RACING RESOLUTIONS (amended 2026-11-27): A and B resolve the same
+      conflict out-of-band. Same value: the conflict is closed on every
+      device. Different values: every device ends with exactly ONE new
+      open conflict holding exactly the two resolutions, identical in
+      every arrival order.
 
 TR-6  OBSOLETE CLOSURE: tombstoning an entity with an unresolved
       conflict flips that conflict to "obsolete" (terminal, retained,
@@ -528,3 +507,17 @@ A.9  DECISIONS
                P2 absolute short time ("today 00:30"), not relative.
                P3 collapsed raw "Technical details" disclosure.
                A.6 side-named buttons.
+
+==================================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): RESOLUTION WRITE PATH
+==================================================================
+
+Changed: 4.4 (new: a device without a local participant offers only
+"Keep <device name>'s version"); 6.1 (resolution written with the entity
+mutator in the same transaction); 6.2 (undo writes the prior value as an
+ordinary change and does not reopen); 6.3 and 6.4 (replaced: closure is
+derived from history; racing resolutions with different values give one new
+conflict); 6.5 (new: typing a new value on a conflicted item wins on all
+devices and closes the conflict); 7.1 (obsolete means no longer a conflict
+in stored history).
+P3, 7.3, 7.4 and TR-3 to TR-5 were rewritten in place to match 6.2-6.4.

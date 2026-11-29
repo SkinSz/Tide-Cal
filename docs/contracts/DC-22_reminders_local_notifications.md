@@ -1,6 +1,8 @@
 # TIDE DESIGN CONTRACT DC-22
 # Reminders and Local Notification Semantics
 Status: APPROVED by project owner (2026-09-01)
+Amendment 2026-11-27 (owner-approved design A1): 10.4 and 10.5; see the end
+of this file.
 
 OWNER DECISIONS (2026-09-01):
 - D1 missed-while-not-running: show-on-launch with missed-marking;
@@ -416,18 +418,18 @@ D12. Clock jumps and DST: rebuild on discontinuity; bounded missed
      causal-readiness rule as every other change: a reminder whose
      event is not here yet is held, then applied. A change that is
      causally older than one already stored for the same reminder does
-     not overwrite it. Concurrent edits to the same reminder are not
-     detected as conflicts: the change that arrives last wins (see
-     docs/technical-debt.md, TD-070). No timestamp decides between
+     not overwrite it. Concurrent edits to one reminder are a conflict
+     (DC-03 3.7); the replay skips a reminder with an open conflict and
+     runs after the conflict back-fill. No timestamp decides between
      changes. The reminder row keeps the timestamp of the change that
      wrote it.
      Reminder changes received before this amendment were stored but
      never applied. On every start the device rebuilds its reminder
      rows from the stored changes, in storage (arrival) order through
      the same apply code and the same causal rule, so the result equals
-     what live sync wrote: causally later changes win, concurrent
-     changes are last-arrival, removals and the event's delete are
-     respected. A repeat run changes nothing and rewrites nothing. A
+     what live sync wrote: causally later changes win, a reminder with
+     an open conflict is skipped and keeps its row, removals and the
+     event's delete are respected. A repeat run changes nothing and rewrites nothing. A
      stored change that cannot be decided yet (its event is absent and
      a change it depends on is missing or was rejected here) stays in
      the history and is retried at the next start.
@@ -437,9 +439,9 @@ D12. Clock jumps and DST: rebuild on discontinuity; bounded missed
      reminder changes are written. If an incoming full-event change
      arrives for an event that is absent here, the event is recreated
      and that event's reminders are rebuilt from the stored changes
-     (same rebuild as 10.4, scoped to the event). A resolution on the
-     conflict screen does not restore a deleted event today (see
-     docs/technical-debt.md, TD-085).
+     (same rebuild as 10.4, scoped to the event). A resolution toward the
+     edit restores the event, its repeat rule and its reminders
+     (DC-12 4.4, TD-085).
 
 10.6 Timer pickup. Changes that arrive through sync are picked up by
      the alarm timer at its next check (at most 30 seconds). This is an
@@ -610,3 +612,13 @@ C.12 Dialog. For a whole-day event the "Remind me" row reads
      without a time shows 20:00 (C.2), no extra note needed. The multi-reminder notices (10.3)
      also apply to whole-day events. Out of scope: .ics export/import of this time (owner Q6a).
      No jargon in these strings.
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): CONCURRENT REMINDER EDITS, RESTORE
+==================================================
+
+Changed: 10.4 (concurrent edits to one reminder are a conflict; the replay
+skips a reminder with an open conflict and runs after the conflict
+back-fill); 10.5 (a resolution toward the edit restores the event, its
+repeat rule and its reminders).
+The rebuild paragraph of 10.4 was rewritten in place to match.

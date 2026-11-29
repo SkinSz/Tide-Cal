@@ -6,6 +6,14 @@
 // datetime ranges. Internally everything still maps to startMs/endMs so the
 // domain core / DC-07 payload shapes are untouched.
 import { isEditingOff } from "./editing_state.ts";
+import { separatedNoteText } from "./notices.ts";
+
+/** design-A1 8.7 (m3): a base-time change can also make dates leave the repeat; the save says so once. */
+function noteSeparated(saved: { separated?: number }): void {
+  if ((saved.separated ?? 0) > 0) {
+    document.dispatchEvent(new CustomEvent("tide:note", { detail: separatedNoteText(saved.separated!) }));
+  }
+}
 import {
   createEvent,
   deleteEvent,
@@ -911,7 +919,7 @@ export function initDialog(): void {
               endMs: baseEndMs,
               allDay: input.allDay,
             };
-            await updateEvent(id, baseKeepsSchedule);
+            noteSeparated(await updateEvent(id, baseKeepsSchedule));
             // Pkg8 review F1 (secondary): derive the edit point from the
             // ORIGINAL occurrence id (dialogOccurrenceId, TD-015), never from
             // the chip's possibly-moved startMs.
@@ -990,14 +998,18 @@ export function initDialog(): void {
               endMs: baseEndMs + (input.endMs - chip.endMs),
               allDay: input.allDay,
             };
-            await updateEvent(id, seriesInput);
+            noteSeparated(await updateEvent(id, seriesInput));
             // DC-12 §3: rule edits go to their OWN conflict entity
             // (series_id, "recurrence_rule"); only when the builder produced
             // a different rule. Unparsable rules (builder disabled) are kept
             // verbatim — never rewritten.
             const rule = builderRule();
             if (currentSeries && rule && rule !== currentSeries.recurrenceRule) {
-              await updateSeriesRule(currentSeries.seriesId, rule);
+              const saved = await updateSeriesRule(currentSeries.seriesId, rule);
+              // design-A1 8.7: dates changed separately that no longer fit become their own appointment; say so once
+              if ((saved.separated ?? 0) > 0) {
+                document.dispatchEvent(new CustomEvent("tide:note", { detail: separatedNoteText(saved.separated!) }));
+              }
             }
           }
           // DC-22: reminder member follows the checkbox (update path), for timed and

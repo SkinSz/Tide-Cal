@@ -385,3 +385,11 @@ TR-9  BOUNDED GROWTH: in a simulated long run (steady edit/delete rate,
   contract consumes "revocation learned" as an input event.
 - Recurrence-specific deletion nuances beyond the entity/member model ->
   deferred decision #5; series/override deletions here are plain entities.
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): WHAT COMPACTION MUST KEEP
+==================================================
+
+Compaction never removes a non-superseded change, an unsuperseded `*`
+remove, or the `*` remove of a separate appointment (DC-12 R1). Compaction
+itself stays switched off (see the operating constraint at the top).

@@ -352,7 +352,7 @@ function lsCreateEvent(input: EventInput): CalendarEvent {
 export function updateEvent(
   id: string,
   input: EventInput,
-): Promise<CalendarEvent> {
+): Promise<CalendarEvent & { separated?: number }> {
   // DC-12: recurrenceRule is CREATE-only — never sent on update (rule edits
   // go through updateSeriesRule; the sidecar rejects it otherwise).
   const { recurrenceRule: _drop, ...base } = input;
@@ -429,11 +429,11 @@ export function deleteEvent(id: string): Promise<void> {
 export function updateSeriesRule(
   seriesId: string,
   rule: string,
-): Promise<{ seriesId: string; recurrenceRule: string }> {
+): Promise<{ seriesId: string; recurrenceRule: string; separated?: number }> {
   const bridge = injectedBridge();
   const run = async () => {
     if (bridge?.updateSeriesRule) return bridge.updateSeriesRule(seriesId, rule);
-    return invoke<{ seriesId: string; recurrenceRule: string }>(
+    return invoke<{ seriesId: string; recurrenceRule: string; separated?: number }>(
       "update_series_rule",
       { series_id: seriesId, rule },
     );

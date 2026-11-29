@@ -66,6 +66,9 @@ import {
   makeSessionOpener,
 } from "../../application/scheduler_runtime.ts";
 import { replayReminderHistory } from "../reminder_replay.ts";
+import { backfillConflictState } from "../conflict_state.ts";
+import { debugSetCalendar } from "./debug_seams.ts";
+declare const __TIDE_DEBUG_SEAMS__: boolean;
 import { createReminderRuntime, REMINDER_CHECK_INTERVAL_MS } from "../../application/reminder_runtime.ts";
 import { deliverMessage, deliverNotification } from "../../application/notification_delivery.ts";
 import { AttentionNotifier } from "../../application/attention_notifier.ts";
@@ -1437,6 +1440,12 @@ function requireEventId(raw: unknown, op: string): string {
 
 export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher {
   return (op, args) => {
+    // Debug-only calendar write (design-A1 section 11). The typeof guard keeps the TypeScript source (vitest, no define)
+    // from throwing; a release bundle defines the flag false and aliases the module to an empty stub, so the op name and
+    // the implementation do not exist in anything that ships. It is never listed in the Rust sync_op ALLOWED list.
+    if (typeof __TIDE_DEBUG_SEAMS__ !== "undefined" && __TIDE_DEBUG_SEAMS__ === true && op === "debug_set_calendar") {
+      return debugSetCalendar(core, args);
+    }
     switch (op) {
       case "ping":
         return { pong: true, device_id: core.selfDeviceId };
@@ -1598,6 +1607,18 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
         }
         return core.updateOccurrence(args.series_id, rid, clean);
       }
+      // DC-07 amendment E: one-time notices of this device (never synced).
+      case "local_notices":
+        return {
+          notices: core.db
+            .prepare("SELECT notice_id, kind, created_at FROM local_notices WHERE seen = 0 ORDER BY created_at, notice_id")
+            .all(),
+        };
+      case "local_notice_seen": {
+        if (typeof args.notice_id !== "string" || args.notice_id.length === 0) fail("local_notice_seen: args.notice_id required");
+        core.db.prepare("UPDATE local_notices SET seen = 1 WHERE notice_id = ?").run(args.notice_id);
+        return { seen: true };
+      }
       // --- Pkg5 (QA M-2): read-only Conflicts surface (DC-14 §3.1/§3.2/§5).
       // Delegates to ConflictsViewModel so response shapes are the exact
       // ConflictListItem / ConflictDetailView the frontend bridge consumes.
@@ -1606,7 +1627,7 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
       // bridge injection per frontend/conflicts.ts TODO(backend) is the
       // separate write-path work item).
       case "list_conflicts": {
-        const vm = new ConflictsViewModel(core.db, core.selfDeviceId);
+        const vm = new ConflictsViewModel(core.db, core.selfDeviceId, core);
         const filter: { entity_id?: string } = {};
         if (
           args.entity_id !== undefined &&
@@ -1629,7 +1650,7 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
         ) {
           fail("conflict_detail: args.conflict_id must be a non-empty string");
         }
-        const vm = new ConflictsViewModel(core.db, core.selfDeviceId);
+        const vm = new ConflictsViewModel(core.db, core.selfDeviceId, core);
         return vm.getDetail(args.conflict_id);
       }
       // --- DC-14 §4.3 write path: resolve / skip over RPC. Both delegate to
@@ -1678,7 +1699,7 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
               'resolve_conflict: args.option.kind must be "keep_mine" | "keep_theirs" | "resolved_custom"',
             );
         }
-        const vm = new ConflictsViewModel(core.db, core.selfDeviceId);
+        const vm = new ConflictsViewModel(core.db, core.selfDeviceId, core);
         return vm.resolve(args.conflict_id, option);
       }
       case "skip_conflict": {
@@ -1688,7 +1709,7 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
         ) {
           fail("skip_conflict: args.conflict_id must be a non-empty string");
         }
-        const vm = new ConflictsViewModel(core.db, core.selfDeviceId);
+        const vm = new ConflictsViewModel(core.db, core.selfDeviceId, core);
         vm.skip(args.conflict_id); // TR-2: intentional no-op, zero writes
         return null;
       }
@@ -2424,6 +2445,22 @@ function main(): void {
     console.error(`[tide] cannot start: ${e instanceof StartupFilesError ? e.message : e instanceof Error ? e.message : String(e)}`);
     process.exit(e instanceof StartupFilesError ? EXIT_FILES_LOCKED : 1);
   }
+  // design-A1 6.9: start-up order is schema (done by the open above) -> conflict back-fill and separation reconcile ->
+  // reminder replay -> sync. The replay skips a reminder with an open conflict, so the records must exist first, and
+  // the first session must not apply changes against missing records.
+  try {
+    const bf = backfillConflictState(core.db, makeEntityMutator());
+    if (bf.separated.length > 0) {
+      console.error(
+        `[tide] start-up: ${bf.separated.length} date(s) you changed separately are now their own appointment(s) (separate appointments created)`,
+      );
+    }
+  } catch (err) {
+    // 6.9: the first session must not apply changes against missing records. Fail loudly (same path as a missing
+    // TIDE_DB_PATH): the supervisor restarts the backend and tells the user if it keeps stopping.
+    console.error("[tide] conflict back-fill failed, not starting:", err instanceof Error ? err.message : String(err));
+    process.exit(2);
+  }
   // DC-22 / TD-073: rebuild reminder rows from reminder changes already in
   // history (idempotent; every start, before the first alarm check).
   try {
@@ -2452,7 +2489,7 @@ function main(): void {
   let notifyAttention = process.env.TIDE_NOTIFY_ATTENTION !== "0";
   const attention = new AttentionNotifier({
     read: () => ({
-      conflicts: new ConflictsViewModel(core.db, core.selfDeviceId).totalUnresolved(),
+      conflicts: new ConflictsViewModel(core.db, core.selfDeviceId, core).totalUnresolved(),
       syncErrors: listQuarantineStats(core.db).active,
     }),
     deliver: (summary, body) =>

@@ -139,7 +139,7 @@ test("schema version 11: a v10 database gets held_changes on open (forward migra
   db.exec("DROP TABLE held_changes");
   db.prepare("UPDATE schema_version SET version = 10").run();
   restart();
-  expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(13);
+  expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(14);
   expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'held_changes'").get()).toBeTruthy();
   db.exec("DROP TABLE held_changes"); // stamped 11 but the table is missing
   restart();

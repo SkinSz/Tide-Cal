@@ -209,3 +209,21 @@ for COUNT=10000 over the whole range (proves the counter counts). No exported co
 M1b (tests/stepb_note_check_cost.test.ts) needs NO seam: it counts calls of `buildTickSchedule`
 (src/application/reminder_tick.ts) through a counting vi.mock wrapper; a title-only change to an appointment whose
 reminder times are all in the future may call it at most once.
+
+## A-D  __TIDE_DEBUG_SEAMS__ and the debug calendar op (batch A1, design-A1 section 11)
+Needed by: tests/a1_debug_seam.test.ts, tests/a1_builder_extra.test.ts ([A1-15], [A1-37], [A1-38]).
+* Build flag `__TIDE_DEBUG_SEAMS__` (compile-time constant, set by scripts/build_sidecar.mjs). A RELEASE build (the default,
+  and what ships in src-tauri/resources/sidecar.mjs) defines it `false`, replaces the module
+  src/persistence/bridges/debug_seams.ts by the empty src/persistence/bridges/no_seams.ts, and sets `minifySyntax` so the
+  dead branch (and the op name with it) is removed from the bundle. `typeof __TIDE_DEBUG_SEAMS__ !== "undefined"` keeps the
+  TypeScript source (vitest, no define) from throwing.
+* `npm run sidecar:build -- --debug-seams --outfile=dist/stepb/<name>/sidecar.mjs` builds the real module with the flag
+  true. The build REFUSES (exit 2) any output outside dist/stepb/, so it can never overwrite dist/sidecar.mjs or
+  src-tauri/resources/sidecar.mjs. The Step B harness uses such a bundle when a test needs the op.
+* Op `debug_set_calendar { calendar_id?: string (default "local"), title?: string, color?: string | null }` writes one
+  change per given field (entity type `calendar`, operation `set`, field path `title` / `color`) through createLocalChange
+  with the entity mutator; answer `{ written: ["title", "color"] }`. At least one of title / color is required.
+* The op name is NEVER added to the Rust `sync_op` ALLOWED list or `generate_handler!` (the "three seams" rule is deliberately
+  not followed): the product shell cannot reach it. The harness talks to the backend over stdio.
+* Local notices (not a test seam, listed because the window uses them): ops `local_notices` (unseen rows of
+  `local_notices`) and `local_notice_seen { notice_id }`, both in the Rust ALLOWED list (DC-07 amendment E).

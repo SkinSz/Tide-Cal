@@ -11,7 +11,7 @@ import {
   type ChangeRecord,
   type VectorClock,
 } from "../sync/change_record.ts";
-import { detect } from "../sync/conflict_detection.ts";
+import { postStore, recordsAfterLocal } from "./conflict_state.ts";
 import {
   classifyArrival,
   advanceApplied,
@@ -80,6 +80,8 @@ function initializeSchema(db: Database.Database): void {
     db.transaction(() => ensureLocalOnlyTablesV12(db))();
     // v13 (reminders.at_time, reminder_first_seen): additive, idempotent repair.
     db.transaction(() => ensureReminderTimeSchemaV13(db))();
+    // v14 (local_notices): additive, idempotent repair.
+    db.transaction(() => ensureLocalNoticesV14(db))();
   } else if (row.version < SCHEMA_VERSION) {
     // Forward migrations (run oldest-first, inside one transaction).
     const tx = db.transaction(() => {
@@ -231,14 +233,29 @@ function initializeSchema(db: Database.Database): void {
         // v12: local-only tables delivered_reminders + peer_last_sync (DC-07 C.1): additive.
         ensureLocalOnlyTablesV12(db);
       }
-      if (row!.version < 13) {
+      if (row!.version <= 13) {
         // v13: reminders.at_time + local-only reminder_first_seen (DC-07 amendment D): additive, no rows inserted.
+        // "<= 13", not "< 13": since v14 a v13-stamped DB no longer takes the == SCHEMA_VERSION repair branch, so the
+        // idempotent v13 repair runs here for it (same drift lesson as the v9 repair above).
         ensureReminderTimeSchemaV13(db);
+      }
+      if (row!.version < 14) {
+        // v14: local-only table local_notices (DC-07 amendment E): additive, no rows inserted.
+        ensureLocalNoticesV14(db);
       }
       db.prepare("UPDATE schema_version SET version = ?").run(SCHEMA_VERSION);
     });
     tx();
   }
+}
+
+/** DC-07 amendment E (schema 14), same DDL as schema.ts: additive, idempotent. Inserts no rows. */
+function ensureLocalNoticesV14(db: Database.Database): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS local_notices (
+    notice_id  TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    seen       INTEGER NOT NULL DEFAULT 0)`);
 }
 
 /** DC-07 amendment D (schema 13), same DDL as schema.ts: additive, idempotent. Inserts no rows. */
@@ -621,6 +638,8 @@ export function createLocalChange(
     // Pkg1: durable version state rides the same T1 transaction (INV-1a).
     recordEntityVersion(db, record);
     upsertClock.run({ d: selfDeviceId, s: nextSeq });
+    // A1: conflict records follow stored history; a local edit, resolution or delete can dominate participants.
+    recordsAfterLocal(db, record);
   });
   tx();
   // The high-water file follows a COMMITTED change only: inside a larger transaction the number may still roll back.
@@ -662,106 +681,8 @@ export function getDeviceClock(db: Database.Database): VectorClock {
 }
 
 // ---------------------------------------------------------------------------
-// Pkg5 (QA M-2 / QA-1 F2) — DC-03 conflict detection wired into T2
+// Change rows (conflict state itself lives in conflict_state.ts: derived from stored history, DC-03 3.8)
 // ---------------------------------------------------------------------------
-
-/**
- * Local current value of one conflict entity (entity_id, field_path) of an
- * EVENT entity, derived from the live `events` row (DC-03 §2.4 effective
- * value semantics). A missing row = DELETED. The payload value shapes mirror
- * exactly what EventCore/makeEntityMutator write:
- *   'title'/'description' -> scalar string; 'schedule' ->
- *   {startMs,endMs,allDay}; 'event' -> the eventFields() object; '*' and any
- *   unknown path -> the whole event object (a live row means not-deleted).
- */
-function eventRowLocalValue(
-  db: Database.Database,
-  entityId: string,
-  fieldPath: string,
-): { deleted: boolean; value: unknown } {
-  const row = db
-    .prepare<
-      [string],
-      {
-        title: string;
-        description: string;
-        all_day: number;
-        utc_start_ms: number | null;
-        utc_end_ms: number | null;
-      }
-    >(
-      "SELECT title, description, all_day, utc_start_ms, utc_end_ms FROM events WHERE event_id = ?",
-    )
-    .get(entityId);
-  if (!row) return { deleted: true, value: undefined };
-  switch (fieldPath) {
-    case "title":
-      return { deleted: false, value: row.title };
-    case "description":
-      return { deleted: false, value: row.description };
-    case "schedule":
-      return {
-        deleted: false,
-        value: {
-          startMs: row.utc_start_ms,
-          endMs: row.utc_end_ms,
-          allDay: row.all_day === 1,
-        },
-      };
-    default:
-      return {
-        deleted: false,
-        value: {
-          title: row.title,
-          description: row.description,
-          startMs: row.utc_start_ms,
-          endMs: row.utc_end_ms,
-          allDay: row.all_day === 1,
-        },
-      };
-  }
-}
-
-/**
- * Un-compacted local participants (DC-03 §2.2) for one conflict entity:
- * already-applied change records touching (entity_id, field_path). A '*'
- * whole-entity remove touches EVERY conflict entity of that entity_id
- * (DC-03 §3.4 delete-vs-edit); distinct field paths never match each other
- * (§2.1 / §3.6 different fields never conflict).
- */
-function loadConflictLocals(
-  db: Database.Database,
-  entityId: string,
-  fieldPath: string,
-): ChangeRecord[] {
-  const rows = (
-    fieldPath === "*"
-      ? db
-          .prepare<
-            [string],
-            ChangeRow
-          >(
-            `SELECT change_id, device_id, local_seq, entity_id, entity_type,
-                    field_path, operation, payload, hlc_timestamp,
-                    causality_clock, schema_version
-             FROM changes WHERE entity_id = ?`,
-          )
-          .all(entityId)
-      : db
-          .prepare<
-            [string, string],
-            ChangeRow
-          >(
-            `SELECT change_id, device_id, local_seq, entity_id, entity_type,
-                    field_path, operation, payload, hlc_timestamp,
-                    causality_clock, schema_version
-             FROM changes
-             WHERE entity_id = ? AND (field_path = ? OR field_path = '*')`,
-          )
-          .all(entityId, fieldPath)
-  ).map(deserializeChangeRow);
-  return rows;
-}
 
 export interface ChangeRow {
   change_id: string;
@@ -813,98 +734,6 @@ export function isCausallyStale(db: Database.Database, record: ChangeRecord): bo
     if ((clock[record.device_id] ?? 0) >= record.local_seq) return true;
   }
   return false;
-}
-
-/**
- * DC-03 §3 detection for one remotely applied record, evaluated BEFORE the
- * entity-row mutation. Persists the conflict record on CONFLICT (§3.3/§4,
- * inside the caller's T2 transaction) and returns the outcome:
- *   "apply"    — no conflict: run the entity-row mutation (§3.2 causal-after,
- *                §3.3 with no concurrent differing participant, §3.6)
- *   "noop"     — §3.1 identical-value convergence: no row write at all
- *   "conflict" — §3.3: entity row NOT overwritten; both values preserved in
- *                the conflict record; the pre-conflict local value stays
- *                visible until resolution (§3.4)
- *
- * Scope: EVENT entities only — the only type the live pipeline mutates
- * (makeEntityMutator); other entity types have no row write to protect
- * (see docs/qa/remediation/pkg5-diagnosis.md §4).
- */
-function detectAndRecordConflict(
-  db: Database.Database,
-  record: ChangeRecord,
-): "apply" | "noop" | "conflict" | "stale" {
-  // Reminder members: only the causal stale rule (DC-03 §3.2a), nothing else.
-  // Concurrent reminder edits are NOT detected (last arrival wins, TD-070).
-  if (record.entity_type === "reminder") {
-    return isCausallyStale(db, record) ? "stale" : "apply";
-  }
-  if (record.entity_type !== "event") return "apply";
-  const localCurrent = eventRowLocalValue(db, record.entity_id, record.field_path);
-  const locals = loadConflictLocals(db, record.entity_id, record.field_path);
-  const outcome = detect(record, localCurrent, locals);
-  if (outcome.kind === "conflict") {
-    recordConflictRow(db, record, outcome.conflicting);
-    return "conflict";
-  }
-  return outcome.kind; // "apply" | "noop" | "stale"
-}
-
-/**
- * Persist (or extend) the DC-03 §4 conflict record for one detection, per
- * DC-07's `conflicts` / `conflict_participants` tables:
- *   - §3.5 / TR-9: all participants of a conflict entity join ONE record —
- *     an existing UNRESOLVED record for the same (entity_id, field_path) is
- *     extended with any participants not yet present (participants are
- *     immutable once added, §4).
- *   - §4: conflict_id is a UUIDv4 generated once at detection; detected_at_hlc
- *     is the detecting device's wall clock (presentation-only, §5).
- *   - §4.3: detection NEVER sets a resolved_* status — resolution is an
- *     explicit user action only (DC-14). A RESOLVED record for the entity is
- *     never reopened; a genuinely new concurrent pair gets a fresh record.
- */
-function recordConflictRow(
-  db: Database.Database,
-  incoming: ChangeRecord,
-  conflicting: ChangeRecord[],
-): void {
-  const insertParticipant = db.prepare(`
-    INSERT OR IGNORE INTO conflict_participants
-      (conflict_id, change_id, device_id, local_seq, causality_clock, payload)
-    VALUES (?, ?, ?, ?, ?, ?)`);
-
-  db.transaction(() => {
-    // Nested transaction = SAVEPOINT inside T2 (better-sqlite3), matching
-    // the ConflictsViewModel write path pattern.
-    const existing = db
-      .prepare<[string, string], { conflict_id: string }>(
-        `SELECT conflict_id FROM conflicts
-         WHERE entity_id = ? AND field_path = ? AND status = 'unresolved'`,
-      )
-      .get(incoming.entity_id, incoming.field_path);
-    let conflictId: string;
-    if (existing) {
-      conflictId = existing.conflict_id;
-    } else {
-      conflictId = randomUUID();
-      db.prepare(
-        `INSERT INTO conflicts (conflict_id, entity_id, field_path, status,
-                                detected_at_hlc)
-         VALUES (?, ?, ?, 'unresolved', ?)`,
-      ).run(conflictId, incoming.entity_id, incoming.field_path, Date.now());
-    }
-    // §4 participants: the incoming C plus every concurrent differing local L.
-    for (const p of [...conflicting, incoming]) {
-      insertParticipant.run(
-        conflictId,
-        p.change_id,
-        p.device_id,
-        p.local_seq,
-        JSON.stringify(p.causality_clock),
-        JSON.stringify(p.payload),
-      );
-    }
-  })();
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,14 +1080,6 @@ export function reapplyQuarantinedInPlace(
       ) {
         return "duplicate" as const;
       }
-      const det = detectAndRecordConflict(db, record);
-      if (det === "apply") {
-        const res = applyWithFirstSeen(db, record, () => mutate?.(db, record)); // DC-22 C.6
-        if (res === "target_absent") {
-          const pre = prerequisiteState(db, record);
-          if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
-        }
-      }
       db.prepare(`
         INSERT INTO changes (change_id, device_id, local_seq, entity_id,
           entity_type, field_path, operation, payload, hlc_timestamp,
@@ -1267,6 +1088,12 @@ export function reapplyQuarantinedInPlace(
           @field_path, @operation, @payload, @hlc_timestamp, @causality_clock,
           @schema_version)`).run(serializeChange(record));
       recordEntityVersion(db, record);
+      // A1: the change is stored first; conflict records and rows follow stored history (conflict_state.ts).
+      const res = applyWithFirstSeen(db, record, () => postStore(db, record, mutate, { notice: true })); // DC-22 C.6
+      if (res === "target_absent") {
+        const pre = prerequisiteState(db, record);
+        if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
+      }
       db.prepare("DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq = ?").run(
         record.device_id,
         record.local_seq,
@@ -1398,31 +1225,21 @@ export function applyRemoteChangeDetailed(
         // drain, so the frontier never passes it (DC-02 §4.4).
         try {
           db.transaction(() => {
-            // Pkg5 (QA M-2): DC-03 §3 detection BEFORE mutating local state.
-            //   "apply"    -> entity-row mutation runs (§3.2/§3.6, no conflict)
-            //   "noop"     -> §3.1 identical-value convergence: no row write
-            //   "stale"    -> §3.2a (v2): C is causally dominated by a local
-            //                 participant — history + clocks advance but the
-            //                 materialized row is NOT regressed
-            //   "conflict" -> §3.3/§3.4: entity row NOT overwritten; the
-            //                 conflict record was persisted above; history +
-            //                 clocks below still advance.
-            const det = detectAndRecordConflict(db, record);
-            if (det === "apply") {
-              const res = applyWithFirstSeen(db, record, () => mutate?.(db, record)); // DC-22 C.6
-              if (res === "target_absent") {
-                // Target row missing: decide by causal readiness (DC-02).
-                const pre = prerequisiteState(db, record);
-                if (pre.missingOrigin !== null) throw new NotApplicableYet();
-                if (pre.rejectedPrerequisite) {
-                  throw new QuarantineRequest(DEPENDS_ON_QUARANTINED_REASON);
-                }
-                if (step === drained[0]) targetGone = true;
-              }
-            }
+            // A1 (DC-03 3.8): the change is stored first; the conflict records and the rows then follow STORED
+            // history (conflict_state.ts postStore), so the outcome never depends on arrival order.
             insertChange.run(serializeChange(record));
             // Pkg1: durable version state rides the same T2 transaction (INV-1a).
             recordEntityVersion(db, record);
+            const res = applyWithFirstSeen(db, record, () => postStore(db, record, mutate, { notice: true })); // DC-22 C.6
+            if (res === "target_absent") {
+              // Target row missing: decide by causal readiness (DC-02).
+              const pre = prerequisiteState(db, record);
+              if (pre.missingOrigin !== null) throw new NotApplicableYet();
+              if (pre.rejectedPrerequisite) {
+                throw new QuarantineRequest(DEPENDS_ON_QUARANTINED_REASON);
+              }
+              if (step === drained[0]) targetGone = true;
+            }
             deletePending.run(step.device_id, step.local_seq);
             resolveWaitingNotice(db, record.device_id, record.local_seq, "applied");
             clearHeld(db, record.device_id, record.local_seq);

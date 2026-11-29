@@ -1,6 +1,6 @@
 // Reminder history replay must reproduce what live sync wrote, with NO timestamp
 // comparison to pick a winner (DC-03 section 5): causally later changes win,
-// concurrent changes are last-arrival (TD-070), removals are respected, and a
+// concurrent changes are a conflict (TD-070, amended A1), removals are respected, and a
 // replay at every start changes nothing and rewrites nothing.
 import { afterAll, describe, expect, test } from "vitest";
 import { rmSync } from "node:fs";
@@ -89,21 +89,42 @@ describe("concurrent remove versus edit: replay never changes what live sync wro
     return c;
   }
 
-  test("update arrives first, remove last: C ends without the reminder, also after replay and a restart", async () => {
+  // Amended (batch A1, DC-22 10.4 / DC-03 3.7): an update and a remove of one reminder made without seeing each
+  // other are a CONFLICT, not last-arrival. C holds ONE open record with exactly those two changes in either arrival
+  // order, and the start-up replay never changes what live sync wrote (it skips a reminder with an open conflict).
+  const openOn = (d: Device): string[] =>
+    (d.db.prepare("SELECT c.entity_id e, c.field_path f, group_concat(p.change_id) ids FROM conflicts c JOIN conflict_participants p USING (conflict_id) WHERE c.status = 'unresolved' GROUP BY c.conflict_id").all() as Array<{ e: string; f: string; ids: string }>)
+      .map((r) => `${r.e}|${r.f}|${r.ids.split(",").sort().join(",")}`);
+
+  test("update arrives first, remove last: C holds one open record with both changes, and replay and a restart leave its rows untouched", async () => {
     const c = await concurrent("update-then-remove");
-    expect(rows(c)).toEqual([]);
+    const recs = openOn(c);
+    expect(recs).toHaveLength(1);
+    expect(recs[0]!.split("|")[2]!.split(",")).toHaveLength(2);
+    const live = rows(c);
     replayReminderHistory(c.db);
     replayReminderHistory(c.db); // next start
-    expect(rows(c)).toEqual([]);
+    expect(rows(c)).toEqual(live);
+    expect(openOn(c)).toEqual(recs);
   });
 
-  test("mirror: remove arrives first, update last: C ends with 45, also after replay and a restart", async () => {
+  test("mirror: remove arrives first, update last: the same single open record, and replay leaves C's rows untouched", async () => {
     const c = await concurrent("remove-then-update");
-    expect(mins(c)).toEqual([45]);
+    const recs = openOn(c);
+    expect(recs).toHaveLength(1);
+    expect(recs[0]!.split("|")[2]!.split(",")).toHaveLength(2);
     const live = rows(c);
     replayReminderHistory(c.db);
     replayReminderHistory(c.db);
     expect(rows(c)).toEqual(live);
+    expect(openOn(c)).toEqual(recs);
+  });
+
+  test("the record is the SAME whichever of the two changes arrives first", async () => {
+    const first = openOn(await concurrent("update-then-remove"));
+    const second = openOn(await concurrent("remove-then-update"));
+    // different runs have different change ids; compare the shape: one record about a reminder of an event, two changes
+    expect(first.map((k) => k.split("|")[1]!.replace(/rem-.*/, "rem"))).toEqual(second.map((k) => k.split("|")[1]!.replace(/rem-.*/, "rem")));
   });
 });
 

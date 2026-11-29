@@ -164,6 +164,8 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-128 | A daily repeating appointment that started more than about 27 years ago shows no dates | OPEN | TD-127 |
 | TD-129 | The calendar shows no dates of a repeating appointment in views after the one holding its first date | FIXED | TD-126 |
 | TD-130 | Feature request: type a year into the date fields with the number keys | OPEN | - |
+| TD-131 | After a full-state copy the conflict records and separate appointments are not rebuilt from history | DORMANT WHILE SNAPSHOTS ARE OFF | TD-070, TD-101 |
+| TD-132 | Storing a change costs time in proportion to the history of its appointment (quadratic over a long history) | OPEN | TD-070, TD-127 |
 | TD-133 | Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit | OPEN | - |
 
 Count per status:
@@ -171,15 +173,15 @@ Count per status:
 | Status | Count |
 |---|---|
 | FIXED | 52 |
-| OPEN | 45 |
+| OPEN | 46 |
 | PARTLY FIXED | 2 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
-| DORMANT WHILE SNAPSHOTS ARE OFF | 6 |
+| DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 7 |
 | MERGED | 2 |
-| **Total** | **130** |
+| **Total** | **132** |
 
 ---
 
@@ -1225,6 +1227,18 @@ Count per status:
 - **Title:** In the event dialog's Day and Until date fields, a year cannot be typed with the number keys in the Linux app (WebKitGTK webview). Since fix/td129-ui, changing the year or month in the date popup keeps it open and clicking a day closes it; typing remains unavailable. The unit tests in tests/dc12_render.test.ts ("typing ... 4-digit year") prove only that keyboard-originated changes never close the field, using a simulated input; they do not prove that the real webview accepts typed digits.
 - **Priority:** 2/10 — LOW (small feature request; the year can be changed in the popup)
 - **Status:** OPEN.
+
+## TD-131 — After a full-state copy the conflict records and separate appointments are not rebuilt from history
+- **ID:** TD-131
+- **Title:** Batch A1 (TD-070) derives conflict records, held-back deletes and separate appointments from the stored change records and runs that rebuild at every start (`backfillConflictState`). A full-state copy (DC-09) writes and removes rows without change records (absence marks, entities taken from the sender), so the same rebuild cannot simply run after it. Tried once on the A1 branch: after the commit of a snapshot the rebuild brought back entities the snapshot had deliberately removed and five tests failed (tests/td047_snapshot_stream.test.ts three, tests/dc27_unpair.test.ts two). The hook was removed. Until this is fixed, snapshots must not be switched on again: records and separate appointments after a copy would depend on the copy. Snapshots are off and no shipped path sets them on (review r1, ruling c).
+- **Priority:** 3/10 — LOW while snapshots are off; a blocker for switching them on
+- **Status:** DORMANT WHILE SNAPSHOTS ARE OFF. Direction: split the rebuild into a records-only pass (safe after a copy: records are a function of stored changes) and a row pass that skips every entity the copy owns; hook the records-only pass at the one commit point (`SnapshotStream.commit`, called in src/sync/sync_engine.ts). DC-09 carries the same note.
+
+## TD-132 — Storing a change costs time in proportion to the history of its appointment
+- **ID:** TD-132
+- **Title:** Every stored change recomputes the conflict state of its appointment from all stored changes of that appointment (src/persistence/conflict_state.ts: candidates, participants, rows), and each stored change also loads the whole history of the entity again. The cost per change grows with the history of one appointment, so a long history is quadratic. Measured on real instances by review r1: 300 changes on one appointment 0.28 s to apply; 1,500 changes 6.3 s to apply; a local write about 5.6 ms. Our own start-up check (tests/a1_upgrade_real.test.ts, A1-39): 3,001 changes on 200 appointments (about 15 each) start in 0.2 s. Normal use (a few dozen changes per appointment) is not affected.
+- **Priority:** 3/10 — LOW (only appointments edited hundreds of times, or a large first pull onto repeating appointments, see TD-127)
+- **Status:** OPEN. No code change in batch A1. Direction: compute the participants from the last known participants plus the new change instead of from the full history, and keep one loaded history per apply step.
 
 ## TD-133 — Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit
 - **ID:** TD-133

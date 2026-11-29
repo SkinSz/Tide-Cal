@@ -1,4 +1,5 @@
 // Tide app-shell entry: toolbar wiring + calendar render loop.
+import { initNotices } from "./notices.ts";
 import { getViewMode, isDragging, navigate, render, setViewMode } from "./calendar.ts";
 import { initDialog } from "./dialog.ts";
 import { initConflicts } from "./conflicts.ts";
@@ -160,6 +161,7 @@ window.addEventListener("resize", () => {
 });
 
 initDialog();
+initNotices();
 initConflicts();
 initDevices();
 initMenu();

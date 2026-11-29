@@ -116,13 +116,37 @@ describe("B7 whole-day reminder travels between two real devices", () => {
     expect(whole, "device 2: one writer's whole value").toContain(pb);
   }, T);
 
-  // EXPECTED FAILURE (vitest test.fails): first test of the TD-070 batch; concurrent reminder edits: last arrival
-  // wins, DC-22 10.4. Two devices editing offline can end holding DIFFERENT values today (only the cross-device
-  // equality is expected to fail; the per-device whole-value rule is the normal test above). Do not remove, do not
-  // skip: when TD-070 is fixed this test starts passing, vitest then reports it as failed and the marker must be dropped.
-  test.fails("B7 (TD-070): concurrent OFFLINE edit of one reminder on both devices -> both devices converge to the SAME value", async () => {
-    const { pa, pb } = await concurrentOffline("b7c", "b7d");
-    expect(pb, "both devices hold the same value").toBe(pa);
+  // TD-070 (batch A1, amended DC-03/DC-14): two devices edit one reminder offline from each other. While the
+  // conflict is open each device keeps its OWN whole value, both devices hold the SAME open conflict record (the
+  // same two changes), and after ONE resolution both devices hold the SAME chosen value and the conflict is closed.
+  test("B7 (TD-070): concurrent OFFLINE edit of one reminder on both devices -> the same conflict record on both devices; after one resolution both hold the SAME value", async () => {
+    const a = dev("b7c"), b = dev("b7d");
+    await ready(a, b);
+    await pairDevices(a, b);
+    const id = await newEvent(a, wholeDayInput("Race", 2027, 3, 2));
+    await a.rpc("set_reminder", { event_id: id, minutes_before: 0, enabled: true, at_time: "20:00" });
+    await settle(a, b);
+    await a.rpc("set_reminder", { event_id: id, minutes_before: 0, enabled: true, at_time: "21:00" });
+    await b.rpc("set_reminder", { event_id: id, minutes_before: 5, enabled: true, at_time: "22:00" });
+    await settle(a, b);
+    await settle(a, b);
+    const open = (d: RealSidecar) => q<any>(d, "SELECT c.entity_id, c.field_path, group_concat(p.change_id) ids FROM conflicts c JOIN conflict_participants p USING (conflict_id) WHERE c.status = 'unresolved' GROUP BY c.conflict_id")
+      .map((r) => `${r.entity_id}|${r.field_path}|${String(r.ids).split(",").sort().join(",")}`);
+    const pick = (d: RealSidecar): string => { const r = remRows(d); expect(r).toHaveLength(1); return `${r[0]!.minutes_before}|${r[0]!.at_time}`; };
+    expect(open(a), "device 1 holds exactly one open conflict about this reminder").toHaveLength(1);
+    expect(open(b), "device 2 holds the SAME open conflict record (same two changes)").toEqual(open(a));
+    expect(open(a)[0]!.split("|")[2]!.split(","), "two changes in the record").toHaveLength(2);
+    expect(pick(a), "device 1 keeps its own whole value while the conflict is open").toBe("0|21:00");
+    expect(pick(b), "device 2 keeps its own whole value while the conflict is open").toBe("5|22:00");
+    const list = await a.rpc("list_conflicts", {});
+    expect(list.conflicts).toHaveLength(1);
+    await a.rpc("resolve_conflict", { conflict_id: list.conflicts[0].conflict_id, option: { kind: "keep_mine" } });
+    await settle(a, b);
+    await settle(a, b);
+    expect(open(a), "closed on device 1").toEqual([]);
+    expect(open(b), "closed on device 2 by the resolution change itself").toEqual([]);
+    expect(pick(a), "device 1 holds the chosen value").toBe("0|21:00");
+    expect(pick(b), "device 2 holds the SAME chosen value").toBe("0|21:00");
   }, T);
 });
 

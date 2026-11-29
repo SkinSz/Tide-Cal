@@ -523,29 +523,16 @@ describe("Pkg5 level 2 — detection through real sessions (pkg1 harness)", () =
     // b applied the resolution change causally (§4.4): its row carries the
     // winning value and NO new conflict row appeared.
     expect(conflictRows(b.db, id).length).toBe(1); // only the original detection
-    expect(conflictRows(b.db, id)[0]!.status).toBe("unresolved"); // device-local until intake
+    // Amended (batch A1, DC-14 6.3): closure is derived from stored history. b stored the resolution change,
+    // which dominates both participants, so b's record is closed (obsolete: closed by a change from elsewhere).
+    expect(conflictRows(b.db, id)[0]!.status).toBe("obsolete");
     expect(rowTitle(b, id)).toBe("From A");
     expect(rowTitle(a, id)).toBe("From A"); // §4.4 wrote the winner as a normal change
 
     // a's resolution does NOT re-appear as unresolved after more sessions.
     await convergeRound([a, b]);
     expect(conflictRows(a.db, id)[0]!.status).toBe("resolved_keep_local");
-
-    // DC-14 §6.3/§6.4 remote-resolution intake: b's copy flips via the
-    // exported outcome (application-layer mechanism, matching participant set).
-    const exported = vmA.exportResolution(rowA.conflict_id)!;
-    const vmB = new ConflictsViewModel(b.db, b.identity.deviceId);
-    expect(
-      vmB.applyRemoteResolution({
-        entity_id: exported.entity_id,
-        field_path: exported.field_path,
-        status: exported.status,
-        participant_change_ids: exported.participant_change_ids,
-      }),
-    ).toBe("resolved_on_receipt");
-    expect(conflictRows(b.db, id)[0]!.status).toBe("resolved_keep_local");
-    await convergeRound([a, b]);
-    expect(conflictRows(b.db, id)[0]!.status).toBe("resolved_keep_local");
+    expect(conflictRows(b.db, id)[0]!.status).toBe("obsolete");
   });
 
   // -------------------------------------------------------------------------

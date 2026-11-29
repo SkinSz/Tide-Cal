@@ -38,6 +38,7 @@ import {
   pruneResolvedQuarantine,
   markQuarantineResolved,
 } from "../persistence/database.ts";
+import { registerSelfDevice } from "../persistence/conflict_state.ts";
 // TD-006 / DC-16: two-tier peer misbehavior handling (Tier-1 in-memory
 // ladder + Tier-2 durable hard block via hardBlockProducer).
 import {
@@ -506,6 +507,7 @@ interface KnowledgeHolder {
 export const HELD_SESSIONS_BEFORE_NOTICE = 3;
 
 export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
+  registerSelfDevice(deps.db, deps.selfDeviceId); // A1: "own" changes are the ones this device wrote (conflict_state.ts)
   const knowledge = deps.knowledge ?? loadKnowledgeFromDb(deps.db);
   // TD-001 (6): restart-time revalidation. ONLY unresolved rows whose reason
   // is explicitly retryable are re-checked (allow-list, see

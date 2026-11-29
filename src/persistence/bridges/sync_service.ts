@@ -40,7 +40,9 @@ function eventRowExists(db: Database, eventId: string): boolean {
 
 /** Edit/remove of an entity row that is not here (decision: see MutateResult). */
 const ABSENT = "target_absent" as const;
-const OVERRIDE_FIELD_SET: ReadonlySet<string> = new Set(OVERRIDE_FIELDS);
+// (built on first use: event_core.ts and this file import each other, so nothing of event_core may be read at load time)
+let overrideFieldSet: ReadonlySet<string> | null = null;
+const isOverrideField = (f: string): boolean => (overrideFieldSet ??= new Set(OVERRIDE_FIELDS)).has(f);
 
 function seriesRowExists(db: Database, seriesId: string): boolean {
   return !!db.prepare("SELECT 1 FROM series WHERE series_id = ?").get(seriesId);
@@ -89,7 +91,7 @@ function applyOverride(db: Database, record: ChangeRecord): MutateResult {
   const m = /^overrides\.([^.]+)\.([a-z_]+)$/.exec(record.field_path);
   if (!m || record.operation !== "set") return;
   const [, rid, field] = m as unknown as [string, string, string];
-  if (!OVERRIDE_FIELD_SET.has(field)) return;
+  if (!isOverrideField(field)) return;
   const seriesId = record.entity_id;
   if (!seriesRowExists(db, seriesId)) return ABSENT;
   const value = (record.payload as { value?: unknown }).value;

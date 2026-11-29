@@ -1133,7 +1133,7 @@ async fn sync_op(
     op: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    const ALLOWED: [&str; 33] = [
+    const ALLOWED: [&str; 35] = [
         "device_info",
         // TD-104: which commit the backend was built from (About screen).
         "build_info",
@@ -1185,6 +1185,9 @@ async fn sync_op(
         // A2 (design 1.5): "Is this the same device starting fresh?" list + answer.
         "list_same_device_questions",
         "answer_same_device_question",
+        // DC-07 amendment E: one-time local notices (a date became its own appointment).
+        "local_notices",
+        "local_notice_seen",
     ];
     if !ALLOWED.contains(&op.as_str()) {
         return Err(format!("op not allowed over this command: {op}"));

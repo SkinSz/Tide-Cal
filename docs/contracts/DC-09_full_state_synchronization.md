@@ -263,9 +263,10 @@ The snapshot streams, entity_id ASCENDING (byte-wise, deterministic):
        collection memberships (member presence lists per DC-04 §5).
     b) Tombstone markers per the rule below.
     c) NO quarantined diagnostics (quarantine stays local, DC-08 §5).
-    d) NO conflict records in the snapshot body — unresolved conflicts
-       survive separately via CONFLICT_RECORDS piggyback (DC-08 §3.5),
-       unchanged by full-state resync (DC-06 §1, §4).
+    d) NO conflict records in the snapshot body — open conflicts are
+       not carried: they are derived on the receiver from the stored
+       changes (DC-03 3.8), and a full copy is followed by the conflict
+       back-fill (amendment 2026-11-27 below).
 
 Each entry carries its full current entity state plus the producer
 (device_id, seq) identity of the latest contributing record, so the receiver
@@ -338,8 +339,8 @@ REPLACED (for entities covered by snapshot_clock's semantic scope):
       inherited obligations.
 
 PRESERVED (never touched by snapshot apply):
-    - local unresolved conflicts and all conflict records
-      (CONFLICT_RECORDS channel owns these; DC-06 §4);
+    - local conflict records and the changes they are derived from
+      (DC-03 3.8; DC-06 §4);
     - quarantined diagnostics;
     - trust store, pairing, and identity data (DC-05);
     - any local data outside the snapshot's coverage (see §7.1 rule).
@@ -629,3 +630,17 @@ A.4  RETRIES. Offers stay bounded by the existing limits of §3.5: at
 A.5  TESTS. DC-27 TR-16 (Appendix B.5), plus: a session with a
      persistent Trigger A gap toward a tainted peer ends normally with
      one offer and no ACCEPT, in each of two consecutive sessions.
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): AFTER A FULL COPY
+==================================================
+
+A full copy must be followed by the conflict back-fill and the separation
+reconcile (DC-03 3.8, DC-12 R1) before any other change is applied.
+Snapshots stay switched off (see the operating constraint at the top).
+NOT BUILT (TD-131): the hook does not exist. A full copy writes and removes rows
+without change records, so the history-based rebuild that runs at start-up would
+bring back entities the copy removed (proven on the A1 branch: five snapshot tests
+failed). Before snapshots may be switched on, the rebuild must be split into a
+records-only pass (safe after a copy, hooked at the one commit point of a snapshot
+apply) and a row pass that skips the entities the copy owns.

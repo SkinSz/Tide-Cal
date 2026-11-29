@@ -266,7 +266,8 @@ describe("P5 delete ('*') vs concurrent field edit → §3.4", () => {
     expect(deliver(b, a, removeRec)).toBe("applied");
     const rsB = rows(b.db, id);
     expect(rsB.length).toBe(1);
-    expect(rsB[0].field_path).toBe("*");
+    // design A1 D3 / section 12 item 8: a concurrent delete is filed under the edited field, never under '*'
+    expect(rsB[0].field_path).toBe("title");
     expect(rsB[0].status).toBe("unresolved");
     expect(titleOf(b, id)).toBe("Edited while deleted"); // edit not destroyed
     const psB = parts(b.db, rsB[0].conflict_id);

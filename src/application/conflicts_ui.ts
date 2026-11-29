@@ -9,9 +9,9 @@
 //       runs timers or heuristics (TR-8).
 //   P2  No blocking — this module never gates entity reads/writes; it
 //       only reports badge counts (§3.1). No modal concept exists.
-//   P3  Undo until propagation proof — undo() restores prior effective
-//       value AND "unresolved" via NEW normal change records; withheld
-//       once the caller marks the resolution propagated (§6.2).
+//   P3  Undo (amended, batch A1, DC-14 6.2) — undo() writes the prior
+//       effective value as an ordinary new change record and does NOT reopen
+//       the conflict (closure is derived from stored history, DC-03 3.8).
 //   P4  No timestamp winners — HLCs are surfaced as presentation-only
 //       metadata; no option ordering, ranking, or pre-selection anywhere.
 //
@@ -27,7 +27,27 @@
 import { deviceLabel } from "../domain/device_names.ts";
 import type { Database } from "better-sqlite3";
 import { createLocalChange } from "../persistence/database.ts";
+import { Hist, baseEventOf, stateOf, type Cand } from "../persistence/conflict_state.ts";
 import type { ChangeRecord, VectorClock } from "../sync/change_record.ts";
+
+/**
+ * Where a resolution is written. The sidecar passes the EventCore (it owns the entity mutator and the restore bundle);
+ * without one (in-process tests on a bare database) the participant's own change is written without a row write.
+ */
+export interface ResolutionWriter {
+  resolveWrite(
+    spec:
+      | { kind: "delete"; eventId: string }
+      | {
+          kind: "change";
+          entity_type: ChangeRecord["entity_type"];
+          entity_id: string;
+          field_path: string;
+          operation: ChangeRecord["operation"];
+          payload: ChangeRecord["payload"];
+        },
+  ): ChangeRecord;
+}
 
 export type ConflictStatus =
   | "unresolved"
@@ -42,8 +62,7 @@ export class ConflictCommandError extends Error {
       | "not_found"
       | "not_unresolved"
       | "no_local_participant"
-      | "unknown_candidate"
-      | "undo_withheld_propagated",
+      | "unknown_candidate",
     message: string,
   ) {
     super(message);
@@ -146,16 +165,10 @@ function effectiveOf(row: { operation: string; payload: string }): {
  * methods — nothing else may move a conflict out of "unresolved".
  */
 export class ConflictsViewModel {
-  /**
-   * Conflict ids whose resolution change record has been PROVEN propagated
-   * (DC-06 §4.2 knowledge machinery, wired by the caller). Undo is withheld
-   * for these (P3 / TR-3).
-   */
-  private readonly propagated = new Set<string>();
-
   constructor(
     private readonly db: Database,
     private readonly selfDeviceId: string,
+    private readonly writer?: ResolutionWriter,
   ) {}
 
   // ------------------------------------------------------------------
@@ -238,21 +251,23 @@ export class ConflictsViewModel {
       throw new ConflictCommandError("not_found", `no conflict ${conflictId}`);
     }
     const participants = this.loadParticipants(conflictId);
+    const views = new Map<string, Cand>();
+    for (const cand of stateOf(new Hist(this.db), c.entity_id, c.field_path).cands) views.set(cand.c.change_id, cand);
     const candidates: CandidateView[] = [];
     let localChangeId: string | null = null;
     for (const p of participants) {
-      const change = this.db
-        .prepare<[string], { operation: string }>(
-          "SELECT operation FROM changes WHERE change_id = ?",
-        )
-        .get(p.change_id);
-      // §7.2: participant payloads must exist while unresolved; if the
-      // change row is gone we still render from the stored participant
-      // payload rather than fabricating a value.
-      const eff =
-        change !== undefined
-          ? effectiveOf({ operation: change.operation, payload: p.payload })
-          : { deleted: false, value: parseJson(p.payload) };
+      const hist = views.get(p.change_id);
+      let eff: { deleted: boolean; value: unknown };
+      if (hist !== undefined) {
+        eff = { deleted: hist.deleted, value: hist.deleted ? undefined : hist.value };
+      } else {
+        // §7.2: participant payloads must exist while unresolved; render from the stored participant payload
+        // rather than fabricating a value.
+        const change = this.db
+          .prepare<[string], { operation: string }>("SELECT operation FROM changes WHERE change_id = ?")
+          .get(p.change_id);
+        eff = change !== undefined ? effectiveOf({ operation: change.operation, payload: p.payload }) : { deleted: false, value: parseJson(p.payload) };
+      }
       // The FIRST self participant (participantsOf order) — the same one
       // keep_mine / undo resolve to via localParticipant().
       if (p.device_id === this.selfDeviceId && localChangeId === null) {
@@ -284,21 +299,6 @@ export class ConflictsViewModel {
     };
   }
 
-  /** Is undo currently offered for this conflict? (P3) */
-  undoAvailable(conflictId: string): boolean {
-    const c = this.loadConflict(conflictId);
-    return (
-      c !== undefined &&
-      c.status.startsWith("resolved_") &&
-      !this.propagated.has(conflictId)
-    );
-  }
-
-  /** Caller invokes after DC-06 §4.2 propagation proof for this resolution. */
-  markPropagated(conflictId: string): void {
-    this.propagated.add(conflictId);
-  }
-
   // ------------------------------------------------------------------
   // Commands (§4 / §6.1)
   // ------------------------------------------------------------------
@@ -324,10 +324,12 @@ export class ConflictsViewModel {
     // Decide status + winning value WITHOUT consulting any timestamp (P4).
     let status: ConflictStatus;
     let win: { deleted: boolean; value: unknown };
+    let chosen: ParticipantRow | null = null;
     switch (option.kind) {
       case "keep_mine": {
         const local = this.localParticipant(conflictId); // throws when absent
         status = "resolved_keep_local";
+        chosen = local;
         win = this.effectiveOfParticipant(local);
         break;
       }
@@ -355,6 +357,7 @@ export class ConflictsViewModel {
         }
         void locals;
         status = "resolved_keep_incoming";
+        chosen = pick!;
         win = this.effectiveOfParticipant(pick!);
         break;
       }
@@ -367,15 +370,10 @@ export class ConflictsViewModel {
 
     let record!: ChangeRecord;
     const tx = this.db.transaction(() => {
-      // Step 1 (§6.1.1): the chosen value as a NORMAL new change record via T1.
-      record = createLocalChange(this.db, this.selfDeviceId, {
-        entity_id: c.entity_id,
-        entity_type: "event",
-        field_path: c.field_path,
-        operation: win.deleted ? "remove" : "set",
-        payload: win.deleted ? {} : { value: win.value },
-        hlc_now: () => Date.now(),
-      });
+      this.coverParticipants(conflictId);
+      // Step 1 (§6.1.1): the chosen participant's OWN change (type, entity, field, operation, payload), written
+      // through the entity mutator in this transaction, so the resolver's own row changes with it (decision 93).
+      record = this.writeWinner(c, chosen, win);
       // Step 2 (§6.1.2): status flip in the SAME transaction.
       this.db
         .prepare(
@@ -393,16 +391,73 @@ export class ConflictsViewModel {
     return record;
   }
 
+  /**
+   * A resolution is made by someone who has seen every participant: the device clock covers them all, so the new change
+   * dominates each of them (closes the record, DC-03 4.1). On a device that stored them normally this is already true.
+   */
+  private coverParticipants(conflictId: string): void {
+    const up = this.db.prepare(
+      `INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, ?)
+       ON CONFLICT(peer_device_id) DO UPDATE SET max_seq = MAX(max_seq, excluded.max_seq)`,
+    );
+    for (const p of this.participantsOf(conflictId)) {
+      const clock = parseJson(p.causality_clock) as Record<string, number>;
+      for (const [d, sq] of Object.entries(clock)) if (sq > 0) up.run(d, sq);
+      up.run(p.device_id, p.local_seq);
+    }
+  }
+
+  /**
+   * Write the winner. `chosen` is the participant being replayed (null for a custom value). A delete writes the
+   * appointment's remove (and its repeat's); everything else replays the participant's own change.
+   */
+  private writeWinner(
+    c: { entity_id: string; field_path: string },
+    chosen: ParticipantRow | null,
+    win: { deleted: boolean; value: unknown },
+  ): ChangeRecord {
+    const h = new Hist(this.db);
+    const st = stateOf(h, c.entity_id, c.field_path);
+    const cand = chosen === null ? undefined : st.cands.find((x) => x.c.change_id === chosen.change_id);
+    let spec:
+      | { kind: "delete"; eventId: string }
+      | { kind: "change"; entity_type: ChangeRecord["entity_type"]; entity_id: string; field_path: string; operation: ChangeRecord["operation"]; payload: ChangeRecord["payload"] };
+    // The chosen participant's OWN operation is replayed (DC-03 4.4). Only a whole-entity remove deletes the appointment
+    // (and its repeat); a reminder's member_remove, or any other field-level remove, is written as that very change.
+    if (cand !== undefined ? cand.entityRemove : chosen === null && win.deleted) {
+      const eventId = baseEventOf(h, c.entity_id, st.etype) ?? c.entity_id;
+      spec = { kind: "delete", eventId };
+    } else if (cand === undefined && chosen !== null) {
+      // the chosen change is not among the candidates (e.g. compacted away): never guess, never infer a whole delete
+      throw new ConflictCommandError("unknown_candidate", "the version you chose is no longer available; reload the conflict");
+    } else if (cand === undefined) {
+      // a custom value: an ordinary set of the conflict entity
+      spec = { kind: "change", entity_type: st.etype, entity_id: c.entity_id, field_path: c.field_path, operation: "set", payload: { value: win.value } };
+    } else if (cand.mapped !== undefined) {
+      // a projection of a whole-event set, or a changed date seen as a field of its own appointment
+      spec = { kind: "change", entity_type: st.etype, entity_id: c.entity_id, field_path: c.field_path, operation: "set", payload: { value: cand.value } as never };
+    } else if (st.etype === "series") {
+      spec = { kind: "change", entity_type: "series", entity_id: c.entity_id, field_path: c.field_path, operation: "set", payload: { value: cand.value } as never };
+    } else {
+      spec = { kind: "change", entity_type: cand.c.entity_type, entity_id: cand.c.entity_id, field_path: cand.c.field_path, operation: cand.c.operation, payload: cand.c.payload };
+    }
+    if (this.writer !== undefined) return this.writer.resolveWrite(spec);
+    // no writer (bare database): the change record alone
+    if (spec.kind === "delete") {
+      return createLocalChange(this.db, this.selfDeviceId, { entity_id: spec.eventId, entity_type: "event", field_path: "*", operation: "remove", payload: {}, hlc_now: () => Date.now() });
+    }
+    return createLocalChange(this.db, this.selfDeviceId, { entity_id: spec.entity_id, entity_type: spec.entity_type, field_path: spec.field_path, operation: spec.operation, payload: spec.payload, hlc_now: () => Date.now() });
+  }
+
   /** §4 "Skip / decide later": a strict NO-OP (TR-2). Returns nothing. */
   skip(_conflictId: string): void {
     /* intentional no-op — skipping must not write anything */
   }
 
   /**
-   * §6.2 UNDO: another normal change record restoring the prior effective
-   * value, plus status back to "unresolved", in one transaction. History is
-   * append-only — no rows are updated or deleted in `changes`. Withheld
-   * after a propagation proof (P3 / TR-3).
+   * §6.2 UNDO (amended): another normal change record restoring the prior effective value. History is append-only.
+   * The conflict is NOT reopened (a later change that dominates all participants closes a record; reopening would
+   * depend on a local flag), and no propagation window withholds it.
    */
   undo(conflictId: string): ChangeRecord {
     const c = this.loadConflict(conflictId);
@@ -410,42 +465,16 @@ export class ConflictsViewModel {
       throw new ConflictCommandError("not_found", `no conflict ${conflictId}`);
     }
     if (!c.status.startsWith("resolved_")) {
-      throw new ConflictCommandError(
-        "not_unresolved",
-        `cannot undo status ${c.status}`,
-      );
+      throw new ConflictCommandError("not_unresolved", `cannot undo status ${c.status}`);
     }
-    if (this.propagated.has(conflictId)) {
-      throw new ConflictCommandError(
-        "undo_withheld_propagated",
-        "resolution already propagated — make a new edit instead (P3)",
-      );
-    }
-    // Prior effective value = the LOCAL current value at resolution time
-    // (the participant produced by this device / applied locally, §4).
-    const prior = this.effectiveOfParticipant(
-      this.localParticipant(conflictId),
-    );
-
+    // Prior effective value = the LOCAL participant at resolution time (§4).
+    const local = this.localParticipant(conflictId);
+    const prior = this.effectiveOfParticipant(local);
     let record!: ChangeRecord;
-    const tx = this.db.transaction(() => {
-      record = createLocalChange(this.db, this.selfDeviceId, {
-        entity_id: c.entity_id,
-        entity_type: "event",
-        field_path: c.field_path,
-        operation: prior.deleted ? "remove" : "set",
-        payload: prior.deleted ? {} : { value: prior.value },
-        hlc_now: () => Date.now(),
-      });
-      this.db
-        .prepare(
-          `UPDATE conflicts SET status = 'unresolved', resolved_value = NULL,
-           resolved_at_hlc = NULL WHERE conflict_id = ?`,
-        )
-        .run(conflictId);
-    });
-    tx();
-    this.propagated.delete(conflictId);
+    this.db.transaction(() => {
+      this.coverParticipants(conflictId);
+      record = this.writeWinner(c, local, prior);
+    })();
     return record;
   }
 
@@ -456,120 +485,6 @@ export class ConflictsViewModel {
    */
   resolveBulk(decisions: Array<{ conflictId: string; option: ResolutionOption }>): void {
     for (const d of decisions) this.resolve(d.conflictId, d.option);
-  }
-
-  // ------------------------------------------------------------------
-  // §6.3 / §6.4 remote-resolution intake (sync-driven transitions)
-  // ------------------------------------------------------------------
-
-  exportResolution(
-    conflictId: string,
-  ): {
-    entity_id: string;
-    field_path: string;
-    status: ConflictStatus;
-    resolved_value?: unknown;
-    participant_change_ids: string[];
-  } | null {
-    const c = this.loadConflict(conflictId);
-    if (c === undefined || !c.status.startsWith("resolved_")) return null;
-    return {
-      entity_id: c.entity_id,
-      field_path: c.field_path,
-      status: c.status,
-      ...(c.resolved_value !== null
-        ? { resolved_value: parseJson(c.resolved_value as string) }
-        : {}),
-      participant_change_ids: this.participantsOf(conflictId).map(
-        (p) => p.change_id,
-      ),
-    };
-  }
-
-  exportType = "RESOLVED_CONFLICT" as const;
-
-  /**
-   * DC-14 §6.3 RESOLVED-ON-RECEIPT dedup rule. Receiving a resolution NEVER
-   * mutates entity data here (the value travels via CHANGES_BATCH, §6.3).
-   *
-   *   - matching unresolved copy (same conflict entity + participant set):
-     *     mark resolved with the arrived outcome (suppress re-prompting);
-     *   - local copy already resolved: stale arrival is RECORDED but does
-     *     NOT overwrite local status/value (§6.4 v1 first-by-arrival);
-     *   - participants don't match: separate local variant — untouched.
-   */
-  applyRemoteResolution(remote: {
-    entity_id: string;
-    field_path: string;
-    status: ConflictStatus;
-    resolved_value?: unknown;
-    participant_change_ids: string[];
-  }): "resolved_on_receipt" | "recorded_stale" | "no_match" {
-    if (!remote.status.startsWith("resolved_")) {
-      throw new Error("applyRemoteResolution requires a resolved_* status");
-    }
-    const want = [...remote.participant_change_ids].sort().join("\u0000");
-    const rows = this.db
-      .prepare<
-        [string, string],
-        { conflict_id: string; status: ConflictStatus; ids: string | null }
-      >(
-        `SELECT c.conflict_id AS conflict_id, c.status AS status,
-                (SELECT GROUP_CONCAT(change_id, ',') FROM conflict_participants p
-                 WHERE p.conflict_id = c.conflict_id) AS ids
-         FROM conflicts c WHERE c.entity_id = ? AND c.field_path = ?`,
-      )
-      .all(remote.entity_id, remote.field_path);
-    const match = rows.find(
-      (r) =>
-        r.ids !== null &&
-        [...r.ids.split(",")].sort().join("\u0000") === want,
-    );
-    if (match === undefined) return "no_match";
-    if (match.status !== "unresolved") return "recorded_stale";
-    const tx = this.db.transaction(() => {
-      this.db
-        .prepare(
-          `UPDATE conflicts SET status = ?, resolved_value = ?,
-           resolved_at_hlc = ? WHERE conflict_id = ?`,
-        )
-        .run(
-          remote.status,
-          remote.resolved_value !== undefined
-            ? JSON.stringify(remote.resolved_value)
-            : null,
-          Date.now(),
-          match.conflict_id,
-        );
-    });
-    tx();
-    return "resolved_on_receipt";
-  }
-
-  // ------------------------------------------------------------------
-  // §7.1 obsolete closure on parent-entity tombstone
-  // ------------------------------------------------------------------
-
-  /**
-   * Called when entity `entityId` is tombstoned: flips its unresolved
-   * conflicts to the TERMINAL device-local state "obsolete" (never a
-   * resolved_* value — no choice was made). Retained and explainable via
-   * the tombstone reference. Terminal: subsequent resolve() calls refuse.
-   */
-  closeObsoleteOnTombstone(entityId: string, tombstoneRef: string): number {
-    const tx = this.db.transaction(() => {
-      const info = this.db
-        .prepare(
-          `UPDATE conflicts SET status = 'obsolete', resolved_value = ?
-           WHERE entity_id = ? AND status = 'unresolved'`,
-        )
-        .run(
-          JSON.stringify({ closed_obsolete_by_tombstone: tombstoneRef }),
-          entityId,
-        );
-      return info.changes;
-    });
-    return tx() as unknown as number;
   }
 
   // ------------------------------------------------------------------
@@ -672,13 +587,21 @@ export class ConflictsViewModel {
          WHERE s.series_id = ?`,
       )
       .get(entityId);
-    if (ser !== undefined) return ser.title ?? null;
+    if (ser?.title != null) return ser.title;
     const cal = this.db
       .prepare<[string], { title: string }>(
         "SELECT title FROM calendars WHERE calendar_id = ?",
       )
       .get(entityId);
-    return cal?.title ?? null;
+    if (cal !== undefined) return cal.title;
+    // the rows are gone (the appointment or its repeat was deleted here): name it from stored history
+    const h = new Hist(this.db);
+    const base = baseEventOf(h, entityId, "series") ?? entityId;
+    const t = stateOf(h, base, "title");
+    const live = t.cands.filter((x) => !x.entityRemove);
+    const max = live.filter((x) => !live.some((y) => y !== x && y.c.causality_clock[x.c.device_id] !== undefined && (y.c.causality_clock[x.c.device_id] ?? 0) >= x.c.local_seq && y.c.change_id !== x.c.change_id));
+    const top = [...max].sort((a, b) => (a.c.change_id < b.c.change_id ? -1 : 1))[0];
+    return typeof top?.value === "string" ? top.value : null;
   }
 
   private changeHlc(changeId: string): number {

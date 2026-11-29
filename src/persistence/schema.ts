@@ -2,7 +2,7 @@
 // One source of truth for table creation. Encryption-at-rest is applied at
 // connection level (SQLCipher key pragma) by the caller, not here.
 
-export const SCHEMA_VERSION = 13; // v2: TD-001 skipped_seqs; v3: TD-005 quarantine lifecycle (resolved_at_hlc, resolved_reason); v4: TD-006/DC-16 hard_blocks + peer_invalid_tally; v5: TD-005 quarantine_prune_stats (retention-cap bookkeeping); v6: Pkg1 entity_versions (durable per-entity version vectors, compaction-proof snapshots); v7: DC-21 peers.last_endpoint_host/port/seen (non-authoritative last-known endpoints); v8: GATE-2026-09-22 all-day end_date repair (exclusive-ms -> inclusive date, DC-07 'inclusive' semantics restored; no DDL change, data-only); v9: DC-27 revocation_records.revoked_after_seq (DC-05 Appendix A cutoff) + revocation_acks (DC-07 Appendix X.1 persisted ACK store); v10: DC-28 peers.announced_name (the name a peer announced at pairing; display_name becomes the local nickname, "" = none); v11: held_changes (hold counter for the "waiting on a change" notice); v12: LOCAL-ONLY tables delivered_reminders + peer_last_sync (DC-07 C.1-C.3); v13: reminders.at_time + LOCAL-ONLY table reminder_first_seen (DC-07 amendment D)
+export const SCHEMA_VERSION = 14; // v2: TD-001 skipped_seqs; v3: TD-005 quarantine lifecycle (resolved_at_hlc, resolved_reason); v4: TD-006/DC-16 hard_blocks + peer_invalid_tally; v5: TD-005 quarantine_prune_stats (retention-cap bookkeeping); v6: Pkg1 entity_versions (durable per-entity version vectors, compaction-proof snapshots); v7: DC-21 peers.last_endpoint_host/port/seen (non-authoritative last-known endpoints); v8: GATE-2026-09-22 all-day end_date repair (exclusive-ms -> inclusive date, DC-07 'inclusive' semantics restored; no DDL change, data-only); v9: DC-27 revocation_records.revoked_after_seq (DC-05 Appendix A cutoff) + revocation_acks (DC-07 Appendix X.1 persisted ACK store); v10: DC-28 peers.announced_name (the name a peer announced at pairing; display_name becomes the local nickname, "" = none); v11: held_changes (hold counter for the "waiting on a change" notice); v12: LOCAL-ONLY tables delivered_reminders + peer_last_sync (DC-07 C.1-C.3); v13: reminders.at_time + LOCAL-ONLY table reminder_first_seen (DC-07 amendment D); v14: LOCAL-ONLY table local_notices (DC-07 amendment E)
 
 export const DDL = `
 CREATE TABLE calendars (
@@ -283,6 +283,15 @@ CREATE TABLE reminder_first_seen (
     event_id      TEXT NOT NULL,
     first_seen_ms INTEGER NOT NULL,
     ends_at_ms    INTEGER NOT NULL
+);
+
+-- One-time notices for this device only (DC-07 amendment E): a date that became its own appointment because of a
+-- change from another device. Never synced.
+CREATE TABLE local_notices (
+    notice_id  TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    seen       INTEGER NOT NULL DEFAULT 0
 );
 
 -- Last sync outcome per paired device (TD-117), so the device line is right after a restart.

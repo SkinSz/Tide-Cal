@@ -256,7 +256,9 @@ describe("DC-14 TR-2 skip is a no-op", () => {
 });
 
 describe("DC-14 TR-3 undo", () => {
-  test("undo restores prior value AND unresolved status via append-only history", () => {
+  // Amended (batch A1, DC-14 6.2 / P3): undo writes the prior value as an ordinary new change and does NOT reopen
+  // the conflict; there is no propagation window.
+  test("undo restores the prior value via append-only history and does NOT reopen the conflict", () => {
     const id = makeConflict();
     const before = dumpChanges();
     vm.resolve(id, { kind: "keep_theirs", change_id: `${lastIncomingId}` });
@@ -264,7 +266,7 @@ describe("DC-14 TR-3 undo", () => {
 
     const rec = vm.undo(id);
     expect(rec.device_id).toBe(SELF);
-    expect(statusOf(id)).toBe("unresolved");
+    expect(statusOf(id)).not.toBe("unresolved");
     // History is append-only: every pre-existing row byte-identical.
     const after = dumpChanges();
     for (const [cid, row] of Object.entries(before)) {
@@ -273,99 +275,20 @@ describe("DC-14 TR-3 undo", () => {
     expect(Object.keys(after).length).toBe(Object.keys(before).length + 2);
     // Prior effective value restored by the undo record.
     expect(lastChange().payload).toEqual({ value: "local title" });
-    expect(vm.totalUnresolved()).toBe(1);
-  });
-
-  test("undo withheld after propagation proof (P3)", () => {
-    const id = makeConflict();
-    vm.resolve(id, { kind: "keep_mine" });
-    expect(vm.undoAvailable(id)).toBe(true);
-    vm.markPropagated(id);
-    expect(vm.undoAvailable(id)).toBe(false);
-    expect(() => vm.undo(id)).toThrow(/propagated/);
-  });
-});
-
-describe("DC-14 §6.3/§6.4 remote resolutions", () => {
-  test("matching participant set + unresolved copy -> resolved-on-receipt, no data mutation", () => {
-    const id = makeConflict();
-    const before = dumpChanges();
-    const outcome = vm.applyRemoteResolution({
-      entity_id: "e-1",
-      field_path: "title",
-      status: "resolved_keep_incoming",
-      participant_change_ids: [`${SELF}:1`, `${lastIncomingId}`],
-    });
-    expect(outcome).toBe("resolved_on_receipt");
-    expect(statusOf(id)).toBe("resolved_keep_incoming");
-    expect(dumpChanges()).toEqual(before); // receiving NEVER mutates entity data
-  });
-
-  test("stale resolution arriving second is recorded, not applied (§6.4/TR-5)", () => {
-    const id = makeConflict();
-    vm.resolve(id, { kind: "keep_mine" });
-    const snapshotBefore = dumpChanges() ;
-    const outcome = vm.applyRemoteResolution({
-      entity_id: "e-1",
-      field_path: "title",
-      status: "resolved_custom",
-      resolved_value: "their merge",
-      participant_change_ids: [`${SELF}:1`, `${lastIncomingId}`],
-    });
-    expect(outcome).toBe("recorded_stale");
-    expect(statusOf(id)).toBe("resolved_keep_local"); // own resolution stands
-    expect(dumpChanges()).toEqual(snapshotBefore);
-  });
-
-  test("non-matching participants = separate variant, untouched (§6.3 ELSE)", () => {
-    makeConflict();
-    const outcome = vm.applyRemoteResolution({
-      entity_id: "e-1",
-      field_path: "title",
-      status: "resolved_keep_local",
-      participant_change_ids: ["d-x:1"],
-    });
-    expect(outcome).toBe("no_match");
-    expect(vm.totalUnresolved()).toBe(1);
-  });
-
-  test("exportResolution carries the upsert key material", () => {
-    const id = makeConflict();
-    expect(vm.exportResolution(id)).toBeNull(); // still unresolved
-    vm.resolve(id, { kind: "keep_both", value: "v" });
-    const ex = vm.exportResolution(id)!;
-    expect(ex.status).toBe("resolved_custom");
-    expect(ex.participant_change_ids.sort()).toEqual([
-      `${lastIncomingId}`,
-      `${SELF}:1`,
-    ]);
-  });
-});
-
-describe("DC-14 TR-6 obsolete closure", () => {
-  test("tombstoning the entity flips unresolved conflicts to terminal obsolete", () => {
-    const id = makeConflict();
-    const n = vm.closeObsoleteOnTombstone("e-1", "tomb:d-A:42");
-    expect(n).toBe(1);
-    expect(statusOf(id)).toBe("obsolete");
     expect(vm.totalUnresolved()).toBe(0);
-    // Terminal: no further resolution actions.
-    expect(() => vm.resolve(id, { kind: "keep_mine" })).toThrow(
-      /already obsolete/,
-    );
-    // Explainable: tombstone reference retained.
-    const row = db
-      .prepare<[string], { resolved_value: string }>(
-        "SELECT resolved_value FROM conflicts WHERE conflict_id = ?",
-      )
-      .get(id)!;
-    expect(JSON.parse(row.resolved_value)).toEqual({
-      closed_obsolete_by_tombstone: "tomb:d-A:42",
-    });
-    // Never mapped onto a resolved_* value.
-    expect(statusOf(id)).not.toMatch(/^resolved_/);
+  });
+
+  test("undo is available at any time: no propagation window withholds it (amended P3)", () => {
+    const id = makeConflict();
+    vm.resolve(id, { kind: "keep_mine" });
+    expect(() => vm.undo(id)).not.toThrow();
   });
 });
+
+// Removed (batch A1): "DC-14 6.3/6.4 remote resolutions" (resolved-on-receipt, stale resolution recorded,
+// exportResolution) and "TR-6 obsolete closure on tombstone" were tests of the withdrawn conflict-record message
+// and of closeObsoleteOnTombstone. Closure is derived from stored history (DC-14 6.3, DC-03 4.3); it is proven on
+// real devices in tests/a1_conflicts_real.test.ts ([A1-6], [A1-7], [A1-8]).
 
 describe("DC-14 TR-7 bulk = N sequential individuals", () => {
   test("bulk resolves each individually through the identical write path", () => {
