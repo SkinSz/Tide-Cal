@@ -5,6 +5,9 @@ AMENDED v2 by project owner (2026-11-14). See Appendix A; supersedes
         §7.1/§7.3 where they conflict.
 AMENDED v3 by project owner (2026-11-14). See Appendix B; supersedes
         §5.1, §5.3 and §6.1 V2 where they conflict.
+AMENDED by project owner (2026-11-27, via DC-27 §4.16 and §4.17). See
+        §2.2, §2.5 (identity files) and Appendix A.2 (combining rule
+        for revocation cutoffs).
 Depends on: Architecture Spec v0.3 §15–§20, §25, §29, §30, §31; DC-01 §7;
             DC-02 §4
 Unblocks: sync protocol implementation, network/transport layer,
@@ -65,6 +68,10 @@ algorithms, or identity rotation mechanics (see §11).
        (Spec [11], DC-01 §7).
      - Stable forever for the life of the installation; regenerated only
        when a new keypair is generated (backup restore — Spec §25).
+       Amendment 2026-11-27 (owner-approved design A2): a new keypair
+       is generated when the device is started fresh (DC-27 §4.16);
+       restoring a device from a backup is not supported in v1, and
+       the supported recovery is Start fresh.
 
 2.3  Key storage policy
 
@@ -88,6 +95,52 @@ algorithms, or identity rotation mechanics (see §11).
      name, MAC address, mDNS instance name. Network addresses appear
      ONLY in ephemeral connectivity hints (§5.2) marked UNTRUSTED, never
      in persisted identity or trust data.
+
+2.5  Identity files (Amendment 2026-11-27, owner-approved design A2;
+     see DC-27 §4.16)
+
+     a) The key file is replaced only by writing a temporary file
+        (owner-only permissions), fsync, rename, then fsync of the
+        directory (directory fsync is skipped on Windows, where it is
+        not available).
+     b) Start fresh (DC-27 §4.16) switches identity through a journal
+        file: it names the old and new device id, the new key seed,
+        the saved-copy folder name and the exact list of files to move
+        (database, its -wal and -shm files, the legacy device-id
+        marker, the key file, the high-water file). At the next start,
+        before the identity is loaded and before the database opens,
+        the journal is rolled forward by idempotent steps: move the
+        listed files into the saved folder (bounded retries on busy
+        files, then fail loudly), write the new key as in a), remove
+        the restore-warning marker, and remove the journal last. The
+        journal is valid only if the device id derived from its new
+        seed equals its new id and the key file present is the old or
+        the new key; otherwise the start fails loudly with "identity
+        switch journal does not match this installation" and nothing
+        is moved. Files are only moved, never deleted.
+     c) The database table `identity` (DC-07 §4.11) holds the device id
+        and public key of this installation. It is bound at first
+        start (on an existing installation, to the key loaded at that
+        moment) and after Start fresh. At every later start, checked in
+        the service start-up only (never in the database layer): if
+        the row matches the key, nothing happens; if it differs and NO
+        trusted peer exists, the row is re-bound to the new key, logged
+        and the user is told once, and the device continues with
+        editing on; if it differs and trusted peers exist, sync does
+        not start, the calendar is read-only and status
+        "identity mismatch" is shown, with Start fresh as the only
+        action. A restored copy of the same installation carries the
+        same row and matches the key: no mismatch (the restore is
+        found by the rule in DC-08 Appendix E).
+     d) The high-water file holds only the highest own sequence number
+        as plain decimal text, written after each local commit (temp
+        file plus rename). Unreadable, empty, truncated or
+        non-numeric counts as absent (0): never a mismatch and never a
+        lock-out. It is used by the allocator (DC-07 amendment F.3)
+        and by a start-up check that raises the restore warning when
+        the file is ahead of the database. On an existing installation
+        an absent file is created at first start from the database,
+        with no warning that start.
 
 ==================================================
 3. TRUST STORE
@@ -491,6 +544,18 @@ A.2  §7.3: a change record produced by a known-revoked device is
      including history relayed later) and rejected when seq >
      revoked_after_seq. With several revocations of the same device, the
      HIGHEST cutoff held applies.
+     Amendment 2026-11-27 (owner-approved design A2): the last sentence is
+     replaced by the following. For each revoked device id, the effective
+     cutoff is computed from all VALID records held for that id. A record
+     whose `revoked_after_seq` is Number.MAX_SAFE_INTEGER is a
+     RETIRED-IDENTITY record ("no history is clamped"). If every valid
+     record for the id is a retired-identity record, the cutoff is
+     Number.MAX_SAFE_INTEGER. Otherwise the cutoff is the HIGHEST of the
+     finite `revoked_after_seq` values (a record without the field
+     contributes 0) and retired-identity records are ignored. A
+     retired-identity record can therefore never lift a cutoff that a
+     real revocation set. Implementation: `revokedCutoffs`
+     (revocation_store.ts). See DC-27 §4.17.
 A.3  Rationale and test requirements: DC-27 §4.14, TR-8, TR-12. Older
      builds' handling of the new signed field is an implementation-time
      verification item (DC-27 V11).

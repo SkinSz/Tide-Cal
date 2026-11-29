@@ -177,6 +177,10 @@ future extensions where relevant.
     Notifications are best-effort (a headless system may have no
     notification service); the notice file is the guaranteed channel.
     Both mechanisms contain NO telemetry and make NO network calls.
+  - Amendment 2026-11-27 (owner-approved design A2): the in-app "Start
+    fresh" action (DC-27 §4.16) never removes the saved copy
+    ("previous-<date>-<time>" in the data folder), and neither does a
+    plain uninstall; see DC-27 §4.16 c.
   - OPTIONAL "REMOVE EVERYTHING" (owner requirement, binding): the
     uninstaller offers an explicit opt-in action labeled
     "Remove everything" that deletes ALL user data in addition to the

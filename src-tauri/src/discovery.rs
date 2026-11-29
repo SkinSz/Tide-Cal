@@ -53,6 +53,15 @@ pub fn validate_host_label(host: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A2 (design 2.5, M2/n2): which previous announcement must be withdrawn before `new_fullname` is registered.
+/// Some(old) only when something else is registered; the same name is updated in place.
+pub fn stale_fullname(registered: Option<&str>, new_fullname: &str) -> Option<String> {
+    match registered {
+        Some(old) if old != new_fullname => Some(old.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "mdns")]
 mod real {
     use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -117,6 +126,11 @@ mod real {
             // time (and tracks changes, DC-21 §5.2).
             .enable_addr_auto();
             let fullname = service_info.get_fullname().to_string();
+            // A2 (M2/n2): a NEW instance name (a new identity after Start fresh) must withdraw the old
+            // announcement FIRST; otherwise it would stay on the network. The same name just updates.
+            if let Some(old) = super::stale_fullname(self.registered_fullname.lock().unwrap().as_deref(), &fullname) {
+                self.daemon.unregister(&old).map_err(|e| format!("unregister old name: {e}"))?;
+            }
             self.daemon
                 .register(service_info)
                 .map_err(|e| format!("register: {e}"))?;
@@ -266,6 +280,16 @@ mod tests {
             // Fallback path still validates the contract constant exists.
             assert!(super::fallback::TideMdnsUnavailable::reason().contains("disabled"));
         }
+    }
+
+    /// A2 (M2/n2): a new instance name withdraws the old announcement first; the same name does not.
+    #[test]
+    fn a2_new_instance_name_withdraws_the_old_announcement() {
+        let old = "aaaa-1111._tide-sync._tcp.local.";
+        let new = "bbbb-2222._tide-sync._tcp.local.";
+        assert_eq!(super::stale_fullname(Some(old), new).as_deref(), Some(old));
+        assert_eq!(super::stale_fullname(Some(new), new), None, "same name: updated in place");
+        assert_eq!(super::stale_fullname(None, new), None, "first registration: nothing to withdraw");
     }
 
     #[test]

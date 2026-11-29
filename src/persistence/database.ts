@@ -28,6 +28,9 @@ export interface OpenOptions {
 export function openDatabase(opts: OpenOptions): Database.Database {
   const db = new Database(opts.path);
   db.pragma("journal_mode = WAL");
+  // A2 (design 2.7 c): a committed change must survive a power cut, or the restore rule (a peer remembers more of
+  // our changes than we hold) could fire on an honest device. FULL = one WAL fsync per commit.
+  db.pragma("synchronous = FULL");
   db.pragma("foreign_keys = ON");
   // NOTE (encryption-at-rest, DC-07 owner decision): SQLCipher requires a
   // custom better-sqlite3 build. Dev phase runs plaintext; production build
@@ -527,6 +530,41 @@ export interface LocalChangeInput {
 }
 
 /**
+ * A2 (design 1.2, 2.7 b): process-level hooks on the local-write path, attached to one open database by the service
+ * start-up. Without hooks (every test and tool that builds an EventCore directly) nothing changes.
+ */
+export interface LocalWriteHooks {
+  /** A refusal sentence while editing is off (restore warning, identity mismatch); null when editing is allowed. */
+  editRefusal?: () => string | null;
+  /** The high-water number kept outside the database; the allocator never goes below it. */
+  seqFloor?: () => number;
+  /**
+   * Called after every own change. `committed` is false inside a larger transaction (the number may still roll
+   * back): the caller settles it after that transaction ended (see RestoreState.settleHighWater).
+   */
+  afterCommit?: (seq: number, committed: boolean) => void;
+}
+const localWriteHooks = new WeakMap<Database.Database, LocalWriteHooks>();
+export function setLocalWriteHooks(db: Database.Database, hooks: LocalWriteHooks | undefined): void {
+  if (hooks === undefined) localWriteHooks.delete(db);
+  else localWriteHooks.set(db, hooks);
+}
+
+/** The error every local write path gets while editing is off. */
+export class EditingOffError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EditingOffError";
+  }
+}
+
+/** Refuse with the plain sentence while editing is off. For write paths that may legitimately write nothing (no-ops). */
+export function assertEditingAllowed(db: Database.Database): void {
+  const refusal = localWriteHooks.get(db)?.editRefusal?.() ?? null;
+  if (refusal !== null) throw new EditingOffError(refusal);
+}
+
+/**
  * T1: persist a locally created change atomically with the device_clock
  * advance. Entity-row mutation runs inside the same transaction via
  * `mutate` so a crash can never strand one without the other (DC-07 §7 T1).
@@ -537,6 +575,8 @@ export function createLocalChange(
   input: LocalChangeInput,
   mutate?: (db: Database.Database, record: ChangeRecord) => void,
 ): ChangeRecord {
+  assertEditingAllowed(db);
+  const hooks = localWriteHooks.get(db);
   const insertChange = db.prepare(`
     INSERT INTO changes (change_id, device_id, local_seq, entity_id,
       entity_type, field_path, operation, payload, hlc_timestamp,
@@ -559,7 +599,7 @@ export function createLocalChange(
     // could drift if rows exist above it. Take the max of both.
     const storedClock = getDeviceClock(db);
     const nextSeq =
-      Math.max(storedClock[selfDeviceId] ?? 0, getNextLocalSeq(db, selfDeviceId)) + 1;
+      Math.max(storedClock[selfDeviceId] ?? 0, getNextLocalSeq(db, selfDeviceId), hooks?.seqFloor?.() ?? 0) + 1;
     const clock: VectorClock = { ...storedClock, [selfDeviceId]: nextSeq };
 
     record = {
@@ -583,6 +623,12 @@ export function createLocalChange(
     upsertClock.run({ d: selfDeviceId, s: nextSeq });
   });
   tx();
+  // The high-water file follows a COMMITTED change only: inside a larger transaction the number may still roll back.
+  try {
+    hooks?.afterCommit?.(record.local_seq, !db.inTransaction);
+  } catch {
+    /* the high-water file is a safeguard; its failure never fails an edit */
+  }
 
   return record;
 }

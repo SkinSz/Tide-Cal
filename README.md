@@ -87,6 +87,11 @@ The Linux client is currently the most mature and is approaching release readine
 
 Tide as a whole is still under active development and should not yet be considered production-ready.
 
+## Known limitations (v1)
+
+* **Restoring a device from a backup is not supported.** If a device is restored from a backup or a copy of its disk or data folder, use "Start fresh" in Devices & sync: the device gets a new identity and gets your calendar back from your other paired devices. Tide tries to notice a restore and shows a warning, but detection is best-effort and some cases cannot be noticed.
+* **Unpairing removes only the direct pairing link.** To remove a device completely, unpair it on every one of your devices.
+
 ## Current Release Features
 
 * Month, week, and day views

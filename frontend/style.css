@@ -791,3 +791,12 @@ input[type="time"]::-webkit-time-picker-indicator { display: none; }
   border-bottom: 1px solid var(--danger);
 }
 .service-notice[hidden] { display: none; }
+
+/* A2: restore warning banner and editing-off state (frontend/restore_warning.ts, editing_state.ts) */
+.restore-banner { padding: 10px 16px; border-bottom: 1px solid var(--border, #888); background: var(--warn-bg, #5a3b00); color: var(--warn-fg, #fff); }
+.restore-banner p { margin: 2px 0; }
+.restore-banner .restore-actions { margin-top: 6px; display: flex; gap: 8px; }
+.restore-explanation { margin-top: 6px; }
+body.editing-off .chip { cursor: default; }
+.start-fresh-panel { margin-top: 8px; padding: 8px; border: 1px solid var(--border, #888); }
+.start-fresh-panel ul { margin: 6px 0 6px 18px; padding: 0; }

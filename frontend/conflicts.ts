@@ -17,6 +17,7 @@
 // describeConflict, describeCandidateSide, ...) implement DC-14 Appendix A
 // (readable conflict presentation) and are exported for headless vitest
 // coverage (tests/dc14_readable_conflicts.test.ts).
+import { EDITING_OFF_LINE, isEditingOff } from "./editing_state.ts";
 import type {
   CandidateView,
   ConflictDetailView,
@@ -1114,6 +1115,10 @@ async function actResolve(
   detail: ConflictDetailView,
   c: CandidateView,
 ): Promise<void> {
+  if (isEditingOff()) {
+    showError(EDITING_OFF_LINE); // A2: a decision writes a change; not while editing is off
+    return;
+  }
   try {
     await store().resolve(detail.conflict_id, resolutionOptionFor(detail, c));
   } catch (err) {

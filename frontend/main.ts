@@ -3,7 +3,9 @@ import { getViewMode, isDragging, navigate, render, setViewMode } from "./calend
 import { initDialog } from "./dialog.ts";
 import { initConflicts } from "./conflicts.ts";
 import { initDataRefresh } from "./data_refresh.ts";
-import { initDevices } from "./devices.ts";
+import { initDevices, openDevicesDialog, syncOp } from "./devices.ts";
+import { initRestoreWarning, type RestoreView } from "./restore_warning.ts";
+import { initSameDeviceQuestions } from "./same_device_question.ts";
 import { initSyncErrors } from "./sync_errors.ts";
 import { initMenu } from "./menu.ts";
 import { initPairedDevices } from "./paired_devices.ts";
@@ -164,5 +166,11 @@ initMenu();
 initSyncErrors();
 initPairedDevices();
 initSyncStatus();
+// A2: restore warning banner + editing off (read at start, re-read on the shell's notice).
+initRestoreWarning({
+  fetchInfo: () => syncOp<RestoreView>("device_info"),
+  openStartFresh: openDevicesDialog,
+});
+initSameDeviceQuestions((op, args) => syncOp(op, args));
 if (getViewMode() === "week") setMode("week");
 else setMode("month");

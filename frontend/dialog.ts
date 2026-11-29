@@ -5,6 +5,7 @@
 // people think about appointments (day → duration) instead of two raw
 // datetime ranges. Internally everything still maps to startMs/endMs so the
 // domain core / DC-07 payload shapes are untouched.
+import { isEditingOff } from "./editing_state.ts";
 import {
   createEvent,
   deleteEvent,
@@ -537,6 +538,7 @@ function closeTimeMenus(): void {
 }
 
 function openFor(date: Date, existing?: CalendarEvent): void {
+  if (isEditingOff()) return; // A2: the calendar is read-only until Start fresh (restore_warning.ts shows why)
   const d = new Date(date);
   // Owner bug report 2026-10-12: dblclick on an hour band pre-seeds the
   // dialog with that band's start — but openFor unconditionally reset to

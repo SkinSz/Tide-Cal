@@ -3,6 +3,9 @@
 Status: APPROVED by project owner (2026-08-25)
 AMENDED (schema additions) by project owner (2026-11-14). See Appendix
         X (DC-27 P5, DC-28 P9).
+AMENDED by project owner (2026-11-27, via DC-27 §4.16). See the last
+        amendment note (no table change; identity table in use;
+        synchronous = FULL; allocator).
 
 OWNER DECISION (2026-08-25), resolves the §12 encryption-at-rest open item:
 The calendar database MUST be encrypted at rest using SQLCipher-style
@@ -738,3 +741,22 @@ D.4 Fresh DDL (schema.ts), migration 12 -> 13, and idempotent repair at the curr
     (project convention) for BOTH D.1 and D.3. No data rewriting. The migration inserts NO rows into
     reminder_first_seen: reminders that exist before the upgrade have no note and count as seen long
     ago (DC-22 C.6), so none of them is silenced by the upgrade.
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A2) — NO TABLE CHANGE
+==================================================
+
+F.1 No table change. The `identity` table (§4.11) is now written: it is
+    bound at first start (on existing installations, to the key loaded at
+    that moment) and after Start fresh (DC-27 §4.16 e).
+F.2 `PRAGMA synchronous = FULL` is set on every connection that writes,
+    directly after `journal_mode = WAL`, so a committed change survives a
+    power cut.
+F.3 Allocator: the next own local_seq = max(MAX own local_seq,
+    device_clock[self], high-water number) + 1, where the high-water
+    number is the local file described in DC-27 §4.16 f. If that file is
+    ahead of the database, own rows can have a gap; this is safe only
+    because sync is paused first (the same start-up check raises the
+    warning before any session).
+F.4 T1 (CREATE LOCAL CHANGE) refuses while the restore warning is active
+    ("Editing is off until you Start fresh.").

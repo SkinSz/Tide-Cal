@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: true ? "0.1.1" : "unknown",
-    commit: true ? "35c678d073169c59ed0e3853e70dd172ccac9340" : "unknown",
+    commit: true ? "b03f4a80e9e7745fd8bf4db99abd1ac4c3276001" : "unknown",
     dirty: true ? true : false,
-    label: true ? "35c678d07316-dirty" : "unknown"
+    label: true ? "b03f4a80e9e7-dirty" : "unknown"
   };
 }
 
@@ -455,8 +455,8 @@ function deviceNameViews(rows, selfDeviceId) {
 var DEFAULT_ALL_DAY_REMINDER_TIME = "20:00";
 var FIRST_SEEN_MARGIN_MS = 3e4;
 function rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs, firstSeen) {
-  const lateKey = (key, fireAt) => {
-    const seen = firstSeen?.get(key);
+  const lateKey = (key2, fireAt) => {
+    const seen = firstSeen?.get(key2);
     return seen !== void 0 && seen - fireAt > FIRST_SEEN_MARGIN_MS;
   };
   const out = [];
@@ -558,9 +558,9 @@ function parseRule(rule) {
   for (const part of parts) {
     const eq = part.indexOf("=");
     if (eq < 0) continue;
-    const key = part.slice(0, eq).toUpperCase();
+    const key2 = part.slice(0, eq).toUpperCase();
     const value = part.slice(eq + 1).trim();
-    switch (key) {
+    switch (key2) {
       case "FREQ": {
         const f = value.toUpperCase();
         if (f === "DAILY" || f === "WEEKLY" || f === "MONTHLY" || f === "YEARLY") freq = f;
@@ -937,11 +937,11 @@ function applyWithFirstSeen(db, record, apply) {
     eventAfter = affectedEvent(db, record) ?? eventBefore;
     candidates = [];
     if (eventAfter !== null) {
-      for (const [key, f] of scheduledTimes(db, eventAfter, nowMs)) {
+      for (const [key2, f] of scheduledTimes(db, eventAfter, nowMs)) {
         if (nowMs - f.fire_at_ms <= FIRST_SEEN_MARGIN_MS) continue;
         const end = f.event_end_ms;
         if (end === void 0 || end <= nowMs) continue;
-        candidates.push([key, f]);
+        candidates.push([key2, f]);
       }
     }
     if (candidates.length === 0) {
@@ -955,9 +955,9 @@ function applyWithFirstSeen(db, record, apply) {
     const insert = db.prepare(
       "INSERT OR IGNORE INTO reminder_first_seen (schedule_key, event_id, first_seen_ms, ends_at_ms) VALUES (?,?,?,?)"
     );
-    for (const [key, f] of candidates) {
-      if (before.has(key)) continue;
-      insert.run(key, eventAfter, nowMs, f.event_end_ms);
+    for (const [key2, f] of candidates) {
+      if (before.has(key2)) continue;
+      insert.run(key2, eventAfter, nowMs, f.event_end_ms);
     }
     return result;
   } catch (err2) {
@@ -2257,12 +2257,12 @@ function validateRevocationRecord(r) {
   if (rec.v !== 1) {
     throw new RevocationError("bad_version", `unsupported version ${String(rec.v)}`);
   }
-  for (const key of [
+  for (const key2 of [
     "revoked_device_id",
     "revoked_by_device_id"
   ]) {
-    if (!isNonEmptyString(rec[key])) {
-      throw new RevocationError("missing_field", `invalid ${key}`);
+    if (!isNonEmptyString(rec[key2])) {
+      throw new RevocationError("missing_field", `invalid ${key2}`);
     }
   }
   if (typeof rec.revoked_at_hlc !== "number" || !Number.isInteger(rec.revoked_at_hlc) || rec.revoked_at_hlc < 0) {
@@ -2389,13 +2389,17 @@ function rowToSigned(row) {
     return void 0;
   }
 }
+var RETIRED_CUTOFF = Number.MAX_SAFE_INTEGER;
 function revokedCutoffs(db) {
   const rows = db.prepare(
-    `SELECT revoked_device_id AS d, MAX(COALESCE(revoked_after_seq, 0)) AS c
+    `SELECT revoked_device_id AS d,
+              COUNT(*) AS total,
+              SUM(CASE WHEN revoked_after_seq >= ${RETIRED_CUTOFF} THEN 1 ELSE 0 END) AS retired,
+              MAX(CASE WHEN revoked_after_seq >= ${RETIRED_CUTOFF} THEN 0 ELSE COALESCE(revoked_after_seq, 0) END) AS finite
        FROM revocation_records WHERE verification_state = 'valid'
        GROUP BY revoked_device_id`
   ).all();
-  return new Map(rows.map((r) => [r.d, r.c]));
+  return new Map(rows.map((r) => [r.d, r.retired === r.total ? RETIRED_CUTOFF : r.finite]));
 }
 function isKnownRevoked(db, deviceId) {
   const row = db.prepare(
@@ -2580,7 +2584,7 @@ async function unpairLocal(db, opts) {
   const cutoffOf = db.prepare(
     "SELECT applied_through FROM applied_upto WHERE producer_device_id = ?"
   );
-  const readCutoff = () => cutoffOf.get(opts.deviceId)?.applied_through ?? 0;
+  const readCutoff = () => opts.retired === true ? RETIRED_CUTOFF : cutoffOf.get(opts.deviceId)?.applied_through ?? 0;
   if (opts.deviceId === opts.selfDeviceId) {
     throw new UnpairError("ERR_NOT_PAIRED", "this device cannot unpair itself");
   }
@@ -2695,14 +2699,14 @@ function validateChangeRecord(r) {
     throw new ChangeRecordError("missing_field", "record is not an object");
   }
   const rec = r;
-  for (const key of [
+  for (const key2 of [
     "change_id",
     "device_id",
     "entity_id",
     "field_path"
   ]) {
-    if (typeof rec[key] !== "string" || rec[key].length === 0) {
-      throw new ChangeRecordError("missing_field", `invalid ${key}`);
+    if (typeof rec[key2] !== "string" || rec[key2].length === 0) {
+      throw new ChangeRecordError("missing_field", `invalid ${key2}`);
     }
   }
   if (typeof rec.local_seq !== "number" || !Number.isInteger(rec.local_seq) || rec.local_seq <= 0) {
@@ -2914,6 +2918,7 @@ function neededRanges(k, advertised, selfDeviceId) {
 function openDatabase(opts) {
   const db = new Database(opts.path);
   db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = FULL");
   db.pragma("foreign_keys = ON");
   initializeSchema(db);
   return db;
@@ -3208,7 +3213,24 @@ function mergeClocks(a, b) {
   }
   return out;
 }
+var localWriteHooks = /* @__PURE__ */ new WeakMap();
+function setLocalWriteHooks(db, hooks) {
+  if (hooks === void 0) localWriteHooks.delete(db);
+  else localWriteHooks.set(db, hooks);
+}
+var EditingOffError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "EditingOffError";
+  }
+};
+function assertEditingAllowed(db) {
+  const refusal = localWriteHooks.get(db)?.editRefusal?.() ?? null;
+  if (refusal !== null) throw new EditingOffError(refusal);
+}
 function createLocalChange(db, selfDeviceId, input, mutate) {
+  assertEditingAllowed(db);
+  const hooks = localWriteHooks.get(db);
   const insertChange = db.prepare(`
     INSERT INTO changes (change_id, device_id, local_seq, entity_id,
       entity_type, field_path, operation, payload, hlc_timestamp,
@@ -3223,7 +3245,7 @@ function createLocalChange(db, selfDeviceId, input, mutate) {
   let record;
   const tx = db.transaction(() => {
     const storedClock = getDeviceClock(db);
-    const nextSeq = Math.max(storedClock[selfDeviceId] ?? 0, getNextLocalSeq(db, selfDeviceId)) + 1;
+    const nextSeq = Math.max(storedClock[selfDeviceId] ?? 0, getNextLocalSeq(db, selfDeviceId), hooks?.seqFloor?.() ?? 0) + 1;
     const clock = { ...storedClock, [selfDeviceId]: nextSeq };
     record = {
       change_id: changeId(selfDeviceId, nextSeq),
@@ -3244,6 +3266,10 @@ function createLocalChange(db, selfDeviceId, input, mutate) {
     upsertClock.run({ d: selfDeviceId, s: nextSeq });
   });
   tx();
+  try {
+    hooks?.afterCommit?.(record.local_seq, !db.inTransaction);
+  } catch {
+  }
   return record;
 }
 function serializeChange(r) {
@@ -4094,17 +4120,17 @@ function validateRRule(rule, op) {
         `${op}: recurrence_rule segment "${seg}" is not KEY=VALUE \u2014 the rule must be a semicolon-separated RFC 5545 RRULE`
       );
     }
-    const key = seg.slice(0, eq).trim().toUpperCase();
+    const key2 = seg.slice(0, eq).trim().toUpperCase();
     const value = seg.slice(eq + 1).trim();
-    if (!RRULE_KEYS.has(key)) {
+    if (!RRULE_KEYS.has(key2)) {
       throw new Error(
-        `${op}: recurrence_rule key "${key}" is not supported \u2014 allowed: FREQ, INTERVAL, BYDAY, COUNT, UNTIL`
+        `${op}: recurrence_rule key "${key2}" is not supported \u2014 allowed: FREQ, INTERVAL, BYDAY, COUNT, UNTIL`
       );
     }
     if (value.length === 0) {
-      throw new Error(`${op}: recurrence_rule key "${key}" has an empty value`);
+      throw new Error(`${op}: recurrence_rule key "${key2}" has an empty value`);
     }
-    switch (key) {
+    switch (key2) {
       case "FREQ": {
         const f = value.toUpperCase();
         if (!RRULE_FREQS.has(f)) {
@@ -4211,11 +4237,23 @@ var EventCore = class {
   hlcNow() {
     return this.hlc.now();
   }
-  constructor(dbPath, deviceId) {
+  constructor(dbPath, deviceId, opts = {}) {
     this.dbPath = dbPath;
     this.db = openDatabase({ path: dbPath });
     this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath);
-    this.ensureDefaultCalendar();
+    if (opts.silentDefaultCalendar === true) this.ensureDefaultCalendarSilently();
+    else this.ensureDefaultCalendar();
+  }
+  /**
+   * A2 (Start fresh): the first start of a NEW identity writes no change at all (its calendar must hold exactly what
+   * the other devices send back, none under the new id). The default calendar row, which events reference, is created
+   * without a change record and with hlc 0, so the calendar change that arrives from the other devices wins.
+   */
+  ensureDefaultCalendarSilently() {
+    this.db.prepare(
+      `INSERT INTO calendars (calendar_id, title, color, created_hlc, updated_hlc)
+         VALUES (?, 'My Calendar', NULL, 0, 0) ON CONFLICT(calendar_id) DO NOTHING`
+    ).run(DEFAULT_CALENDAR_ID);
   }
   get selfDeviceId() {
     return this.deviceId;
@@ -4290,6 +4328,7 @@ var EventCore = class {
   }
   /** Remove ALL of the event's reminders (member_remove each). Idempotent. */
   clearReminder(eventId) {
+    assertEditingAllowed(this.db);
     for (const memberId of this.reminderMemberIds(eventId)) this.removeReminderMember(eventId, memberId);
   }
   removeReminderMember(eventId, memberId) {
@@ -6157,10 +6196,10 @@ function eddsa(Point2, cHash, eddsaOpts = {}) {
   function modN_LE(hash2) {
     return Fn.create(bytesToNumberLE2(hash2));
   }
-  function getPrivateScalar(key) {
+  function getPrivateScalar(key2) {
     const len = lengths.secretKey;
-    abytes3(key, lengths.secretKey, "secretKey");
-    const hashed = abytes3(hash(key), 2 * len, "hashedSecretKey");
+    abytes3(key2, lengths.secretKey, "secretKey");
+    const hashed = abytes3(hash(key2), 2 * len, "hashedSecretKey");
     const head = adjustScalarBytes2(hashed.slice(0, len));
     const prefix = hashed.slice(len, 2 * len);
     const scalar = modN_LE(head);
@@ -6237,12 +6276,12 @@ function eddsa(Point2, cHash, eddsaOpts = {}) {
     seed = seed === void 0 ? randomBytes6(lengths.seed) : seed;
     return abytes3(seed, lengths.seed, "seed");
   }
-  function isValidSecretKey(key) {
-    return isBytes3(key) && key.length === lengths.secretKey;
+  function isValidSecretKey(key2) {
+    return isBytes3(key2) && key2.length === lengths.secretKey;
   }
-  function isValidPublicKey(key, zip215) {
+  function isValidPublicKey(key2, zip215) {
     try {
-      return !!Point2.fromBytes(key, zip215 === void 0 ? verifyOpts.zip215 : zip215);
+      return !!Point2.fromBytes(key2, zip215 === void 0 ? verifyOpts.zip215 : zip215);
     } catch (error) {
       return false;
     }
@@ -7921,15 +7960,15 @@ function offerSessionKey(localDeviceId, remoteDeviceId, direction) {
 }
 var OfferDedup = class {
   offered = /* @__PURE__ */ new Set();
-  shouldOffer(key, trigger) {
+  shouldOffer(key2, trigger) {
     if (trigger === "USER_INITIATED") return true;
-    return !this.offered.has(key);
+    return !this.offered.has(key2);
   }
-  markOffered(key) {
-    this.offered.add(key);
+  markOffered(key2) {
+    this.offered.add(key2);
   }
-  hasOffered(key) {
-    return this.offered.has(key);
+  hasOffered(key2) {
+    return this.offered.has(key2);
   }
   /** Session end clears dedup state (§3.5); next session re-evaluates. */
   reset() {
@@ -7977,6 +8016,14 @@ var PeerClosedBeforeHelloError = class extends Error {
     super("protocol violation: expected HELLO, got closed");
     this.name = "PeerClosedBeforeHelloError";
   }
+};
+var RestoreSuspectedError = class extends Error {
+  constructor(suspicion) {
+    super("restore suspected: the peer remembers more of our changes than we hold");
+    this.suspicion = suspicion;
+    this.name = "RestoreSuspectedError";
+  }
+  suspicion;
 };
 var helloClockAnomalyCount = 0;
 var HELD_SESSIONS_BEFORE_NOTICE = 3;
@@ -8166,6 +8213,7 @@ function createSyncEngine(deps) {
       "HELLO"
     );
     assertServableUpto(peerHello.servable_upto);
+    checkRestoreRule(peerHello);
     advancePeerKnowledge(peerHello.device_clock);
     const peerKey = deps.peerDeviceId ?? derivePeerKey(peerHello.device_clock);
     triggers.resetStreak(peerKey);
@@ -8239,9 +8287,9 @@ function createSyncEngine(deps) {
       if (gapRounds === 0) triggers.resetStreak(peerKey);
     }
     if (deps.snapshots === true && gapRounds > 0 && triggers.shouldOfferTriggerA(peerKey)) {
-      const key = offerSessionKey(deps.selfDeviceId, peerKey, "OUTGOING");
-      if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
-        sessionDedup.markOffered(key);
+      const key2 = offerSessionKey(deps.selfDeviceId, peerKey, "OUTGOING");
+      if (sessionDedup.shouldOffer(key2, "GAP_ROUNDS")) {
+        sessionDedup.markOffered(key2);
         await emitFullStateOffer(transport, stats, false, "GAP_ROUNDS");
         await driveFullStateOffer(nextMessage(transport), transport, stats, true);
       }
@@ -8475,6 +8523,21 @@ function createSyncEngine(deps) {
     }
     return false;
   }
+  function checkRestoreRule(peerHello) {
+    if (deps.onRestoreSuspected === void 0) return;
+    const entry = (v) => {
+      if (typeof v !== "object" || v === null) return 0;
+      const n = v[deps.selfDeviceId];
+      return typeof n === "number" && Number.isFinite(n) ? n : 0;
+    };
+    const peerClaim = Math.max(entry(peerHello.device_clock), entry(peerHello.servable_upto));
+    if (peerClaim === 0) return;
+    const ownMax = deps.db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?").get(deps.selfDeviceId).m;
+    if (peerClaim <= ownMax) return;
+    const suspicion = { peerId: deps.peerDeviceId ?? null, peerClaim, ownMax };
+    deps.onRestoreSuspected(suspicion);
+    throw new RestoreSuspectedError(suspicion);
+  }
   function assertServableUpto(v) {
     if (typeof v !== "object" || v === null || Array.isArray(v)) {
       throw new Error("protocol violation: HELLO without servable_upto");
@@ -8685,9 +8748,9 @@ function createSyncEngine(deps) {
       return;
     }
     if (offer.reason === "GAP_ROUNDS") {
-      const key = offerSessionKey(deps.selfDeviceId, offer.sender_device_id ?? "", "OUTGOING");
-      if (sessionDedup.shouldOffer(key, "GAP_ROUNDS")) {
-        sessionDedup.markOffered(key);
+      const key2 = offerSessionKey(deps.selfDeviceId, offer.sender_device_id ?? "", "OUTGOING");
+      if (sessionDedup.shouldOffer(key2, "GAP_ROUNDS")) {
+        sessionDedup.markOffered(key2);
         await emitFullStateOffer(transport, stats);
         await driveFullStateOffer(getNext, transport, stats);
         return;
@@ -10305,12 +10368,12 @@ function planImport(parsed, existing) {
   for (const e of parsed.events) {
     if (e.recurrenceId === null) continue;
     if (e.duplicate) continue;
-    const key = `${e.uid}|${e.recurrenceId}`;
-    if (seenOverrides.has(key)) {
+    const key2 = `${e.uid}|${e.recurrenceId}`;
+    if (seenOverrides.has(key2)) {
       notices.push(`duplicate override for UID "${e.uid}" RECURRENCE-ID ${e.recurrenceId} \u2014 occurrence after the first skipped`);
       continue;
     }
-    seenOverrides.add(key);
+    seenOverrides.add(key2);
     const base = e.uid ? plannedSeries.get(e.uid) : void 0;
     const basePlanned = base !== void 0 || existing.liveIds.has(e.uid);
     if (!basePlanned) {
@@ -10679,8 +10742,8 @@ function decodeIdentityFields(parsed, allowed) {
     throw new PairingError("BAD_VERSION", "v");
   }
   const allow = new Set(allowed);
-  for (const key of Object.keys(parsed)) {
-    if (!allow.has(key)) throw new PairingError("EXTRA_FIELD", key);
+  for (const key2 of Object.keys(parsed)) {
+    if (!allow.has(key2)) throw new PairingError("EXTRA_FIELD", key2);
   }
   for (const required of ["device_id", "public_key", "nonce"]) {
     if (!(required in parsed)) throw new PairingError("MISSING_FIELD", required);
@@ -10712,8 +10775,8 @@ function decodePairingCode(raw) {
   }
   if (!("connect" in p)) throw new PairingError("MISSING_FIELD", "connect");
   if (!isPlainObject(p.connect)) throw new PairingError("BAD_TYPE", "connect");
-  for (const key of Object.keys(p.connect)) {
-    if (key !== "ip" && key !== "port") throw new PairingError("EXTRA_FIELD", `connect.${key}`);
+  for (const key2 of Object.keys(p.connect)) {
+    if (key2 !== "ip" && key2 !== "port") throw new PairingError("EXTRA_FIELD", `connect.${key2}`);
   }
   if (!("ip" in p.connect) || !("port" in p.connect)) {
     throw new PairingError("MISSING_FIELD", "connect.ip|port");
@@ -12657,9 +12720,395 @@ var ConflictsViewModel = class {
   }
 };
 
+// src/persistence/restore_state.ts
+import { closeSync, existsSync as existsSync3, fsyncSync, openSync, readFileSync as readFileSync3, renameSync, unlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
+import { join as join2 } from "node:path";
+var MARKER_FILE = "restore_warning.json";
+var SENT_MARK_FILE = "sent_mark";
+var EDITING_OFF_TEXT = "Editing is off until you Start fresh.";
+var SYNC_PAUSED_TEXT = "Syncing is paused on this device until you Start fresh.";
+function writeFileAtomic(path, data, mode = 384) {
+  const tmp = `${path}.tmp`;
+  const fd = openSync(tmp, "w", mode);
+  try {
+    writeFileSync3(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, path);
+}
+function fsyncDir(dir) {
+  if (process.platform === "win32") return;
+  try {
+    const fd = openSync(dir, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+  }
+}
+function parseSentMark(text) {
+  const t = text.trim();
+  if (!/^\d{1,15}$/.test(t)) return 0;
+  return Number(t);
+}
+var RestoreState = class {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.marker = this.readMarkerFile();
+  }
+  dataDir;
+  marker;
+  /** Set when the identity record does not match the key and trusted peers exist (design 2.7 a). */
+  mismatch = null;
+  /** True for this run when the identity record was re-bound because the key file had gone (zero trusted peers). */
+  identityRebound = false;
+  /** True once Start fresh has been journalled: nothing may start again in this process. */
+  switching = false;
+  /** An own change was made inside a larger transaction: the high-water file is settled after it ended. */
+  highWaterDirty = false;
+  /** The highest own change number known outside the database (the allocator never goes below it). */
+  highWater = 0;
+  get markerPath() {
+    return join2(this.dataDir, MARKER_FILE);
+  }
+  get sentMarkPath() {
+    return join2(this.dataDir, SENT_MARK_FILE);
+  }
+  readMarkerFile() {
+    if (!existsSync3(this.markerPath)) return null;
+    try {
+      const m = JSON.parse(readFileSync3(this.markerPath, "utf8"));
+      return {
+        peerId: typeof m.peerId === "string" ? m.peerId : null,
+        peerClaim: typeof m.peerClaim === "number" ? m.peerClaim : 0,
+        ownMax: typeof m.ownMax === "number" ? m.ownMax : 0,
+        source: m.source === "session" ? "session" : "startup",
+        at: typeof m.at === "number" ? m.at : 0
+      };
+    } catch {
+      return { peerId: null, peerClaim: 0, ownMax: 0, source: "startup", at: 0 };
+    }
+  }
+  warning() {
+    return this.marker;
+  }
+  /** Sync paused, editing off: a restore warning, an identity mismatch, or a switch in progress. */
+  paused() {
+    return this.marker !== null || this.mismatch !== null || this.switching;
+  }
+  /** Record a warning. The first one wins: a second witness leaves ONE warning (test 23). */
+  raise(m) {
+    if (this.marker !== null) return false;
+    writeFileAtomic(this.markerPath, JSON.stringify(m));
+    fsyncDir(this.dataDir);
+    this.marker = m;
+    return true;
+  }
+  readSentMark() {
+    try {
+      return parseSentMark(readFileSync3(this.sentMarkPath, "utf8"));
+    } catch {
+      return 0;
+    }
+  }
+  sentMarkExists() {
+    return existsSync3(this.sentMarkPath);
+  }
+  /** Write the high-water number (temp + rename; the fsync happens at start and shutdown, see flushSentMark). */
+  writeSentMark(n) {
+    const tmp = `${this.sentMarkPath}.tmp`;
+    writeFileSync3(tmp, String(n), { mode: 384 });
+    renameSync(tmp, this.sentMarkPath);
+  }
+  /**
+   * Settle the high-water file after a request ended: when an own change was made inside a larger transaction
+   * (conflict resolve, undo ...), read the COMMITTED highest own number back from the database (a rolled-back
+   * number never counts) and advance the file. Nothing to do when no such change happened.
+   */
+  settleHighWater(db, selfId) {
+    if (!this.highWaterDirty || db.inTransaction) return;
+    this.highWaterDirty = false;
+    const own = db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?").get(selfId).m;
+    if (own > this.highWater) {
+      this.highWater = own;
+      try {
+        this.writeSentMark(own);
+      } catch {
+      }
+    }
+  }
+  /** fsync the high-water file (start and shutdown). */
+  flushSentMark() {
+    try {
+      const fd = openSync(this.sentMarkPath, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+    }
+  }
+  /** Remove the marker (Start fresh only, called by the identity-switch roll-forward through the file system). */
+  static removeMarkerFile(dataDir) {
+    try {
+      unlinkSync(join2(dataDir, MARKER_FILE));
+    } catch {
+    }
+  }
+};
+var StartupFilesError = class extends Error {
+  constructor(file) {
+    super(`could not write ${file}; close other programs that use Tide's folder`);
+    this.file = file;
+    this.name = "StartupFilesError";
+  }
+  file;
+};
+var sleepSync = (ms) => {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+function retryStartupWrite(file, fn, tries = 10, waitMs = 500) {
+  for (let i = 0; ; i++) {
+    try {
+      return fn();
+    } catch (e) {
+      const code = e.code;
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries) {
+        sleepSync(waitMs);
+        continue;
+      }
+      throw new StartupFilesError(file);
+    }
+  }
+}
+
+// src/persistence/same_device_question.ts
+import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
+import { join as join3 } from "node:path";
+var ANSWERS_FILE = "same_device_answers.json";
+var NOT_OPEN_TEXT = "That question is no longer open.";
+var key = (o, n) => `${o}|${n}`;
+var AnswerStore = class {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    if (dataDir === void 0) return;
+    try {
+      const p = join3(dataDir, ANSWERS_FILE);
+      if (existsSync4(p)) {
+        const list = JSON.parse(readFileSync4(p, "utf8"));
+        if (Array.isArray(list)) {
+          for (const k of list) if (typeof k === "string") this.answered.add(k);
+        }
+      }
+    } catch {
+    }
+  }
+  dataDir;
+  answered = /* @__PURE__ */ new Set();
+  has(o, n) {
+    return this.answered.has(key(o, n));
+  }
+  addNo(o, n) {
+    this.answered.add(key(o, n));
+    if (this.dataDir !== void 0) writeFileAtomic(join3(this.dataDir, ANSWERS_FILE), JSON.stringify([...this.answered]));
+  }
+};
+function openQuestions(db, answers) {
+  const rows = db.prepare(
+    `SELECT o.device_id AS old_device_id, n.device_id AS new_device_id, n.announced_name AS name
+         FROM peers o JOIN peers n
+           ON o.announced_name = n.announced_name AND o.device_id <> n.device_id
+        WHERE o.status = 'trusted' AND n.status = 'trusted'
+          AND o.announced_name IS NOT NULL AND o.announced_name <> ''
+          AND (o.paired_at < n.paired_at OR (o.paired_at = n.paired_at AND o.device_id < n.device_id))
+        ORDER BY n.paired_at, o.paired_at, o.device_id`
+  ).all();
+  return rows.filter(
+    (q) => !isKnownRevoked(db, q.old_device_id) && !isKnownRevoked(db, q.new_device_id) && !answers.has(q.old_device_id, q.new_device_id)
+  );
+}
+
+// src/persistence/identity_switch.ts
+import {
+  accessSync,
+  constants,
+  existsSync as existsSync5,
+  mkdirSync,
+  readFileSync as readFileSync5,
+  renameSync as renameSync2,
+  statSync,
+  statfsSync,
+  unlinkSync as unlinkSync2
+} from "node:fs";
+import { basename, dirname, join as join4 } from "node:path";
+var INTENT_FILE = "fresh_start.intent";
+var KEY_FILE_NAME = "device_identity.key";
+var EXIT_FRESH_START = 75;
+var EXIT_SWITCH_FAILED = 76;
+var EXIT_JOURNAL_DAMAGED = 77;
+var EXIT_FILES_LOCKED = 78;
+var JOURNAL_MISMATCH_TEXT = "identity switch journal does not match this installation";
+var NO_PEER_TEXT = "Pair another device first. Start fresh gets your calendar back from your other devices.";
+var SwitchError = class extends Error {
+  /** "journal": damaged/foreign journal (nothing moved). "files": a file could not be moved or written. */
+  constructor(message, kind = "refused") {
+    super(message);
+    this.kind = kind;
+    this.name = "SwitchError";
+  }
+  kind;
+};
+function exitCodeFor(e) {
+  if (e instanceof SwitchError && e.kind === "journal") return EXIT_JOURNAL_DAMAGED;
+  return EXIT_SWITCH_FAILED;
+}
+function installationFiles({ dbPath, dataDir }) {
+  return [
+    dbPath,
+    `${dbPath}-wal`,
+    `${dbPath}-shm`,
+    `${dbPath}.device_id`,
+    // legacy marker (event_core.ts)
+    join4(dataDir, KEY_FILE_NAME),
+    join4(dataDir, SENT_MARK_FILE)
+  ];
+}
+function stamp(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function upFrontChecks(paths) {
+  const intent = join4(paths.dataDir, INTENT_FILE);
+  if (existsSync5(intent)) throw new SwitchError("A fresh start is already under way.");
+  const cannotMove = "Tide cannot move its files on this disk. Nothing was changed.";
+  try {
+    const dataDev = statSync(paths.dataDir).dev;
+    if (statSync(dirname(paths.dbPath)).dev !== dataDev) throw new SwitchError(cannotMove);
+    accessSync(paths.dataDir, constants.W_OK);
+    accessSync(dirname(paths.dbPath), constants.W_OK);
+    const free = statfsSync(paths.dataDir);
+    if (free.bavail * free.bsize < 1024 * 1024) throw new SwitchError(cannotMove);
+  } catch (e) {
+    if (e instanceof SwitchError) throw e;
+    throw new SwitchError(cannotMove);
+  }
+}
+function writeIntent(paths, oldId, now = /* @__PURE__ */ new Date()) {
+  const next = generateIdentity();
+  const intent = {
+    v: 1,
+    old_id: oldId,
+    new_id: next.deviceId,
+    new_seed: Buffer.from(next.privateKey).toString("hex"),
+    previous: `previous-${stamp(now)}`,
+    files: installationFiles(paths)
+  };
+  if (existsSync5(join4(paths.dataDir, intent.previous))) {
+    throw new SwitchError("Tide already started fresh a moment ago. Nothing was changed; wait a few seconds and press Start fresh again.");
+  }
+  try {
+    writeFileAtomic(join4(paths.dataDir, INTENT_FILE), JSON.stringify(intent));
+    fsyncDir(paths.dataDir);
+  } catch {
+    try {
+      unlinkSync2(join4(paths.dataDir, `${INTENT_FILE}.tmp`));
+    } catch {
+    }
+    throw new SwitchError("Tide could not write its notes for starting fresh. Nothing was changed.");
+  }
+  return { newId: next.deviceId };
+}
+var sleepSync2 = (ms) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+function renameBounded(src, dst, tries = 10, waitMs = 500) {
+  for (let i = 0; ; i++) {
+    try {
+      renameSync2(src, dst);
+      return;
+    } catch (e) {
+      const code = e.code;
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries) {
+        sleepSync2(waitMs);
+        continue;
+      }
+      throw new SwitchError(`could not move ${basename(src)}; close other programs that use Tide's folder`, "files");
+    }
+  }
+}
+function readIntent(dataDir) {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync5(join4(dataDir, INTENT_FILE), "utf8"));
+  } catch {
+    throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  }
+  const i = raw;
+  const ok = typeof raw === "object" && raw !== null && i.v === 1 && typeof i.old_id === "string" && typeof i.new_id === "string" && typeof i.new_seed === "string" && /^[0-9a-f]{64}$/.test(i.new_seed) && typeof i.previous === "string" && /^previous-[0-9-]+$/.test(i.previous) && Array.isArray(i.files) && i.files.every((f) => typeof f === "string");
+  if (!ok) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  return i;
+}
+function rollForward(paths) {
+  const { dataDir } = paths;
+  try {
+    unlinkSync2(join4(dataDir, `${INTENT_FILE}.tmp`));
+  } catch {
+  }
+  if (!existsSync5(join4(dataDir, INTENT_FILE))) return false;
+  const intent = readIntent(dataDir);
+  const mine = installationFiles(paths);
+  if (intent.files.length !== mine.length || intent.files.some((f, i) => f !== mine[i])) {
+    throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  }
+  const seed = Buffer.from(intent.new_seed, "hex");
+  if (identityFromPrivateKey(new Uint8Array(seed)).deviceId !== intent.new_id) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  const keyPath = join4(dataDir, KEY_FILE_NAME);
+  if (existsSync5(keyPath)) {
+    let keyId;
+    try {
+      keyId = identityFromPrivateKey(new Uint8Array(readFileSync5(keyPath))).deviceId;
+    } catch {
+      throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+    }
+    if (keyId !== intent.old_id && keyId !== intent.new_id) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  }
+  const prev = join4(dataDir, intent.previous);
+  mkdirSync(prev, { recursive: true });
+  const keyBefore = existsSync5(keyPath);
+  for (const f of intent.files) {
+    if (!existsSync5(f)) continue;
+    if (f === keyPath && keyBefore) {
+      const id = identityFromPrivateKey(new Uint8Array(readFileSync5(f))).deviceId;
+      if (id === intent.new_id) continue;
+    }
+    renameBounded(f, join4(prev, basename(f)));
+  }
+  fsyncDir(dataDir);
+  fsyncDir(prev);
+  if (!existsSync5(keyPath)) {
+    writeFileAtomic(keyPath, seed, 384);
+    fsyncDir(dataDir);
+  }
+  try {
+    unlinkSync2(join4(dataDir, MARKER_FILE));
+  } catch {
+  }
+  unlinkSync2(join4(dataDir, INTENT_FILE));
+  fsyncDir(dataDir);
+  return true;
+}
+
 // src/persistence/bridges/sidecar_server.ts
 function discoveryKickNoticeLine() {
   return JSON.stringify({ notice: "discovery_kick" });
+}
+function restoreWarningNoticeLine() {
+  return JSON.stringify({ notice: "restore_warning" });
 }
 function dataChangedNoticeLine(applied) {
   return JSON.stringify({ notice: "data_changed", source: "sync", applied });
@@ -12738,6 +13187,98 @@ var SyncManager = class {
   urgentPush;
   /** DC-27 §4.3: live engine sessions per remote device (to end on unpair). */
   liveSessions = /* @__PURE__ */ new Map();
+  /**
+   * A2: the local restore-warning state (marker, mismatch, switch in progress). Installed by main() only; without
+   * it (tests that build a SyncManager directly) nothing is ever paused.
+   */
+  restore;
+  /** A2 (design 2.3): where the identity switch finds the files; installed by main(). */
+  switchPaths;
+  /** A2: called once when a session raised the warning (main() writes the window notice). */
+  onRestoreWarning;
+  /** A2: stop timers and runtimes before the switch exits (installed by main()). */
+  quiesce;
+  /** A2: the exit the service performs after the RPC reply has left (installed by main()). */
+  requestExit;
+  answerStore;
+  answers() {
+    return this.answerStore ??= new AnswerStore(this.restore?.dataDir);
+  }
+  /** A2 (design 1.5): the open "same device starting fresh?" questions (derived from the peers table). */
+  sameDeviceQuestions() {
+    return openQuestions(this.core.db, this.answers());
+  }
+  /**
+   * A2 (design 1.5): answer one open question. "yes" removes the old entry as a RETIRED identity (no history is
+   * clamped); "no" keeps both and is remembered, so the question is asked once per pair.
+   */
+  async answerSameDevice(oldId, newId, answer) {
+    if (typeof oldId !== "string" || typeof newId !== "string") throw new Error("old_device_id and new_device_id required");
+    if (answer !== "yes" && answer !== "no") throw new Error('answer must be "yes" or "no"');
+    if (!this.sameDeviceQuestions().some((q) => q.old_device_id === oldId && q.new_device_id === newId)) {
+      throw new Error(NOT_OPEN_TEXT);
+    }
+    if (answer === "no") {
+      this.answers().addNo(oldId, newId);
+      return { ok: true, answered: "no" };
+    }
+    const out = await this.unpairDevice(oldId, true, { retired: true });
+    return { ok: true, answered: "yes", already: out.already };
+  }
+  /** A2 (design 1.2): sessions still unwinding (their bookkeeping writes must finish before the database closes). */
+  liveSessionTotal() {
+    let n = 0;
+    for (const set of this.liveSessions.values()) n += set.size;
+    return n;
+  }
+  /** A2 (design 2.2): sync is paused (warning, mismatch or switch under way). */
+  isPaused() {
+    return this.restore?.paused() === true;
+  }
+  /** A2 (design 2.2, n4): end every live session with a reset, not a drain. Inbound and outgoing alike. */
+  endAllSessions() {
+    for (const set of [...this.liveSessions.values()]) {
+      for (const s of [...set]) {
+        try {
+          s.reset();
+        } catch {
+        }
+      }
+    }
+  }
+  /** A2 (design 2.6): what device_info shows about the warning and the identity record. */
+  restoreStatus() {
+    const w = this.restore?.warning() ?? null;
+    return {
+      restore_warning: w === null ? null : { peerLabel: w.peerId === null ? null : this.labelOf(w.peerId), peerId: w.peerId, source: w.source },
+      identity_mismatch: this.restore?.mismatch == null ? null : { text: "This calendar data belongs to a different device identity than the key Tide found. Nothing was changed." },
+      identity_rebound: this.restore?.identityRebound === true,
+      editing_off: this.isPaused()
+    };
+  }
+  /**
+   * A2 (design 2.3): the RPC `start_fresh`. Up-front checks, stop, journal, answer; the exit follows the reply.
+   * Refused in a healthy state when no trusted peer exists (m5); allowed in the identity-mismatch state.
+   */
+  startFresh(confirmed) {
+    if (confirmed !== true) throw new Error("confirmed:true required");
+    if (this.restore === void 0 || this.switchPaths === void 0) throw new Error("Start fresh is not available here.");
+    if (this.restore.switching) throw new SwitchError("A fresh start is already under way.");
+    const hasPeer = listTrustedPeers(this.core.db).length > 0;
+    if (!hasPeer && this.restore.mismatch === null) throw new SwitchError(NO_PEER_TEXT);
+    upFrontChecks(this.switchPaths);
+    writeIntent(this.switchPaths, this.identity.deviceId);
+    this.restore.switching = true;
+    this.quiesce?.();
+    this.closeListener();
+    this.endAllSessions();
+    try {
+      this.core.db.pragma("wal_checkpoint(TRUNCATE)");
+    } catch {
+    }
+    this.requestExit?.(EXIT_FRESH_START);
+    return { ok: true, restarting: true };
+  }
   /**
    * DC-27 P6/V8 + TD-058: per peer, how many of OUR dialed sessions in a row
    * ended "closed after the handshake, before HELLO" (they refused us at
@@ -12908,6 +13449,8 @@ var SyncManager = class {
    */
   plainFailure(err2, peerId, inbound = false) {
     const raw = (e) => e instanceof Error ? e.message : String(e ?? "");
+    if (err2 instanceof RestoreSuspectedError) return SYNC_PAUSED_TEXT;
+    if (err2 instanceof Error && err2.message === SYNC_PAUSED_TEXT) return SYNC_PAUSED_TEXT;
     const classify = (text, name, midSession = true) => {
       if (/incompatible version/i.test(text)) {
         return "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.";
@@ -13048,6 +13591,14 @@ var SyncManager = class {
           );
         }
       }
+      if (this.isPaused()) {
+        if (!inbound) throw new Error(SYNC_PAUSED_TEXT);
+        resetOnFailure = true;
+        closed = true;
+        await session.transport.send({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
+        session.done();
+        return { sent: 1, receivedApplied: 0, receivedBuffered: 0, receivedDuplicate: 0, remote_device_id: trustedRemoteId };
+      }
       resetOnFailure = true;
       const revocations = makeDbRevocationChannel(this.core.db, {
         selfDeviceId: this.identity.deviceId,
@@ -13064,7 +13615,19 @@ var SyncManager = class {
         // trigger state is per engine (per session), so keying is unchanged
         // across sessions.
         peerDeviceId: trustedRemoteId,
-        revocations
+        revocations,
+        onRestoreSuspected: (s) => {
+          if (this.restore?.raise({ ...s, source: "session", at: Date.now() }) === true) {
+            try {
+              this.onRestoreWarning?.();
+            } catch {
+            }
+          }
+          console.error(
+            `[tide] restore suspected: ${shortDeviceId(trustedRemoteId)} remembers ${s.peerClaim} changes of ours, we hold ${s.ownMax}; sync paused`
+          );
+          this.endAllSessions();
+        }
       });
       let stats;
       this.trackSession(trustedRemoteId, session);
@@ -13239,7 +13802,8 @@ var SyncManager = class {
       selfDeviceId: this.identity.deviceId,
       privateKey: this.identity.privateKey,
       hlcNow: () => this.core.hlcNow(),
-      beforeCommit: opts.beforeCommit
+      beforeCommit: opts.beforeCommit,
+      retired: opts.retired === true
     });
     if (out.already) {
       console.error(`[tide] unpair: ${shortDeviceId(deviceId)} already revoked; no-op`);
@@ -13451,6 +14015,7 @@ function makeDispatcher(core, sync) {
       // lives here). The shell reads the file and passes the TEXT; the
       // importer stays fs-free. Report JSON is the truth surface.
       case "import_ics": {
+        assertEditingAllowed(core.db);
         if (typeof args.ics_text !== "string") {
           fail("import_ics: args.ics_text must be the raw .ics file text");
         }
@@ -13701,6 +14266,7 @@ var NoCandidateSyncedError = class extends Error {
 };
 var REFUSED_STREAK_TO_WARN = 2;
 async function dialCandidates(sync, deviceId, candidates) {
+  if (sync.isPaused()) throw new Error(SYNC_PAUSED_TEXT);
   const attempts = [];
   const attempt = { refusalCounted: false, otherFailure: false };
   let reachedPeer = false;
@@ -13797,7 +14363,9 @@ function makeSyncDispatcher(sync, core, endpoints) {
           })),
           // DC-21 §3.4/D4: the shell registers mDNS on this port (and
           // re-registers goodbye-first on change).
-          listening_port: sync.ensureListener()
+          listening_port: sync.ensureListener(),
+          // A2 (design 2.6): the restore warning, the identity mismatch, and whether editing is off.
+          ...sync.restoreStatus()
         };
       }
       // DC-21 §4.3/D7 (bug #1b fix, owner decision B): the shell's manual
@@ -13839,6 +14407,7 @@ function makeSyncDispatcher(sync, core, endpoints) {
         return { cancelled: true };
       }
       case "pairing_accept": {
+        if (sync.isPaused()) throw new Error(PAIRING_PAUSED_TEXT);
         if (typeof args.qr_text !== "string")
           throw new Error("qr_text required");
         return acceptPairingPayload({
@@ -13983,6 +14552,17 @@ function makeSyncDispatcher(sync, core, endpoints) {
       case "unpair_device": {
         return sync.unpairDevice(args.device_id, args.confirm);
       }
+      // A2 (design 1.5): the open "same device starting fresh?" questions and their answers.
+      case "list_same_device_questions": {
+        return { questions: sync.sameDeviceQuestions() };
+      }
+      case "answer_same_device_question": {
+        return sync.answerSameDevice(args.old_device_id, args.new_device_id, args.answer);
+      }
+      // A2 (design 2.3): the identity switch. The reply leaves first; the exit follows it (see main()).
+      case "start_fresh": {
+        return sync.startFresh(args.confirmed);
+      }
       // DC-27 §4.11 / P8: Removed devices + per-peer "told" state.
       case "list_removed_devices": {
         return { removed: sync.removedDevices() };
@@ -14036,6 +14616,80 @@ async function handleLine(dispatcher, line) {
   }
   return JSON.stringify(response);
 }
+function startupRestoreChecks(db, identity, restore, retry = {}) {
+  const guarded = (file, fn) => retryStartupWrite(file, fn, retry.tries, retry.waitMs);
+  const ownMax = () => db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?").get(identity.deviceId).m;
+  const row = db.prepare("SELECT device_id FROM identity WHERE singleton = 1").get();
+  if (row === void 0) {
+    db.prepare("INSERT INTO identity (singleton, device_id, public_key) VALUES (1, ?, ?)").run(
+      identity.deviceId,
+      Buffer.from(identity.publicKey)
+    );
+  } else if (row.device_id !== identity.deviceId) {
+    if (listTrustedPeers(db).length === 0) {
+      db.prepare("UPDATE identity SET device_id = ?, public_key = ? WHERE singleton = 1").run(
+        identity.deviceId,
+        Buffer.from(identity.publicKey)
+      );
+      restore.identityRebound = true;
+      guarded(SENT_MARK_FILE, () => restore.writeSentMark(0));
+      console.error("[tide] identity file was missing: a new identity was created and the calendar was kept");
+    } else {
+      restore.mismatch = { database_device_id: row.device_id, key_device_id: identity.deviceId };
+      console.error("[tide] this calendar data belongs to a different device identity than the key found; sync is off");
+    }
+  }
+  if (restore.mismatch === null) {
+    const own = ownMax();
+    const mark = restore.readSentMark();
+    if (mark > own) {
+      if (guarded(MARKER_FILE, () => restore.raise({ peerId: null, peerClaim: mark, ownMax: own, source: "startup", at: Date.now() }))) {
+        console.error(`[tide] restore suspected at start: the high-water number ${mark} is ahead of the database (${own}); sync paused`);
+      }
+    } else if (!restore.sentMarkExists() || mark < own) {
+      guarded(SENT_MARK_FILE, () => restore.writeSentMark(own));
+    }
+    restore.flushSentMark();
+    restore.highWater = Math.max(mark, own);
+  }
+  setLocalWriteHooks(db, {
+    editRefusal: () => restore.paused() ? EDITING_OFF_TEXT : null,
+    seqFloor: () => restore.highWater,
+    afterCommit: (seq, committed) => {
+      if (!committed) {
+        restore.highWaterDirty = true;
+        return;
+      }
+      restore.highWater = Math.max(restore.highWater, seq);
+      restore.writeSentMark(restore.highWater);
+    }
+  });
+}
+var PAIRING_PAUSED_TEXT = "Pairing is not available while syncing is paused on this device. Start fresh first.";
+var RESTARTING_TEXT = "Tide is restarting with a new identity. Please wait a moment.";
+function makeSwitchGate(restore, inner) {
+  return (op, args) => {
+    if (!restore.switching || op === "start_fresh") return inner(op, args);
+    if (op === "mdns_event" || op === "mdns_snapshot") return { applied: false };
+    throw new Error(RESTARTING_TEXT);
+  };
+}
+async function finishSwitchExit(sync, db, code, exit, maxTurns = 5e3) {
+  await new Promise((r) => setImmediate(r));
+  for (let i = 0; sync.liveSessionTotal() > 0; i++) {
+    if (i >= maxTurns) {
+      console.error("[tide] start fresh: sessions did not end in time; closing the database anyway");
+      break;
+    }
+    await new Promise((r) => setImmediate(r));
+  }
+  try {
+    db.close();
+  } catch (e) {
+    console.error("[tide] start fresh: database close failed:", e instanceof Error ? e.message : String(e));
+  }
+  exit(code);
+}
 function main() {
   const clockOffsetRaw = process.env.TIDE_TEST_CLOCK_OFFSET_MS;
   if (clockOffsetRaw !== void 0 && /^-?\d+$/.test(clockOffsetRaw.trim())) {
@@ -14049,11 +14703,26 @@ function main() {
     console.error("tide-sidecar: TIDE_DB_PATH is required");
     process.exit(2);
   }
-  const syncIdentity = loadOrCreateIdentity(
-    process.env.TIDE_DATA_DIR ?? dbPath.replace(/[/\\][^/\\]+$/, "") ?? "."
-  );
+  const dataDir = process.env.TIDE_DATA_DIR ?? dbPath.replace(/[/\\][^/\\]+$/, "") ?? ".";
+  const switchPaths = { dbPath, dataDir };
+  let switched = false;
+  try {
+    switched = rollForward(switchPaths);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`[tide] cannot start: ${msg}`);
+    process.exit(exitCodeFor(e));
+  }
+  const syncIdentity = loadOrCreateIdentity(dataDir);
   console.error(`[tide] build ${getBuildInfo().label}`);
-  const core = new EventCore(dbPath, syncIdentity.deviceId);
+  const core = new EventCore(dbPath, syncIdentity.deviceId, { silentDefaultCalendar: switched });
+  const restore = new RestoreState(dataDir);
+  try {
+    startupRestoreChecks(core.db, syncIdentity, restore);
+  } catch (e) {
+    console.error(`[tide] cannot start: ${e instanceof StartupFilesError ? e.message : e instanceof Error ? e.message : String(e)}`);
+    process.exit(e instanceof StartupFilesError ? EXIT_FILES_LOCKED : 1);
+  }
   try {
     const rr = replayReminderHistory(core.db);
     if (rr.applied > 0 || rr.unresolved > 0) {
@@ -14065,6 +14734,9 @@ function main() {
     console.error("[tide] reminder replay failed:", err2 instanceof Error ? err2.message : String(err2));
   }
   const sync = new SyncManager(core, syncIdentity);
+  sync.restore = restore;
+  sync.switchPaths = switchPaths;
+  sync.onRestoreWarning = () => process.stdout.write(restoreWarningNoticeLine() + "\n");
   sync.onDataChanged = (applied) => {
     process.stdout.write(dataChangedNoticeLine(applied) + "\n");
   };
@@ -14084,7 +14756,8 @@ function main() {
   sync.onSessionEnded = (stats) => {
     if (stats.receivedApplied > 0 || stats.receivedQuarantined > 0) attention.check();
   };
-  setInterval(() => attention.check(), 6e4).unref();
+  const attentionTimer = setInterval(() => attention.check(), 6e4);
+  attentionTimer.unref();
   const dispatch = makeDispatcher(core);
   const endpointCache = new EndpointCache();
   const syncDispatch = makeSyncDispatcher(sync, core, { endpointCache });
@@ -14094,21 +14767,21 @@ function main() {
       throw new Error("scheduler runtime not started");
     }
     const partial = {};
-    for (const key of [
+    for (const key2 of [
       "sync_debounce_seconds",
       "sweep_interval_minutes",
       "max_concurrent_sessions"
     ]) {
-      const v = args[key];
+      const v = args[key2];
       if (typeof v === "number" && Number.isFinite(v)) {
-        partial[key] = v;
+        partial[key2] = v;
       }
     }
     schedulerHandle.updateSchedulerSettings(partial);
     const na = args.notify_attention;
     if (typeof na === "boolean") notifyAttention = na;
     return { applied: true, next_start_only: "max_incremental_backlog" };
-  })() : op.startsWith("sync_") || op === "device_info" || op === "build_info" || op === "pairing_offer" || op === "pairing_accept" || op === "cancel_pairing_offer" || op === "pairing_offer_status" || op === "list_quarantine" || op === "quarantine_stats" || op === "retry_quarantine" || op === "delete_quarantine" || op === "dismiss_quarantine_warning" || op === "peer_state" || op === "list_paired_devices" || op === "reset_peer_state" || op === "unblock_peer" || op === "unpair_device" || op === "list_removed_devices" || // DC-28: own name (shell-only) + local nickname
+  })() : op.startsWith("sync_") || op === "device_info" || op === "build_info" || op === "pairing_offer" || op === "pairing_accept" || op === "cancel_pairing_offer" || op === "pairing_offer_status" || op === "list_quarantine" || op === "quarantine_stats" || op === "retry_quarantine" || op === "delete_quarantine" || op === "dismiss_quarantine_warning" || op === "peer_state" || op === "list_paired_devices" || op === "reset_peer_state" || op === "unblock_peer" || op === "unpair_device" || op === "list_removed_devices" || op === "start_fresh" || op === "list_same_device_questions" || op === "answer_same_device_question" || // DC-28: own name (shell-only) + local nickname
   op === "set_device_name" || op === "set_peer_nickname" ? syncDispatch(op, args) : dispatch(op, args);
   const pairedDeviceIds = () => listTrustedPeers(core.db).map((p) => p.device_id);
   const expectedPrefixes = () => {
@@ -14159,11 +14832,22 @@ function main() {
     return combined(op, args);
   };
   const rl = createInterface({ input: process.stdin });
+  const gated = makeSwitchGate(restore, (op, args) => withAttention(op, args));
+  let pendingExit = null;
+  const isStartFresh = (l) => /"op"\s*:\s*"start_fresh"/.test(l);
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    void handleLine(withAttention, trimmed).then((out) => {
-      if (out !== "") process.stdout.write(out + "\n");
+    void handleLine(gated, trimmed).then((out) => {
+      try {
+        restore.settleHighWater(core.db, syncIdentity.deviceId);
+      } catch (e) {
+        console.error("[tide] high-water file not updated:", e instanceof Error ? e.message : String(e));
+      }
+      const exitCode = pendingExit !== null && isStartFresh(trimmed) ? pendingExit : null;
+      const leave = () => void finishSwitchExit(sync, core.db, exitCode, (c) => process.exit(c));
+      if (out !== "") process.stdout.write(out + "\n", exitCode === null ? void 0 : leave);
+      else if (exitCode !== null) leave();
     });
   });
   const reminderRuntime = createReminderRuntime({
@@ -14185,6 +14869,7 @@ function main() {
     },
     listPeers: () => {
       const peers = listTrustedPeers(core.db);
+      if (sync.isPaused()) return [];
       return peers.map((p) => ({
         deviceId: p.device_id,
         candidates: candidatesForPeer(endpointCache, p)
@@ -14196,7 +14881,16 @@ function main() {
     log: (m) => console.error(`[tide] ${m}`)
   });
   schedulerHandle = schedulerRuntime;
+  sync.quiesce = () => {
+    clearInterval(reminderTimer);
+    clearInterval(attentionTimer);
+    schedulerRuntime.stop();
+  };
+  sync.requestExit = (code) => {
+    pendingExit = code;
+  };
   rl.on("close", () => {
+    restore.flushSentMark();
     sync.closeListener();
     setImmediate(() => process.exit(0));
     core.db.close();
@@ -14209,17 +14903,23 @@ if (process.env.VITEST === void 0 && /sidecar\.(mjs|ts|cjs)$/.test(self)) {
 export {
   IdentityMismatchError,
   NoCandidateSyncedError,
+  PAIRING_PAUSED_TEXT,
   REFUSED_STREAK_TO_WARN,
+  RESTARTING_TEXT,
   SYNC_CONNECT_TIMEOUT_MS,
   SyncManager,
   SyncRefusedError,
   dataChangedNoticeLine,
   dialCandidates,
   discoveryKickNoticeLine,
+  finishSwitchExit,
   handleLine,
   makeDispatcher,
+  makeSwitchGate,
   makeSyncDispatcher,
   notifyDataChanged,
+  restoreWarningNoticeLine,
+  startupRestoreChecks,
   withTimeout
 };
 /*! Bundled license information:

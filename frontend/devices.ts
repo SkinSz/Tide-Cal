@@ -10,6 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { shortId, type PairedDeviceEntry } from "./device-label.ts";
 import { createNameEditor } from "./name_editor.ts";
 import { manualSyncLine, type ManualSyncEntry } from "./sync_lines.ts";
+import { renderStartFreshBlock, startFreshRequest, type RestoreView } from "./restore_warning.ts";
 
 /** Tauri `sync_op` passthrough; shared by the Devices and Sync Errors views. */
 export async function syncOp<T = Json>(op: string, args: Json = {}): Promise<T> {
@@ -21,7 +22,7 @@ export async function syncOp<T = Json>(op: string, args: Json = {}): Promise<T> 
   return (await invoke("sync_op", { op, args })) as T;
 }
 
-interface DeviceInfo {
+interface DeviceInfo extends Partial<RestoreView> {
   device_id: string;
   /** DC-28 §4.9 views (label computed by the sidecar, §4.7). */
   paired_peers: Array<PairedDeviceEntry & { short_id: string; paired_at: number }>;
@@ -197,6 +198,17 @@ async function renderDeviceInfo(): Promise<void> {
     // hidden from the UI (still available in logs/debug).
     const portEl = el<HTMLElement>("self-listen-port");
     if (portEl.parentElement) portEl.parentElement.hidden = true;
+    // A2: the restore warning, the identity-mismatch text and the Start fresh action ("This device" block).
+    const sfHost = document.getElementById("start-fresh-block");
+    if (sfHost !== null) {
+      renderStartFreshBlock(
+        sfHost,
+        { restore_warning: info.restore_warning ?? null, identity_mismatch: info.identity_mismatch ?? null, identity_rebound: info.identity_rebound },
+        info.paired_peers.length,
+        { startFresh: () => startFreshRequest(syncOp) },
+      );
+    }
+    document.dispatchEvent(new Event("tide:devices-changed")); // A2: a pairing may have just completed
     const list = el<HTMLDivElement>("peers-list");
     list.textContent = "";
     if (info.paired_peers.length === 0) {
@@ -367,6 +379,12 @@ function wireFirewallNotice(): void {
       )
       .catch((err) => console.warn("[tide] event listen unavailable:", err));
   }
+}
+
+/** A2: the banner's "Start fresh..." opens Devices & sync, where the action and its confirmation live. */
+export function openDevicesDialog(): void {
+  dlg().showModal();
+  void renderDeviceInfo();
 }
 
 export function initDevices(): void {

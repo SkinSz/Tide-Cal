@@ -7,6 +7,8 @@ Status: APPROVED by project owner (2026-08-25); AMENDED v2 by project
 AMENDED v3 by project owner (2026-11-14, via DC-27 Appendix B). See
         Appendix B (additive "applied_upto" on the full-state carriers);
         supersedes the §3.6 clock rule for producers with a held cutoff.
+AMENDED by project owner (2026-11-27, via DC-27 §4.16). See Appendix E
+        (restore detection; paused device behaviour).
 Depends on: Architecture Spec v0.3 §20, §21, §22, §23, §24, §30, §31;
             DC-01; DC-02; DC-03; DC-04; DC-05; DC-06; DC-07
 Unblocks: sync engine implementation, revocation propagation (#8),
@@ -1405,3 +1407,24 @@ D.8  TESTS
      T8 previous build vs new build: refused (version tag).
      tests/td064_sync_lines.test.ts: the lines of A2 and of a manual Sync
      now, and the shell event "tide://sync-results".
+
+==================================================
+APPENDIX E — AMENDMENT 2026-11-27 (owner-approved design A2): RESTORE DETECTION
+==================================================
+
+E.1  Restore detection (local, no wire change). After receiving HELLO
+     and before any merge, if
+       max(peer.device_clock[self], peer.servable_upto[self])
+         > MAX(local_seq of own rows)
+     the session ends without a pull and sync stays paused until the
+     user starts the device fresh (DC-27 §4.16). The comparison uses the
+     device's own rows in `changes`, not its own advertised clock
+     (which is raised by merging and seeding).
+E.2  A paused device makes no outgoing connection (scheduler, "Sync now"
+     and dial candidates all skip). It answers an incoming one by
+     completing the handshake, sending its HELLO and closing: the peer
+     treats it as an interrupted session, never as a refusal (DC-05
+     B.1b counts only closes before HELLO). Sessions already running
+     when the warning is raised are ended abruptly, not drained.
+E.3  Detection is best effort. The cases it cannot detect are listed in
+     DC-27 §4.16 k.

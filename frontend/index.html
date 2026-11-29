@@ -18,6 +18,10 @@
       <span id="service-notice-text"></span>
       <button type="button" id="service-notice-dismiss">Dismiss</button>
     </div>
+    <!-- A2: restore warning / identity mismatch. Filled by restore_warning.ts, text only. -->
+    <div id="restore-banner" class="restore-banner" role="alert" hidden></div>
+    <!-- A2: "same device starting fresh?" questions, filled by same_device_question.ts -->
+    <div id="same-device-questions" class="restore-banner" role="status" hidden></div>
     <header id="toolbar">
       <button id="btn-menu" title="Menu" aria-label="Open menu" aria-expanded="false">☰</button>
       <button id="btn-prev" title="Previous (Page Up)" aria-label="Previous">‹</button>
@@ -32,7 +36,8 @@
       <button id="btn-sync-errors" title="No sync problems" hidden>
         <span class="sync-errors-label"><span class="badge-glyph" aria-hidden="true">⛔ </span>Sync errors (<span id="sync-errors-count">0</span>)</span>
       </button>
-      <button id="btn-new" title="New event (N)">+ New event</button>
+      <span id="editing-off-line" class="muted" hidden></span>
+      <button id="btn-new" title="New event (N)" data-default-title="New event (N)">+ New event</button>
       <div class="seg">
         <button id="btn-month" aria-pressed="true" title="Month view (M)">Month</button>
         <button id="btn-week" aria-pressed="false" title="Week view (W)">Week</button>
@@ -196,6 +201,7 @@
             <button type="button" id="btn-rename-self">Rename</button>
             <span class="muted">(id <span id="self-device-id">…</span>)</span></span>
           <div id="self-name-editor"></div>
+          <div id="start-fresh-block"></div>
           <span class="muted">listening on port <span id="self-listen-port">…</span></span>
         </div>
         <div class="pairing-grid">

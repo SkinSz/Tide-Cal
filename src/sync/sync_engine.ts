@@ -310,9 +310,32 @@ export interface SyncTransport {
   receivedFrames?(): number;
 }
 
+/**
+ * A2 (design 2.1): what the restore rule found. The peer remembers more changes made BY THIS DEVICE than this device
+ * holds (max of its device_clock and servable_upto entry for us, against our highest own number in `changes`).
+ */
+export interface RestoreSuspicion {
+  peerId: string | null;
+  peerClaim: number;
+  ownMax: number;
+}
+
+/** Thrown right after HELLO when the restore rule fires: the session ends before any merge or pull. */
+export class RestoreSuspectedError extends Error {
+  constructor(readonly suspicion: RestoreSuspicion) {
+    super("restore suspected: the peer remembers more of our changes than we hold");
+    this.name = "RestoreSuspectedError";
+  }
+}
+
 export interface SyncEngineDeps {
   db: Database;
   selfDeviceId: string;
+  /**
+   * A2 (design 2.1): when provided, the restore rule runs on every HELLO (before the merge of the peer's clock).
+   * Called once, synchronously, before the session ends with RestoreSuspectedError.
+   */
+  onRestoreSuspected?: (s: RestoreSuspicion) => void;
   knowledge?: import("../sync/knowledge_state.ts").KnowledgeState;
   /** Entity mutation for an applied change (domain layer hook). */
   mutateEntity?: EntityMutator;
@@ -842,6 +865,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       "HELLO",
     );
     assertServableUpto(peerHello.servable_upto);
+    checkRestoreRule(peerHello);
     advancePeerKnowledge(peerHello.device_clock);
     // Stable key for per-peer trigger state (§3.1: streaks are per-peer,
     // per-direction). Prefer the configured peer id; fall back to the
@@ -1368,6 +1392,30 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       if (n > Math.max(target[d] ?? 0, appliedThrough(holder.knowledge, d))) return true;
     }
     return false;
+  }
+
+  /**
+   * A2 (design 2.1): NOT our own device_clock[self] (inflated by merges and seeding): the highest number we really
+   * hold as rows of our own. Runs before advancePeerKnowledge, noteHelloClockAnomaly and every pull.
+   */
+  function checkRestoreRule(peerHello: { device_clock?: unknown; servable_upto?: unknown }): void {
+    if (deps.onRestoreSuspected === undefined) return;
+    const entry = (v: unknown): number => {
+      if (typeof v !== "object" || v === null) return 0;
+      const n = (v as Record<string, unknown>)[deps.selfDeviceId];
+      return typeof n === "number" && Number.isFinite(n) ? n : 0;
+    };
+    const peerClaim = Math.max(entry(peerHello.device_clock), entry(peerHello.servable_upto));
+    if (peerClaim === 0) return;
+    const ownMax = (
+      deps.db
+        .prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?")
+        .get(deps.selfDeviceId) as { m: number }
+    ).m;
+    if (peerClaim <= ownMax) return;
+    const suspicion = { peerId: deps.peerDeviceId ?? null, peerClaim, ownMax };
+    deps.onRestoreSuspected(suspicion);
+    throw new RestoreSuspectedError(suspicion);
   }
 
   function assertServableUpto(v: unknown): void {

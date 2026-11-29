@@ -110,9 +110,9 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-074 | Concurrent sync sessions can leave a stale hold counter or waiting notice | OPEN | - |
 | TD-075 | Rejection proofs live in the display list of quarantined records | CONFLICT ENGINE | - |
 | TD-076 | A genuine create of a non-default calendar can be quarantined by an unrelated rejected change | OPEN | - |
-| TD-077 | When one (device, seq) exists with two contents, the first copy to arrive is stored | OPEN | TD-079 |
+| TD-077 | When one (device, seq) exists with two contents, the first copy to arrive is stored | PARTLY FIXED | TD-079 |
 | TD-078 | Revalidation allow-list matches invalid-record reasons by text prefix | OPEN | - |
-| TD-079 | A device restored from an older backup reuses sequence numbers (silent divergence) | OPEN | TD-077 |
+| TD-079 | A device restored from an older backup reuses sequence numbers (silent divergence) | FIXED (reduced form) | TD-077 |
 | TD-080 | Reminders can fire twice after a restart; two labels wrong | FIXED | - |
 | TD-081 | All-day reminders never fire | FIXED | - |
 | TD-082 | Fresh worktree has no dist/sidecar.mjs; one test depends on another having built it | OPEN | - |
@@ -164,21 +164,22 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-128 | A daily repeating appointment that started more than about 27 years ago shows no dates | OPEN | TD-127 |
 | TD-129 | The calendar shows no dates of a repeating appointment in views after the one holding its first date | FIXED | TD-126 |
 | TD-130 | Feature request: type a year into the date fields with the number keys | OPEN | - |
+| TD-133 | Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit | OPEN | - |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 51 |
-| OPEN | 46 |
-| PARTLY FIXED | 1 |
+| FIXED | 52 |
+| OPEN | 45 |
+| PARTLY FIXED | 2 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 6 |
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 7 |
 | MERGED | 2 |
-| **Total** | **129** |
+| **Total** | **130** |
 
 ---
 
@@ -883,7 +884,7 @@ Count per status:
 - **ID:** TD-077
 - **Title:** A change is identified only by its origin device and sequence number. When two different copies of the same (device, sequence number) exist (for example after a device was restored from an older backup and reused the number), whichever copy arrives first is stored, and the other is reported as a duplicate-content warning. If the real copy is held and the other copy arrives first, the other copy is stored and the existing warning describes the stored copy; the real copy raises no new warning, because warnings of this kind are de-duplicated. Detection only; nothing is repaired. See TD-079.
 - **Priority:** 4/10 — MEDIUM (needs a restored device reusing sequence numbers)
-- **Status:** OPEN. To resolve together with TD-079.
+- **Status:** PARTLY FIXED (amendment 2026-11-27, DC-27 §4.16): detection only; the restore cause is handled by the restore warning and Start fresh; the remaining cases are documented in TD-079 and still produce no duplicate-content warning (peers only pull numbers above what they hold, so the second copy is never offered). Earlier status: OPEN. To resolve together with TD-079.
 
 ## TD-078 — The revalidation allow-list matches invalid-record reasons by text prefix
 - **ID:** TD-078
@@ -895,7 +896,19 @@ Count per status:
 - **ID:** TD-079
 - **Title:** The next sequence number is taken from the local database only, so restoring an older backup rewinds it and the device can write new changes under numbers its peers already hold. Today this is detected and shown as a warning only (TD-077); devices can end up holding different content for the same change. Intended direction: a restored install gets a new device identity and the old identity is unpaired (as the architecture specification already requires for restores). Open question: how a restore is detected.
 - **Priority:** 6/10 — MEDIUM (silent divergence after a restore)
-- **Status:** OPEN.
+- **Status:** FIXED in reduced form (amendment 2026-11-27, DC-27 §4.16 to §4.18). Restoring a device from a backup is not supported; the supported recovery is "Start fresh", and Tide warns when it detects a restore (best effort). Earlier status: OPEN.
+- **Documented limitation (user-facing):**
+  > **Restoring a device from a backup (not supported)**
+  > Tide does not support restoring a device from a backup, or from a copy of its disk or data folder. To recover a device, use "Start fresh" in Devices & sync (it needs at least one other paired device): the device gets a new identity and an empty calendar, keeps its old data in a saved folder, and gets everything back from your other devices. Changes that never reached another device stay only in the saved folder.
+  > Tide tries to notice a restore and shows a warning (it may also appear when a device lost its most recent changes). While the warning is shown, syncing is paused on that device and its calendar is read-only ("Editing is off until you Start fresh."); only Start fresh clears the warning. Detection relies on another paired device that remembers changes the restored device no longer has. It does NOT notice, and shows no warning, when:
+  > - changes were made on the restored device before it first synced with a device that remembers the lost changes, and there were at least as many of them as were lost (the new changes reuse the numbers of the lost ones);
+  > - none of the devices it meets first ever received the lost changes, and they reach other devices later (and the restored device wrote at least as many new changes);
+  > - the same identity and data are copied to a second computer and both copies are used (also possible by accident with a synced or roaming profile folder, for example Windows roaming application data);
+  > - no other paired device is reachable.
+  >
+  > In these cases devices can end up showing different content for the same entry without any message. Starting the affected device fresh repairs it. Tide never deletes anything by itself.
+  > Copying only the database to another computer, without its identity key, is refused at start with a clear message.
+  > Removing the old entry of a device that started fresh, on every device (answer Yes to the question), keeps its history; as with any unpair in this version, only the direct link is cut.
 
 ## TD-080 — Reminders can fire twice after a restart, and two labels are wrong
 - **ID:** TD-080
@@ -1211,4 +1224,10 @@ Count per status:
 - **ID:** TD-130
 - **Title:** In the event dialog's Day and Until date fields, a year cannot be typed with the number keys in the Linux app (WebKitGTK webview). Since fix/td129-ui, changing the year or month in the date popup keeps it open and clicking a day closes it; typing remains unavailable. The unit tests in tests/dc12_render.test.ts ("typing ... 4-digit year") prove only that keyboard-originated changes never close the field, using a simulated input; they do not prove that the real webview accepts typed digits.
 - **Priority:** 2/10 — LOW (small feature request; the year can be changed in the popup)
+- **Status:** OPEN.
+
+## TD-133 — Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit
+- **ID:** TD-133
+- **Title:** At start the backend retries a locked file (identity-switch moves, warning marker, high-water file) up to 10 times 500 ms per file (src/persistence/identity_switch.ts renameBounded, src/persistence/restore_state.ts retryStartupWrite). With several files held by another program (Windows Defender or an indexer) the worst case adds up to about 40 s before the service answers its first ping, which is about the supervisor's ping interval plus freeze threshold (10 s + 30 s, src-tauri/src/lib.rs). The supervisor could then stop the service as unresponsive and, after three tries, show the generic "keeps stopping" message instead of the specific text for exit codes 76/78. INFERRED from the code only; no data is lost either way. To be checked on the Windows device (hold the database and the high-water file with a second program for 20 s and watch the start).
+- **Priority:** 3/10 — LOW (Windows only, needs several files held at once for a long time)
 - **Status:** OPEN.

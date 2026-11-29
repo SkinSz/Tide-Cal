@@ -7,6 +7,11 @@ AMENDED by project owner (2026-11-14). See Appendix A; supersedes
 AMENDED by project owner (2026-11-14). See Appendix B (option a):
         full-state snapshots and the history cutoff; amends DC-08 §3.6
         (Appendix B) and DC-09 §5 (Appendix A).
+AMENDED by project owner (2026-11-27). See §4.16 to §4.18: the in-app
+        "Start fresh" action (T1 satisfied), the restore warning, the
+        retired-identity removal and the combining rule for revocation
+        cutoffs (§4.14 a); amends DC-05 §2.2 and Appendix A.2, DC-08
+        (restore detection), DC-07 (allocator, identity table).
 PROPOSED (not approved): Appendix B.7 (TD-045, TD-052); §4.4 is
         unchanged until it is decided.
 Depends on: Architecture Spec v0.3 §17, §18, §19, §25; DC-05 §2.2, §3.3,
@@ -427,6 +432,9 @@ conflicts_ui.ts); code is cited by function name, not line number.
             duplicated (V10).
        P11: v1 ships Path B as the documented procedure above; an
        in-app "Start fresh" action is deferred (§8, trigger T1).
+       Amendment 2026-11-27 (owner-approved design A2): the in-app
+       "Start fresh" action now exists (§4.16) in addition to the
+       manual procedure above; T1 is satisfied.
 
      Path C - keep W's database, new key only (in-place identity
        reset). No mechanism exists; DC-25 excludes key rotation; it
@@ -459,6 +467,10 @@ conflicts_ui.ts); code is cited by function name, not line number.
           verify such records, V11). With several revokers, a device
           uses the HIGHEST cutoff it holds (more history kept; a
           revoker only signs what it already accepted itself).
+          Amendment 2026-11-27 (owner-approved design A2): this
+          sentence is replaced by the combining rule in §4.17 (a
+          retired-identity record never lifts a cutoff that a real
+          revocation set).
        b) No producer rejection in v1: rely on the session gate
           (§4.5) and gossip only. Simple; leaves the Spec §19 window
           for records relayed by unaware peers.
@@ -476,6 +488,262 @@ conflicts_ui.ts); code is cited by function name, not line number.
      - Two devices unpairing the same peer: two valid records with
        different triples; both propagate; result identical.
      - Receiving a record already stored: no-op, ACK sent (DC-10 §2.4).
+
+4.16 START FRESH AND THE RESTORE WARNING
+     (Amendment 2026-11-27, owner-approved design A2)
+
+     Product position (owner, 2026-11-27): restoring a device from a
+     backup, or from a copy of its disk or data folder, is NOT
+     supported in v1. The supported recovery is "Start fresh". Tide
+     tries to notice a restore and warns; detection is best effort.
+
+     a) Entry. Devices & sync, "This device" block, button
+        "Start fresh...". Enabled only while at least one other
+        device is paired, or in the identity-mismatch state (e below). With no paired device the button is
+        disabled with the line:
+          "Pair another device first. Start fresh gets your calendar
+           back from your other devices."
+     b) Confirmation (inline panel, Cancel is the default):
+          Start fresh on this device?
+          - This device gets a new identity and an empty calendar.
+          - Your current calendar is kept as a saved copy in the
+            folder "previous-<date>-<time>" inside Tide's data
+            folder. Tide never deletes it.
+          - Tide restarts. Then pair this device with your other
+            devices again. They send everything back.
+          - Changes that never reached another device will NOT come
+            back. They stay only in the saved copy.
+          - Nicknames you gave your devices, conflict decisions and
+            reminder history on this device are not carried over.
+            Your settings and this device's name are kept.
+          [ ] I understand this device will be paired again as a new
+              device.
+          [Cancel]  [Start fresh]
+        The Start fresh button stays disabled until the box is
+        ticked (DC-15 §3.5 checkbox safeguard). After the click the
+        window shows "Restarting with a new identity..." and then the
+        normal Devices & sync screen with no paired devices.
+        Re-pairing uses the existing pairing flow.
+     c) Effect. New keypair, new device id, empty database (empty sync
+        knowledge); the previous database, its companion files and
+        the old key are MOVED (renamed, never copied or deleted) into
+        the saved folder. Tide never opens or deletes that folder.
+        Nothing is unpaired by Start fresh itself. Settings and the
+        device name (config.toml) survive. Local tables in the
+        database are reset: delivered-reminder history, first-seen
+        reminder notes, last-sync records, peer nicknames, quarantine
+        list, blocks and open conflicts. Reminders for items that
+        arrive later follow the existing first-seen rule (a reminder
+        whose moment has passed stays silent); conflicts are
+        re-detected from the history that comes back.
+     d) Crash-safe identity switch. Up-front checks (database and key
+        on the same filesystem as the data folder, folder writable,
+        enough free space, no switch pending; otherwise refuse with
+        "Tide cannot move its files on this disk. Nothing was
+        changed." and change nothing), WRITE THE JOURNAL FIRST (when it
+        cannot be written: "Tide could not write its notes for starting
+        fresh. Nothing was changed." and nothing has been stopped),
+        then stop sync, listener and alarms, answer the request, close
+        the database and exit with a dedicated exit code (75); the next
+        start rolls the journal forward
+        before the identity is loaded (DC-05 §2.5 b). The supervisor
+        restarts the service once per journal without counting a
+        crash; a failed roll-forward is not restarted in a loop and
+        the user sees a plain message ("Tide could not finish
+        starting fresh. Nothing was deleted. Your files are in
+        <folder>. Close other programs that use Tide's folder and
+        start Tide again."; text per cause, see the exit codes below).
+        The shell does not open the database
+        while a journal is pending. Discovery: the announced instance
+        name derives from the device id, so the shell withdraws the
+        old mDNS announcement before registering the new one
+        (registration is keyed by port and instance name).
+        Exit codes of the service (the shell never restarts the last
+        three in a loop):
+          75  Start fresh journalled; restart at once (exempt once per
+              journal, no crash record).
+          76  a file could not be moved (another program holds it):
+              "Tide could not finish starting fresh. Nothing was
+              deleted. Your files are in <folder>. Close other
+              programs that use Tide's folder and start Tide again."
+          77  the journal is damaged or does not belong to this
+              installation (nothing was moved): "Tide cannot start
+              because the note about starting fresh (the file
+              fresh_start.intent in <folder>) is damaged or does not
+              belong to this installation. Nothing was moved and
+              nothing was deleted. To go on with the data Tide has
+              now, move that one file out of the folder, then start
+              Tide."
+          78  a small file Tide writes at start (warning marker,
+              high-water file) stayed locked after the bounded
+              retries: "Tide could not write its own files in
+              <folder>. Nothing was deleted. Close other programs that
+              use Tide's folder and start Tide again."
+     e) Identity binding and mismatch at start: see DC-05 §2.5 c.
+        Summary: with no trusted peer the identity record is re-bound
+        loudly and the device continues; with trusted peers sync does
+        not start, the calendar is read-only (as in g) and only Start
+        fresh is offered (allowed even with no paired device in that
+        state). Texts: "Tide's identity file was missing. A new
+        identity was created and your calendar was kept. Pair your
+        devices again." and "This calendar data belongs to a
+        different device identity than the key Tide found. Nothing
+        was changed."
+     f) Restore detection (local, no wire change; DC-08 Appendix E):
+        after a peer's HELLO and before any merge, if
+          max(peer.device_clock[self], peer.servable_upto[self])
+            > MAX(local_seq of own rows)
+        the device suspects a restore. A high-water file (DC-05 §2.5
+        d) that is ahead of the database raises the same warning at
+        start-up; that variant has no reporting device. The warning
+        is stored as a local marker file (not in the database, not
+        synced) and survives restarts.
+     g) While the warning is active:
+          - Sync is paused with every paired device, in both
+            directions, including sessions already running (they are
+            ended abruptly). The device makes no outgoing connection
+            and "Sync now" returns the paused reason. It answers an
+            incoming connection by completing the handshake, sending
+            its HELLO and closing, so the other device sees an
+            interrupted session, never a refusal.
+          - The calendar stays visible and is READ-ONLY. Every add,
+            change, delete, undo and import control is disabled and
+            the window shows "Editing is off until you Start fresh."
+            The backend refuses every own change (single guard where
+            local changes are created) with the same text. Applying
+            changes from other devices is unaffected (sync is paused
+            anyway).
+          - Nothing is wiped or renamed automatically.
+          - ONLY Start fresh clears the warning. There is no
+            override button. Unpairing the device that reported it
+            does NOT clear it, and the banner never recommends
+            unpairing.
+     h) Allocation. The next own local_seq is
+        max(MAX own local_seq, device_clock[self], high-water number)
+        + 1. The database runs with PRAGMA synchronous = FULL on every
+        connection that writes, so a power cut cannot silently drop a
+        committed change and so cause a false warning.
+     i) User-visible texts (plain text only, no markup from data).
+        Banner across the top of the calendar window, and the same
+        text in the "This device" block with the button:
+          This device looks like it was restored from an older copy,
+          or it lost its most recent changes.
+          <Laptop> remembers changes made on this device that this
+          device no longer has.
+          If syncing went on, your devices could end up showing
+          different calendars without telling you.
+          Syncing is paused on this device. Your calendar is still
+          here, but editing is off until you Start fresh.
+          [Start fresh...]  [What does this mean?]
+        <Laptop> is the label of the reporting device. The start-up
+        variant drops the second line and says "This device's own
+        records show fewer changes than it wrote before." instead.
+        "What does this mean?":
+          Tide counts the changes each device has made. Your other
+          devices say this device made more changes than it can find
+          now. That happens when the computer or Tide's folder was
+          restored from a backup or a disk copy, or when this device
+          lost its latest changes.
+          Going on as if nothing happened would reuse numbers your
+          other devices already used for different changes.
+          Start fresh gives this device a new identity and an empty
+          calendar, then gets everything back from your other
+          devices. Your current data is kept in a folder named
+          "previous-<date>-<time>" next to Tide's data. Tide never
+          deletes it.
+          Changes made on this device after the restore were never
+          sent to your other devices. They stay only in that saved
+          folder and will not come back into your calendar after
+          Start fresh.
+        The notice id for the banner is "restore_warning" (reserved).
+     j) Lying peer. A paired device can claim a huge number and
+        trigger the warning. Worst case: sync is paused and editing is
+        off until the user acts. A Start fresh on a false warning
+        loses nothing that another device holds; changes no other
+        device held remain only in the saved copy. Never an automatic
+        wipe.
+     k) Known limits of detection (documented to users, see
+        docs/technical-debt.md TD-079): the warning is not raised when
+        the restored device wrote at least as many new changes as it
+        lost before meeting a device that remembers the lost ones;
+        when no device it meets first ever received the lost changes;
+        when the same identity and data are copied to a second
+        computer and both are used; or when no other paired device is
+        reachable. Compaction (DC-06) must be re-checked against this
+        rule if it is ever wired in.
+
+4.17 RETIRED IDENTITY AND COMBINING RULE FOR CUTOFFS
+     (Amendment 2026-11-27, owner-approved design A2)
+
+     a) When a device pairs whose announced name (DC-28) equals the
+        name of an existing paired entry that has NO valid revocation
+        record on this device (that is, it is still trusted), the
+        user is asked once:
+          <Laptop> has just paired as a new device. Is this the same
+          laptop starting fresh? Remove the old entry?
+          If yes, Tide removes the old entry. Everything the old
+          entry made stays here, including changes that have not
+          reached every device yet. The old entry is cut off wherever
+          this removal reaches: this device and the devices this
+          device tells. To remove it everywhere, answer Yes on each
+          of your devices.
+          [Yes, remove the old entry]  [No, keep both]
+        Nothing is removed without the answer. An entry that was
+        already unpaired on purpose (for example a stolen laptop) is
+        never asked about, so a later "yes" cannot undo it. If device
+        names are not available the question is not asked and the old
+        entry is removed manually in Paired Devices.
+     b) "Yes" unpairs the old id as a RETIRED identity: the record is
+        signed as usual with `revoked_after_seq = Number.MAX_SAFE_INTEGER`
+        ("no history is clamped"), and the cutoff read-and-retry step
+        is skipped because that cutoff does not depend on the
+        applied position. The direct link is cut as for any unpair.
+     c) Combining rule (replaces "a device uses the HIGHEST cutoff it
+        holds" in §4.14 a) and DC-05 Appendix A.2). For each revoked
+        device id the effective cutoff is computed from all VALID
+        records held for that id. A record whose `revoked_after_seq`
+        is Number.MAX_SAFE_INTEGER is a retired-identity record. If
+        every valid record for the id is a retired-identity record,
+        the cutoff is Number.MAX_SAFE_INTEGER. Otherwise the cutoff is
+        the HIGHEST of the finite `revoked_after_seq` values (a record
+        without the field contributes 0) and retired-identity records
+        are ignored. A retired-identity record can therefore never
+        lift a cutoff that a real revocation set: a stolen laptop
+        unpaired at 50 stays clamped at 50 even if another device
+        later answers Yes. The order in which records arrive does not
+        matter.
+     d) Scope (owner, 2026-11-27, v1): unpairing cuts only the DIRECT
+        link; a device's later changes can still arrive through
+        another device that stays paired. The removal of a retired
+        identity therefore reaches this device and the devices it
+        tells, nothing more; to remove it completely the user answers
+        Yes (or Unpairs) on every device. How "unpair" works inside a
+        chain is separate work (TD-044, TD-071) and is not changed
+        here. A retired record is permanent and never clamps, so a
+        stolen copy of the old key could inject later changes through
+        a device that still trusts it (the same direct-link-only
+        limitation).
+     e) Ordinary "Unpair" in Paired Devices is unchanged (default
+        cutoff). Used by hand on an old entry it can clamp the lost
+        tail on that device; the question in a) is the supported path.
+
+4.18 RECORDED PRODUCT-OWNER INTERPRETATION OF SPEC §25 AND INVARIANT 10
+     (Amendment 2026-11-27)
+
+     The Architecture Spec v0.3 is frozen and is not edited. This is a
+     recorded product-owner interpretation of it, not a change to it:
+     "Owner 2026-11-27 for v1: restoring a device from a backup is
+     unsupported. Spec §25 ('restore creates a new identity; MUST NOT
+     reuse the backed-up identity') and Invariant 10 are met by the
+     supported procedure (Start fresh = new keypair, new id, empty
+     sync knowledge) and by best-effort detection. A restored
+     installation can run under the backed-up identity until it is
+     warned, and permanently in the cases the documentation lists."
+     Start fresh itself does all that §25 asks (new keypair, new
+     device id, empty database, pair again, old identity not reused
+     afterwards). What is not guaranteed by construction is that a
+     restored installation cannot run under the old identity; that is
+     enforced by procedure plus detection.
 
 ==================================================================
 5. THREAT MODEL (open source: the attacker reads this code)
@@ -610,7 +878,8 @@ conflicts_ui.ts); code is cited by function name, not line number.
 8. DEFERRED ITEMS AND TRIGGER CONDITIONS
 ==================================================================
 
-  T1  In-app "Start fresh" action (new identity + empty database,
+  T1  [SATISFIED 2026-11-27 on owner request; see §4.16.]
+      In-app "Start fresh" action (new identity + empty database,
       old data kept as a renamed backup, DC-15 §3.5 checkbox
       safeguard). TRIGGER: before DC-25 is implemented (once the key
       lives in the OS keystore, renaming the data folder no longer
@@ -694,7 +963,8 @@ conflicts_ui.ts); code is cited by function name, not line number.
     P9  Log format and exclusions [§4.12].
     P10 Refuse same-id re-pair in v1 [refuse; needs O1].
     P11 Path B as a documented manual procedure now; in-app "Start
-        fresh" deferred to T1 [yes].
+        fresh" deferred to T1 [yes]. Amended 2026-11-27: T1 is
+        satisfied, see §4.16.
     P12 History authored by the removed device [cutoff seq in the
         record, §4.14 a); needs O7].
 
@@ -809,7 +1079,7 @@ B.2  WHY NO RULE FOLLOWS FROM APPENDIX A.2 ALONE
 
 B.3  OPTIONS
      For each: new entity / merged entity / delete / clocks / sender.
-     "C" is the highest cutoff held for W (Appendix A.2). "Tainted"
+     "C" is the effective cutoff held for W (Appendix A.2; §4.17 c). "Tainted"
      means the sender's applied_upto[W] > C: it applied W above C.
 
      a) Declared applied frontier, refuse tainted snapshots

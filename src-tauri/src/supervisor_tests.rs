@@ -367,3 +367,80 @@ fn t3b_sync_gate_is_released_and_the_outage_result_reads_exactly_not_responding(
     assert!(!gate.0.load(Ordering::SeqCst), "released on every exit path");
     assert!(run_under_flight(&gate, || 1).is_ok());
 }
+
+// ---------------------------------------------------------------------------------------------
+// A2 (design r3, test plan 20): the shell's supervisor and the two dedicated exit codes of the
+// "Start fresh" identity switch. Real operating-system processes (`sh`) that really exit with the
+// code; the supervisor code under test is the real one. Names used from the design:
+// `crate::supervisor::EXIT_FRESH_START` and `crate::supervisor::EXIT_SWITCH_FAILED`.
+// Not covered here (the design does not say where the supervisor finds the journal file): "exempt
+// once per journal, consumed when the journal is gone".
+// ---------------------------------------------------------------------------------------------
+fn exits_with_then_sleeps(code: i32, spawns: Arc<AtomicU32>) -> Arc<dyn Fn() -> Command + Send + Sync> {
+    Arc::new(move || {
+        let n = spawns.fetch_add(1, Ordering::SeqCst);
+        let mut c = Command::new("sh");
+        if n == 0 {
+            c.arg("-c").arg(format!("sleep 0.5; exit {code}"));
+        } else {
+            c.arg("-c").arg("sleep 120");
+        }
+        c
+    })
+}
+fn a2_start(s: &Scratch, name: &str, code: i32, max_restarts: u32) -> (Arc<Supervisor>, Arc<AtomicU32>, PathBuf) {
+    let log_dir = s.p(&format!("{name}-logs"));
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let spawns = Arc::new(AtomicU32::new(0));
+    let cfg = SupervisorConfig {
+        spawn: exits_with_then_sleeps(code, Arc::clone(&spawns)),
+        log_dir: log_dir.clone(),
+        ping_interval: Duration::from_secs(3600),
+        freeze_threshold: Duration::from_secs(7200),
+        terminate_grace: GRACE,
+        max_restarts,
+        restart_window: Duration::from_secs(600),
+    };
+    let sup = Supervisor::start(cfg, Arc::new(|_: &Value| {}), Arc::new(|_| {})).expect("start supervisor");
+    (sup, spawns, log_dir)
+}
+fn crash_records(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("sidecar-crash-")).count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn a2_t20a_start_fresh_exit_restarts_at_once_without_a_crash_record_even_with_no_restarts_left() {
+    let s = Scratch::new("a2t20a");
+    // max_restarts = 0: an ordinary death would NOT be restarted at all.
+    let (sup, spawns, log_dir) = a2_start(&s, "a", crate::supervisor::EXIT_FRESH_START as i32, 0);
+    let t0 = Instant::now();
+    while spawns.load(Ordering::SeqCst) < 2 && t0.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(spawns.load(Ordering::SeqCst), 2, "the service is started again after the Start fresh exit code");
+    assert_eq!(crash_records(&log_dir), 0, "an identity switch is not a crash: no crash record");
+    assert!(sup.is_alive(), "the new service runs");
+    sup.shutdown();
+}
+
+#[test]
+fn a2_t20b_failed_identity_switch_is_not_restarted_in_a_loop() {
+    let s = Scratch::new("a2t20b");
+    let (sup, spawns, _log_dir) = a2_start(&s, "b", crate::supervisor::EXIT_SWITCH_FAILED as i32, 3);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(spawns.load(Ordering::SeqCst), 1, "no automatic restart after a failed switch (the user is told instead)");
+    assert!(!sup.is_alive(), "nothing is running");
+    sup.shutdown();
+}
+
+#[test]
+fn a2_t20c_the_two_exit_codes_are_distinct_and_not_the_clean_or_generic_codes() {
+    let (a, b) = (crate::supervisor::EXIT_FRESH_START as i32, crate::supervisor::EXIT_SWITCH_FAILED as i32);
+    assert_ne!(a, b);
+    for plain in [0, 1, 2] {
+        assert_ne!(a, plain, "EXIT_FRESH_START must not be a plain code");
+        assert_ne!(b, plain, "EXIT_SWITCH_FAILED must not be a plain code");
+    }
+}

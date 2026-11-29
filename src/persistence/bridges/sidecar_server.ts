@@ -112,7 +112,23 @@ import {
   listRemovedDevices,
 } from "../../security/revocation_store.ts";
 import { canSynchronize, shortDeviceId, type TrustStoreEntry } from "../../security/revocation.ts";
-import { PeerClosedBeforeHelloError, type SessionStats } from "../../sync/sync_engine.ts";
+import { PeerClosedBeforeHelloError, RestoreSuspectedError, type SessionStats } from "../../sync/sync_engine.ts";
+import {
+  EDITING_OFF_TEXT, MARKER_FILE, SENT_MARK_FILE, SYNC_PAUSED_TEXT, RestoreState, StartupFilesError, retryStartupWrite,
+} from "../restore_state.ts";
+import { assertEditingAllowed, setLocalWriteHooks } from "../database.ts";
+import { AnswerStore, NOT_OPEN_TEXT, openQuestions, type SameDeviceQuestion } from "../same_device_question.ts";
+import {
+  EXIT_FRESH_START,
+  EXIT_FILES_LOCKED,
+  NO_PEER_TEXT,
+  exitCodeFor,
+  rollForward,
+  SwitchError,
+  upFrontChecks,
+  writeIntent,
+  type SwitchPaths,
+} from "../identity_switch.ts";
 // TD-006 / DC-16: Tier-1 tracker (in-memory) + state surface for the UI.
 import {
   PeerMisbehaviorTracker,
@@ -132,6 +148,11 @@ export type Dispatcher = (op: string, args: Json) => unknown;
  */
 export function discoveryKickNoticeLine(): string {
   return JSON.stringify({ notice: "discovery_kick" });
+}
+
+/** A2: the restore warning was raised; the window re-reads the state (no names, no counts). */
+export function restoreWarningNoticeLine(): string {
+  return JSON.stringify({ notice: "restore_warning" });
 }
 
 /** DC-26 §3.1 wire format of the data notice (exported for TR-1/TR-3). */
@@ -259,6 +280,125 @@ export class SyncManager {
   urgentPush: (() => void) | undefined;
   /** DC-27 §4.3: live engine sessions per remote device (to end on unpair). */
   private readonly liveSessions = new Map<string, Set<InboundSession>>();
+
+  /**
+   * A2: the local restore-warning state (marker, mismatch, switch in progress). Installed by main() only; without
+   * it (tests that build a SyncManager directly) nothing is ever paused.
+   */
+  restore: RestoreState | undefined;
+  /** A2 (design 2.3): where the identity switch finds the files; installed by main(). */
+  switchPaths: SwitchPaths | undefined;
+  /** A2: called once when a session raised the warning (main() writes the window notice). */
+  onRestoreWarning: (() => void) | undefined;
+  /** A2: stop timers and runtimes before the switch exits (installed by main()). */
+  quiesce: (() => void) | undefined;
+  /** A2: the exit the service performs after the RPC reply has left (installed by main()). */
+  requestExit: ((code: number) => void) | undefined;
+
+  private answerStore: AnswerStore | undefined;
+  private answers(): AnswerStore {
+    return (this.answerStore ??= new AnswerStore(this.restore?.dataDir));
+  }
+
+  /** A2 (design 1.5): the open "same device starting fresh?" questions (derived from the peers table). */
+  sameDeviceQuestions(): SameDeviceQuestion[] {
+    return openQuestions(this.core.db, this.answers());
+  }
+
+  /**
+   * A2 (design 1.5): answer one open question. "yes" removes the old entry as a RETIRED identity (no history is
+   * clamped); "no" keeps both and is remembered, so the question is asked once per pair.
+   */
+  async answerSameDevice(oldId: unknown, newId: unknown, answer: unknown) {
+    if (typeof oldId !== "string" || typeof newId !== "string") throw new Error("old_device_id and new_device_id required");
+    if (answer !== "yes" && answer !== "no") throw new Error('answer must be "yes" or "no"');
+    if (!this.sameDeviceQuestions().some((q) => q.old_device_id === oldId && q.new_device_id === newId)) {
+      throw new Error(NOT_OPEN_TEXT);
+    }
+    if (answer === "no") {
+      this.answers().addNo(oldId, newId);
+      return { ok: true as const, answered: "no" as const };
+    }
+    const out = await this.unpairDevice(oldId, true, { retired: true });
+    return { ok: true as const, answered: "yes" as const, already: out.already };
+  }
+
+  /** A2 (design 1.2): sessions still unwinding (their bookkeeping writes must finish before the database closes). */
+  liveSessionTotal(): number {
+    let n = 0;
+    for (const set of this.liveSessions.values()) n += set.size;
+    return n;
+  }
+
+  /** A2 (design 2.2): sync is paused (warning, mismatch or switch under way). */
+  isPaused(): boolean {
+    return this.restore?.paused() === true;
+  }
+
+  /** A2 (design 2.2, n4): end every live session with a reset, not a drain. Inbound and outgoing alike. */
+  endAllSessions(): void {
+    for (const set of [...this.liveSessions.values()]) {
+      for (const s of [...set]) {
+        try {
+          s.reset();
+        } catch {
+          /* already closed */
+        }
+      }
+    }
+  }
+
+  /** A2 (design 2.6): what device_info shows about the warning and the identity record. */
+  restoreStatus(): {
+    restore_warning: { peerLabel: string | null; peerId: string | null; source: "session" | "startup" } | null;
+    identity_mismatch: { text: string } | null;
+    identity_rebound: boolean;
+    editing_off: boolean;
+  } {
+    const w = this.restore?.warning() ?? null;
+    return {
+      restore_warning:
+        w === null
+          ? null
+          : { peerLabel: w.peerId === null ? null : this.labelOf(w.peerId), peerId: w.peerId, source: w.source },
+      identity_mismatch:
+        this.restore?.mismatch == null
+          ? null
+          : { text: "This calendar data belongs to a different device identity than the key Tide found. Nothing was changed." },
+      identity_rebound: this.restore?.identityRebound === true,
+      editing_off: this.isPaused(),
+    };
+  }
+
+  /**
+   * A2 (design 2.3): the RPC `start_fresh`. Up-front checks, stop, journal, answer; the exit follows the reply.
+   * Refused in a healthy state when no trusted peer exists (m5); allowed in the identity-mismatch state.
+   */
+  startFresh(confirmed: unknown): { ok: true; restarting: true } {
+    if (confirmed !== true) throw new Error("confirmed:true required");
+    if (this.restore === undefined || this.switchPaths === undefined) throw new Error("Start fresh is not available here.");
+    if (this.restore.switching) throw new SwitchError("A fresh start is already under way.");
+    const hasPeer = listTrustedPeers(this.core.db).length > 0;
+    if (!hasPeer && this.restore.mismatch === null) throw new SwitchError(NO_PEER_TEXT);
+    upFrontChecks(this.switchPaths);
+    // 2-3. new identity + journal FIRST: when this fails (plain sentence from writeIntent) nothing has been stopped,
+    // so there is nothing to undo (design n5: no half-done state).
+    writeIntent(this.switchPaths, this.identity.deviceId);
+    // 1. stop sync, listener, alarms; end live sessions; flush the log into the main file. From here on the
+    // journal exists, so even a crash completes the switch at the next start.
+    this.restore.switching = true;
+    this.quiesce?.();
+    this.closeListener();
+    this.endAllSessions();
+    try {
+      this.core.db.pragma("wal_checkpoint(TRUNCATE)");
+    } catch {
+      /* the -wal file travels with the database in the journal's list */
+    }
+    // 4. the exit follows the reply
+    this.requestExit?.(EXIT_FRESH_START);
+    return { ok: true, restarting: true };
+  }
   /**
    * DC-27 P6/V8 + TD-058: per peer, how many of OUR dialed sessions in a row
    * ended "closed after the handshake, before HELLO" (they refused us at
@@ -505,6 +645,8 @@ export class SyncManager {
    */
   plainFailure(err: unknown, peerId: string, inbound = false): string {
     const raw = (e: unknown): string => (e instanceof Error ? e.message : String(e ?? ""));
+    if (err instanceof RestoreSuspectedError) return SYNC_PAUSED_TEXT;
+    if (err instanceof Error && err.message === SYNC_PAUSED_TEXT) return SYNC_PAUSED_TEXT;
     const classify = (text: string, name: string | undefined, midSession = true): string => {
       if (/incompatible version/i.test(text)) {
         return "The other device runs an incompatible version of Tide. Update Tide on both devices to the same version.";
@@ -706,6 +848,16 @@ export class SyncManager {
           );
         }
       }
+      if (this.isPaused()) {
+        // A2 (design 2.2): a paused device makes no outgoing session and answers an incoming one with the paused
+        // close: HELLO, then close. The peer has seen a HELLO, so it counts an interrupted session, never a refusal.
+        if (!inbound) throw new Error(SYNC_PAUSED_TEXT);
+        resetOnFailure = true;
+        closed = true;
+        await session.transport.send({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} });
+        session.done();
+        return { sent: 1, receivedApplied: 0, receivedBuffered: 0, receivedDuplicate: 0, remote_device_id: trustedRemoteId };
+      }
       resetOnFailure = true;
       const revocations = makeDbRevocationChannel(this.core.db, {
         selfDeviceId: this.identity.deviceId,
@@ -723,6 +875,20 @@ export class SyncManager {
         // across sessions.
         peerDeviceId: trustedRemoteId,
         revocations,
+        onRestoreSuspected: (s) => {
+          // A2 (design 2.1/2.2): marker first (the pause must survive a crash), then end every live session.
+          if (this.restore?.raise({ ...s, source: "session", at: Date.now() }) === true) {
+            try {
+              this.onRestoreWarning?.();
+            } catch {
+              /* a notice must never fail a session */
+            }
+          }
+          console.error(
+            `[tide] restore suspected: ${shortDeviceId(trustedRemoteId)} remembers ${s.peerClaim} changes of ours, we hold ${s.ownMax}; sync paused`,
+          );
+          this.endAllSessions();
+        },
       });
       let stats;
       this.trackSession(trustedRemoteId, session);
@@ -944,7 +1110,7 @@ export class SyncManager {
   async unpairDevice(
     deviceId: unknown,
     confirm: unknown,
-    opts: { beforeCommit?: () => void } = {},
+    opts: { beforeCommit?: () => void; retired?: boolean } = {},
   ): Promise<
     | { ok: true; already: true }
     | {
@@ -964,6 +1130,7 @@ export class SyncManager {
       privateKey: this.identity.privateKey,
       hlcNow: () => this.core.hlcNow(),
       beforeCommit: opts.beforeCommit,
+      retired: opts.retired === true,
     });
     if (out.already) {
       console.error(`[tide] unpair: ${shortDeviceId(deviceId)} already revoked; no-op`);
@@ -1293,6 +1460,8 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
       // lives here). The shell reads the file and passes the TEXT; the
       // importer stays fs-free. Report JSON is the truth surface.
       case "import_ics": {
+        // A2: the import reports per-entry failures instead of throwing, so the refusal is made up front.
+        assertEditingAllowed(core.db);
         if (typeof args.ics_text !== "string") {
           fail("import_ics: args.ics_text must be the raw .ics file text");
         }
@@ -1652,6 +1821,8 @@ export async function dialCandidates(
   attempts: DialAttempt[];
   session: Awaited<ReturnType<SyncManager["runEngineSession"]>>;
 }> {
+  // A2 (design 2.2, n1): a paused device makes NO outgoing connection attempt, whatever the trigger.
+  if (sync.isPaused()) throw new Error(SYNC_PAUSED_TEXT);
   const attempts: DialAttempt[] = [];
   // DC-05 B.1b: one count step per attempt, however many addresses refuse.
   const attempt: DialAttemptState = { refusalCounted: false, otherFailure: false };
@@ -1786,6 +1957,8 @@ export function makeSyncDispatcher(
           // DC-21 §3.4/D4: the shell registers mDNS on this port (and
           // re-registers goodbye-first on change).
           listening_port: sync.ensureListener(),
+          // A2 (design 2.6): the restore warning, the identity mismatch, and whether editing is off.
+          ...sync.restoreStatus(),
         };
       }
       // DC-21 §4.3/D7 (bug #1b fix, owner decision B): the shell's manual
@@ -1840,6 +2013,8 @@ export function makeSyncDispatcher(
         return { cancelled: true };
       }
       case "pairing_accept": {
+        // A2 (design 1.2, n1): accepting a code dials the other device; a paused device makes no outgoing connection.
+        if (sync.isPaused()) throw new Error(PAIRING_PAUSED_TEXT);
         if (typeof args.qr_text !== "string")
           throw new Error("qr_text required");
         // Errors: the DC-27 refusal text, or the single DC-05 P13 text for
@@ -2008,7 +2183,19 @@ export function makeSyncDispatcher(
       // DC-27 §4.2/§4.3: Unpair. The sidecar refuses without confirm:true
       // (P2) — the UI's two-step confirmation is not the only guard.
       case "unpair_device": {
+        // `retired` is NOT accepted here (design 4.17a): a retired removal only comes from the answered question.
         return sync.unpairDevice(args.device_id, args.confirm);
+      }
+      // A2 (design 1.5): the open "same device starting fresh?" questions and their answers.
+      case "list_same_device_questions": {
+        return { questions: sync.sameDeviceQuestions() };
+      }
+      case "answer_same_device_question": {
+        return sync.answerSameDevice(args.old_device_id, args.new_device_id, args.answer);
+      }
+      // A2 (design 2.3): the identity switch. The reply leaves first; the exit follows it (see main()).
+      case "start_fresh": {
+        return sync.startFresh(args.confirmed);
       }
       // DC-27 §4.11 / P8: Removed devices + per-peer "told" state.
       case "list_removed_devices": {
@@ -2084,6 +2271,118 @@ export async function handleLine(
   return JSON.stringify(response);
 }
 
+/**
+ * A2 (design 2.7): identity binding in the database, the high-water file and the write hooks. Lives in the service
+ * start-up ONLY, never in EventCore, so every test and tool that builds an EventCore with an arbitrary key is
+ * unaffected (N-M2).
+ */
+export function startupRestoreChecks(
+  db: EventCore["db"],
+  identity: DeviceIdentity,
+  restore: RestoreState,
+  retry: { tries?: number; waitMs?: number } = {},
+): void {
+  const guarded = <T>(file: string, fn: () => T): T => retryStartupWrite(file, fn, retry.tries, retry.waitMs);
+  const ownMax = (): number =>
+    (db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?").get(identity.deviceId) as { m: number }).m;
+  // (a) identity binding
+  const row = db.prepare("SELECT device_id FROM identity WHERE singleton = 1").get() as { device_id: string } | undefined;
+  if (row === undefined) {
+    // Fresh install, after Start fresh, or an existing install on its first start of this build: trust on first use.
+    db.prepare("INSERT INTO identity (singleton, device_id, public_key) VALUES (1, ?, ?)").run(
+      identity.deviceId,
+      Buffer.from(identity.publicKey),
+    );
+  } else if (row.device_id !== identity.deviceId) {
+    if (listTrustedPeers(db).length === 0) {
+      // Nothing is paired that could be hurt: re-bind loudly and go on (the old own rows stay as foreign history).
+      db.prepare("UPDATE identity SET device_id = ?, public_key = ? WHERE singleton = 1").run(
+        identity.deviceId,
+        Buffer.from(identity.publicKey),
+      );
+      restore.identityRebound = true;
+      guarded(SENT_MARK_FILE, () => restore.writeSentMark(0));
+      console.error("[tide] identity file was missing: a new identity was created and the calendar was kept");
+    } else {
+      restore.mismatch = { database_device_id: row.device_id, key_device_id: identity.deviceId };
+      console.error("[tide] this calendar data belongs to a different device identity than the key found; sync is off");
+    }
+  }
+  // (b) the high-water file: a start-up check (no peer needed) and the keeper of the highest own number
+  if (restore.mismatch === null) {
+    const own = ownMax();
+    const mark = restore.readSentMark();
+    if (mark > own) {
+      if (guarded(MARKER_FILE, () => restore.raise({ peerId: null, peerClaim: mark, ownMax: own, source: "startup", at: Date.now() }))) {
+        console.error(`[tide] restore suspected at start: the high-water number ${mark} is ahead of the database (${own}); sync paused`);
+      }
+    } else if (!restore.sentMarkExists() || mark < own) {
+      guarded(SENT_MARK_FILE, () => restore.writeSentMark(own));
+    }
+    restore.flushSentMark();
+    restore.highWater = Math.max(mark, own);
+  }
+  setLocalWriteHooks(db, {
+    editRefusal: () => (restore.paused() ? EDITING_OFF_TEXT : null),
+    seqFloor: () => restore.highWater,
+    afterCommit: (seq, committed) => {
+      if (!committed) {
+        restore.highWaterDirty = true; // settled after the outer transaction ended (settleHighWater)
+        return;
+      }
+      restore.highWater = Math.max(restore.highWater, seq);
+      restore.writeSentMark(restore.highWater);
+    },
+  });
+}
+
+/** Answer to every request that arrives after the Start fresh reply (the window shows it as an error line). */
+export const PAIRING_PAUSED_TEXT = "Pairing is not available while syncing is paused on this device. Start fresh first.";
+export const RESTARTING_TEXT = "Tide is restarting with a new identity. Please wait a moment.";
+
+/**
+ * A2 (design 2.3, step 1): once Start fresh has answered, NO new work may reach the database: every later request
+ * is refused with RESTARTING_TEXT (notifications are dropped), so nothing can hit the database while it closes.
+ * Only a repeated start_fresh passes (it refuses itself).
+ */
+export function makeSwitchGate(restore: Pick<RestoreState, "switching">, inner: Dispatcher): Dispatcher {
+  return (op, args) => {
+    if (!restore.switching || op === "start_fresh") return inner(op, args);
+    if (op === "mdns_event" || op === "mdns_snapshot") return { applied: false };
+    throw new Error(RESTARTING_TEXT);
+  };
+}
+
+/**
+ * A2 (design 2.3, step 4): the controlled exit. New work is already refused (the gate and the editing guard);
+ * wait until the sessions that were reset have finished their own bookkeeping writes, close the database cleanly
+ * (this also removes the -wal/-shm files), and only then exit. The wait is a liveness bound, not a pause: reset
+ * sessions end within a few event-loop turns; after `maxTurns` we close anyway and say so.
+ */
+export async function finishSwitchExit(
+  sync: Pick<SyncManager, "liveSessionTotal">,
+  db: { close(): void },
+  code: number,
+  exit: (code: number) => void,
+  maxTurns = 5000,
+): Promise<void> {
+  // One turn first: requests that arrived with the start_fresh line are answered (refused) before we leave.
+  await new Promise<void>((r) => setImmediate(r));
+  for (let i = 0; sync.liveSessionTotal() > 0; i++) {
+    if (i >= maxTurns) {
+      console.error("[tide] start fresh: sessions did not end in time; closing the database anyway");
+      break;
+    }
+    await new Promise<void>((r) => setImmediate(r));
+  }
+  try {
+    db.close();
+  } catch (e) {
+    console.error("[tide] start fresh: database close failed:", e instanceof Error ? e.message : String(e));
+  }
+  exit(code);
+}
+
 function main(): void {
   // Test seam (SEAMS S-4): shift this process's own clock by a whole number of milliseconds, once, before
   // anything reads it (the reminder runtime receives `now: Date.now` afterwards). Unset or invalid: no change.
@@ -2103,12 +2402,28 @@ function main(): void {
   // deviceId so domain records, the sync engine, and the pairing identity all
   // share ONE producer id. The marker-file fallback in EventCore is never
   // reached here — a single installation can no longer split identities.
-  const syncIdentity = loadOrCreateIdentity(
-    process.env.TIDE_DATA_DIR ??
-      dbPath.replace(/[/\\][^/\\]+$/, "") ?? ".",
-  );
+  const dataDir = process.env.TIDE_DATA_DIR ?? dbPath.replace(/[/\\][^/\\]+$/, "") ?? ".";
+  const switchPaths: SwitchPaths = { dbPath, dataDir };
+  // A2 (design 2.3): finish a pending identity switch BEFORE the key is loaded and before the database opens.
+  let switched = false;
+  try {
+    switched = rollForward(switchPaths);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`[tide] cannot start: ${msg}`);
+    process.exit(exitCodeFor(e));
+  }
+  const syncIdentity = loadOrCreateIdentity(dataDir);
   console.error(`[tide] build ${getBuildInfo().label}`);
-  const core = new EventCore(dbPath, syncIdentity.deviceId);
+  const core = new EventCore(dbPath, syncIdentity.deviceId, { silentDefaultCalendar: switched });
+  const restore = new RestoreState(dataDir);
+  try {
+    startupRestoreChecks(core.db, syncIdentity, restore);
+  } catch (e) {
+    // A2 (design M8): a file Tide must write at start-up stayed locked: loud, plain, and not a crash loop.
+    console.error(`[tide] cannot start: ${e instanceof StartupFilesError ? e.message : e instanceof Error ? e.message : String(e)}`);
+    process.exit(e instanceof StartupFilesError ? EXIT_FILES_LOCKED : 1);
+  }
   // DC-22 / TD-073: rebuild reminder rows from reminder changes already in
   // history (idempotent; every start, before the first alarm check).
   try {
@@ -2122,6 +2437,9 @@ function main(): void {
     console.error("[tide] reminder replay failed:", err instanceof Error ? err.message : String(err));
   }
   const sync = new SyncManager(core, syncIdentity);
+  sync.restore = restore;
+  sync.switchPaths = switchPaths;
+  sync.onRestoreWarning = () => process.stdout.write(restoreWarningNoticeLine() + "\n");
   // DC-26 §3.1/§3.2: id-less NDJSON notice on the same stdout channel as RPC
   // responses (one write per line, so lines never interleave). Count only:
   // no titles, entity ids or device ids (TR-3).
@@ -2151,7 +2469,8 @@ function main(): void {
   };
   // Review r1 M3: a rise held back by the 15-minute gap must not depend on a
   // later session applying data; re-check once a minute (two COUNT queries).
-  setInterval(() => attention.check(), 60_000).unref();
+  const attentionTimer = setInterval(() => attention.check(), 60_000);
+  attentionTimer.unref();
   const dispatch = makeDispatcher(core);
   // DC-21 D2: ONE endpoint cache; declared before the sync dispatcher so the
   // sync_endpoints op (bug #1b) resolves against the same cache the
@@ -2194,7 +2513,8 @@ function main(): void {
     op === "dismiss_quarantine_warning" ||
     op === "peer_state" || op === "list_paired_devices" ||
     op === "reset_peer_state" || op === "unblock_peer" ||
-    op === "unpair_device" || op === "list_removed_devices" ||
+    op === "unpair_device" || op === "list_removed_devices" || op === "start_fresh" ||
+    op === "list_same_device_questions" || op === "answer_same_device_question" ||
     // DC-28: own name (shell-only) + local nickname
     op === "set_device_name" || op === "set_peer_nickname"
       ? syncDispatch(op, args)
@@ -2271,14 +2591,27 @@ function main(): void {
     return combined(op, args);
   };
   const rl = createInterface({ input: process.stdin });
+  const gated: Dispatcher = makeSwitchGate(restore, (op, args) => withAttention(op, args));
+  // A2 (design 2.3 step 4): set by start_fresh once the journal is on disk; the exit follows ITS reply.
+  let pendingExit: number | null = null;
+  const isStartFresh = (l: string): boolean => /"op"\s*:\s*"start_fresh"/.test(l);
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    void handleLine(withAttention, trimmed).then((out) => {
+    void handleLine(gated, trimmed).then((out) => {
+      try {
+        restore.settleHighWater(core.db, syncIdentity.deviceId); // before the reply: the file is current when the window sees it
+      } catch (e) {
+        // A safeguard file must never swallow the reply: say it loudly and go on.
+        console.error("[tide] high-water file not updated:", e instanceof Error ? e.message : String(e));
+      }
+      const exitCode = pendingExit !== null && isStartFresh(trimmed) ? pendingExit : null;
       // DC-21 §3.2(a): notifications return "" — write nothing (an empty
       // stdout line would corrupt the request/response id correlation on
       // the Rust reader side).
-      if (out !== "") process.stdout.write(out + "\n");
+      const leave = (): void => void finishSwitchExit(sync, core.db, exitCode!, (c) => process.exit(c));
+      if (out !== "") process.stdout.write(out + "\n", exitCode === null ? undefined : leave);
+      else if (exitCode !== null) leave();
     });
   });
   // DC-13 §5/§7 runtime: timers drive the pure Scheduler (debounced push,
@@ -2319,6 +2652,8 @@ function main(): void {
     listPeers: () => {
       // pkg10 review F6: ONE query per decision pass, not N+1.
       const peers = listTrustedPeers(core.db);
+      // A2 (design 2.2, n1): a paused device dials nobody.
+      if (sync.isPaused()) return [];
       return peers.map((p) => ({
         deviceId: p.device_id,
         candidates: candidatesForPeer(endpointCache, p),
@@ -2333,7 +2668,17 @@ function main(): void {
   // (Rust shell, after an options-window Save) can live-apply S1-S3
   // without a restart.
   schedulerHandle = schedulerRuntime;
+  // A2 (design 2.3 step 1): Start fresh stops the timers and the scheduler, then the exit follows the reply.
+  sync.quiesce = () => {
+    clearInterval(reminderTimer);
+    clearInterval(attentionTimer);
+    schedulerRuntime.stop();
+  };
+  sync.requestExit = (code) => {
+    pendingExit = code;
+  };
   rl.on("close", () => {
+    restore.flushSentMark();
     // Parent GUI closed our stdin — it is dead or dying (hard kill included:
     // no Rust Drop runs there, but the pipe still EOFs). Close the sync
     // listener (hygiene; established sockets are NOT drained — see

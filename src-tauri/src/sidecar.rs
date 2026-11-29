@@ -142,6 +142,14 @@ impl Sidecar {
         }
     }
 
+    /// The exit code once the process has exited normally (None while it runs, or when it was killed by a signal).
+    pub fn exit_code(&self) -> Option<i32> {
+        match self.child.lock().unwrap().try_wait() {
+            Ok(Some(status)) => status.code(),
+            _ => None,
+        }
+    }
+
     /// DC-13 A.2: stop a frozen service. Terminate, wait up to `grace`, then kill; always reaps.
     pub fn stop(&self, grace: Duration) {
         #[cfg(unix)]
@@ -290,7 +298,10 @@ impl Sidecar {
         const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
         let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
         loop {
-            match self.child.lock().unwrap().try_wait() {
+            // The guard must not live through the match: the kill arm below locks again (it deadlocked on a
+            // child that ignores the EOF, which only a test child that is not the real service ever did).
+            let waited = self.child.lock().unwrap().try_wait();
+            match waited {
                 Ok(Some(_status)) => return, // exited cleanly on EOF
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {

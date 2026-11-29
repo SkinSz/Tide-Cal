@@ -87,21 +87,26 @@ export function listValidRevocations(db: Database): SignedRevocation[] {
 }
 
 /**
- * DC-05 Appendix A.2: per revoked producer, the HIGHEST cutoff among the
- * valid records held. A record signed without revoked_after_seq contributes
- * 0 (no history accepted on its authority alone). Keyed by RECORDS, not by
- * peers.status, so a device that never paired the revoked id (fresh start,
- * new third device) applies the same rule (DC-27 TR-12).
+ * DC-05 Appendix A.2 (amended, A2 design 7.1a): per revoked producer, computed from all VALID records held.
+ * A record signed without revoked_after_seq contributes 0 (no history accepted on its authority alone). A record with
+ * Number.MAX_SAFE_INTEGER is a RETIRED-IDENTITY record ("no history is clamped"): if EVERY valid record for the id is
+ * one, the cutoff is Number.MAX_SAFE_INTEGER; otherwise it is the HIGHEST finite cutoff and retired records are
+ * ignored, so a retired record can never lift a cutoff that a real revocation set. Keyed by RECORDS, not by
+ * peers.status, so a device that never paired the revoked id applies the same rule (DC-27 TR-12).
  */
+export const RETIRED_CUTOFF = Number.MAX_SAFE_INTEGER;
 export function revokedCutoffs(db: Database): Map<string, number> {
   const rows = db
     .prepare(
-      `SELECT revoked_device_id AS d, MAX(COALESCE(revoked_after_seq, 0)) AS c
+      `SELECT revoked_device_id AS d,
+              COUNT(*) AS total,
+              SUM(CASE WHEN revoked_after_seq >= ${RETIRED_CUTOFF} THEN 1 ELSE 0 END) AS retired,
+              MAX(CASE WHEN revoked_after_seq >= ${RETIRED_CUTOFF} THEN 0 ELSE COALESCE(revoked_after_seq, 0) END) AS finite
        FROM revocation_records WHERE verification_state = 'valid'
        GROUP BY revoked_device_id`,
     )
-    .all() as Array<{ d: string; c: number }>;
-  return new Map(rows.map((r) => [r.d, r.c]));
+    .all() as Array<{ d: string; total: number; retired: number; finite: number }>;
+  return new Map(rows.map((r) => [r.d, r.retired === r.total ? RETIRED_CUTOFF : r.finite]));
 }
 
 /**
@@ -386,6 +391,12 @@ export async function unpairLocal(
     hlcNow: () => number;
     /** Test-only fault injection: runs as the last step inside the transaction. */
     beforeCommit?: () => void;
+    /**
+     * A2 (design 1.5): remove a RETIRED identity (the same device started fresh). The record carries
+     * revoked_after_seq = Number.MAX_SAFE_INTEGER (no history is clamped) and, because that cutoff does not depend
+     * on applied_upto, the readCutoff retry is skipped.
+     */
+    retired?: boolean;
   },
 ): Promise<UnpairOutcome> {
   const statusOf = db.prepare("SELECT status FROM peers WHERE device_id = ?");
@@ -393,7 +404,9 @@ export async function unpairLocal(
     "SELECT applied_through FROM applied_upto WHERE producer_device_id = ?",
   );
   const readCutoff = (): number =>
-    ((cutoffOf.get(opts.deviceId) as { applied_through: number } | undefined)
+    opts.retired === true
+      ? RETIRED_CUTOFF
+      : ((cutoffOf.get(opts.deviceId) as { applied_through: number } | undefined)
       ?.applied_through ?? 0);
   if (opts.deviceId === opts.selfDeviceId) {
     throw new UnpairError("ERR_NOT_PAIRED", "this device cannot unpair itself");

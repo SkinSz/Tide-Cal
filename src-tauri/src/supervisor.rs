@@ -20,6 +20,36 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const NOT_RESPONDING: &str = "Background service not responding";
+/// A2 (design 2.3, 2.5): the service exits with this code right after it journalled "Start fresh"; the shell
+/// restarts it at once (exempt from `max_restarts` ONCE per journal, no crash record). Same value as the backend.
+pub const EXIT_FRESH_START: u8 = 75;
+/// A2: the service refused to start because the identity switch could not finish (damaged journal, a file that
+/// could not be moved). Not restarted in a loop: the shell tells the user instead.
+pub const EXIT_SWITCH_FAILED: u8 = 76;
+/// A2 (design n6): the journal is damaged or foreign; nothing was moved. Not restarted.
+pub const EXIT_JOURNAL_DAMAGED: u8 = 77;
+/// A2 (design M8): Tide's own small files could not be written at start-up. Not restarted in a loop.
+pub const EXIT_FILES_LOCKED: u8 = 78;
+
+/// Why the service refused to start (the shell words each cause differently, design n6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchCause {
+    /// A file could not be moved (another program holds it).
+    FilesBusy,
+    /// The journal does not belong to this installation or is damaged.
+    JournalDamaged,
+    /// A file Tide writes at start-up stayed locked.
+    StartupFiles,
+}
+
+fn switch_cause(code: Option<i32>) -> Option<SwitchCause> {
+    match code {
+        Some(c) if c == EXIT_SWITCH_FAILED as i32 => Some(SwitchCause::FilesBusy),
+        Some(c) if c == EXIT_JOURNAL_DAMAGED as i32 => Some(SwitchCause::JournalDamaged),
+        Some(c) if c == EXIT_FILES_LOCKED as i32 => Some(SwitchCause::StartupFiles),
+        _ => None,
+    }
+}
 /// DC-13 A.3: keep only the newest records.
 const MAX_CRASH_RECORDS: usize = 50;
 /// How often the monitor looks at the process (death is noticed within this, far below 2 s).
@@ -39,6 +69,8 @@ pub struct SupervisorConfig {
 pub enum SupervisorEvent {
     Restarted { count: u32 },
     RestartsExhausted,
+    /// A2: the service exited with EXIT_SWITCH_FAILED; no restart.
+    SwitchFailed(SwitchCause),
 }
 
 struct Shared {
@@ -47,6 +79,10 @@ struct Shared {
     events: Arc<dyn Fn(SupervisorEvent) + Send + Sync>,
     current: Mutex<Option<Arc<Sidecar>>>,
     shutdown: AtomicBool,
+    /// A2: the identity-switch journal file, when the shell knows it (None: every Start fresh exit is exempt).
+    journal: Mutex<Option<PathBuf>>,
+    /// A2: the exemption of the journal now pending was used; it is renewed once the journal file is gone.
+    fresh_exemption_used: AtomicBool,
 }
 
 pub struct Supervisor {
@@ -66,6 +102,8 @@ impl Supervisor {
             events,
             current: Mutex::new(Some(Arc::new(first))),
             shutdown: AtomicBool::new(false),
+            journal: Mutex::new(None),
+            fresh_exemption_used: AtomicBool::new(false),
         });
         let monitor = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -73,6 +111,12 @@ impl Supervisor {
             .spawn(move || monitor_loop(monitor))
             .map_err(|e| format!("spawn supervisor thread: {e}"))?;
         Ok(Arc::new(Supervisor { shared }))
+    }
+
+    /// A2: tell the supervisor where the identity-switch journal lives, so the restart exemption of
+    /// EXIT_FRESH_START is once per journal (it is renewed when the file is gone).
+    pub fn set_switch_journal(&self, path: PathBuf) {
+        *self.shared.journal.lock().unwrap() = Some(path);
     }
 
     fn current(&self) -> Option<Arc<Sidecar>> {
@@ -175,6 +219,7 @@ fn monitor_loop(sh: Arc<Shared>) {
         let Some(sc) = sh.current.lock().unwrap().clone() else {
             return; // exhausted: nothing left to supervise
         };
+        renew_fresh_exemption(&sh);
         if !watched.as_ref().map(|w| Arc::ptr_eq(w, &sc)).unwrap_or(false) {
             watched = Some(Arc::clone(&sc));
             last_ping_sent = Instant::now();
@@ -207,7 +252,8 @@ fn monitor_loop(sh: Arc<Shared>) {
             }
         };
         let Some(cause) = cause else { continue };
-        if !handle_death(&sh, sc, cause, &mut restarts) {
+        let exit_code = sc.exit_code();
+        if !handle_death(&sh, sc, cause, exit_code, &mut restarts) {
             return;
         }
     }
@@ -215,7 +261,37 @@ fn monitor_loop(sh: Arc<Shared>) {
 
 /// One death: take the service out of use, stop it if needed, record, restart or give up.
 /// Returns false when supervision ended (exhausted or shut down).
-fn handle_death(sh: &Arc<Shared>, dead: Arc<Sidecar>, mut cause: String, restarts: &mut VecDeque<Instant>) -> bool {
+/// A2: the exemption of EXIT_FRESH_START is once per journal: it is used when the first such exit is seen and
+/// renewed when the journal file is gone (the switch finished). Without a known journal path it renews at once.
+fn renew_fresh_exemption(sh: &Shared) {
+    if !sh.fresh_exemption_used.load(Ordering::SeqCst) {
+        return;
+    }
+    let gone = match sh.journal.lock().unwrap().as_ref() {
+        Some(p) => !p.exists(),
+        None => true,
+    };
+    if gone {
+        sh.fresh_exemption_used.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A2: true when this exit is a Start fresh exit that may restart without counting (once per journal).
+fn take_fresh_exemption(sh: &Shared, exit_code: Option<i32>) -> bool {
+    if exit_code != Some(EXIT_FRESH_START as i32) {
+        return false;
+    }
+    renew_fresh_exemption(sh);
+    !sh.fresh_exemption_used.swap(true, Ordering::SeqCst)
+}
+
+fn handle_death(
+    sh: &Arc<Shared>,
+    dead: Arc<Sidecar>,
+    mut cause: String,
+    exit_code: Option<i32>,
+    restarts: &mut VecDeque<Instant>,
+) -> bool {
     loop {
         // Out of use first: new and in-flight requests now answer NOT_RESPONDING.
         {
@@ -233,19 +309,33 @@ fn handle_death(sh: &Arc<Shared>, dead: Arc<Sidecar>, mut cause: String, restart
         if sh.shutdown.load(Ordering::SeqCst) {
             return false;
         }
+        if let Some(cause_kind) = switch_cause(exit_code) {
+            // A2: the identity switch could not finish. A restart would fail the same way: no loop, the shell tells the user.
+            log::error!("background service could not finish starting fresh ({cause}); not restarting");
+            (sh.events)(SupervisorEvent::SwitchFailed(cause_kind));
+            return false;
+        }
+        let fresh = take_fresh_exemption(sh, exit_code);
         let now = Instant::now();
         while restarts.front().map(|t| now.duration_since(*t) > sh.cfg.restart_window).unwrap_or(false) {
             restarts.pop_front();
         }
-        let will_restart = (restarts.len() as u32) < sh.cfg.max_restarts;
-        write_crash_record(&sh.cfg.log_dir, &cause, &dead.stderr_tail(), restarts.len() as u32, sh.cfg.max_restarts, will_restart);
+        let will_restart = fresh || (restarts.len() as u32) < sh.cfg.max_restarts;
+        if !fresh {
+            write_crash_record(&sh.cfg.log_dir, &cause, &dead.stderr_tail(), restarts.len() as u32, sh.cfg.max_restarts, will_restart);
+        }
         if !will_restart {
             log::error!("background service stopped ({cause}); automatic restarts used up");
             (sh.events)(SupervisorEvent::RestartsExhausted);
             return false;
         }
-        restarts.push_back(now);
-        log::warn!("background service stopped ({cause}); restarting");
+        if fresh {
+            // A2: an identity switch is not a crash: no record, not counted against the restart budget.
+            log::info!("background service left for a fresh start; starting it again");
+        } else {
+            restarts.push_back(now);
+            log::warn!("background service stopped ({cause}); restarting");
+        }
         // The shutdown flag is re-checked under the `current` lock right before the spawn: a quit
         // that arrives during the stop window must not start a new service (shutdown() sets the
         // flag, then takes this same lock, so it either is seen here or waits for the install below).

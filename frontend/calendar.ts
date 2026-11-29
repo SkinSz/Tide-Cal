@@ -1,4 +1,5 @@
 // Tide calendar grid: month view and week view, vanilla TS DOM rendering.
+import { isEditingOff } from "./editing_state.ts";
 import type { CalendarEvent } from "./store.ts";
 import { listEvents, listSeries, updateEvent, deleteEvent, type SeriesRow } from "./store.ts";
 import { recurrenceBadge, type SeriesInfo } from "./recurrence.ts";
@@ -384,6 +385,7 @@ export function isDragging(): boolean {
 }
 
 function deleteSelected(chip: HTMLElement): void {
+  if (isEditingOff()) return; // A2: no deleting while editing is off
   const ev = selectedEvent;
   if (!ev || chip.dataset.eventId !== ev.id) return;
   if (chip.dataset.deleteArmed !== "1") {
@@ -489,6 +491,10 @@ function updateDragGhost(col: HTMLElement, clientY: number, durMin: number): voi
 function wireDrag(chip: HTMLElement, ev: CalendarEvent): void {
   chip.draggable = true;
   chip.addEventListener("dragstart", (e) => {
+    if (isEditingOff()) {
+      e.preventDefault(); // A2: no moving while editing is off
+      return;
+    }
     dragEvent = ev;
     e.dataTransfer?.setData("text/plain", ev.id);
     if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";

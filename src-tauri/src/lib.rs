@@ -38,6 +38,9 @@ mod supervisor;
 mod supervisor_tests;
 #[cfg(all(test, feature = "supervision_tests"))]
 mod supervisor_listener_tests;
+// A2 (Start fresh): builder tests for the exit-code handling of the supervisor.
+#[cfg(all(test, feature = "supervision_tests"))]
+mod supervisor_a2_extra_tests;
 mod mdns_service;
 // DC-24 §6 (2026-10-11): Windows firewall ruleset check/create. Windows-only
 // module (cfg(windows) inside); check_rules() runs at startup, create_rules()
@@ -172,10 +175,47 @@ fn sync_outage_results(peers: &[(String, String)]) -> serde_json::Value {
     )
 }
 
+/// A2: name of the identity-switch journal inside the data folder (same as the backend's INTENT_FILE).
+const SWITCH_JOURNAL: &str = "fresh_start.intent";
+
+/// A2: true while a "Start fresh" journal sits next to the database.
+fn switch_journal_pending(db_path: &std::path::Path) -> bool {
+    db_path.parent().map(|d| d.join(SWITCH_JOURNAL).exists()).unwrap_or(false)
+}
+
+/// A2 (design 2.5, n6): what the user is told when the service refused to start because of the identity switch or
+/// one of its own files. Plain words, one text per cause, never silent. A damaged journal says what is wrong and
+/// what the user can do; it does not tell them to just try again (that would fail the same way).
+fn switch_failed_message(data_dir: &std::path::Path, cause: supervisor::SwitchCause) -> String {
+    match cause {
+        supervisor::SwitchCause::FilesBusy => format!(
+            "Tide could not finish starting fresh. Nothing was deleted. Your files are in {}. \
+             Close other programs that use Tide's folder and start Tide again.",
+            data_dir.display()
+        ),
+        supervisor::SwitchCause::JournalDamaged => format!(
+            "Tide cannot start because the note about starting fresh (the file {SWITCH_JOURNAL} in {}) is damaged \
+             or does not belong to this installation. Nothing was moved and nothing was deleted. \
+             To go on with the data Tide has now, move that one file out of the folder, then start Tide.",
+            data_dir.display()
+        ),
+        supervisor::SwitchCause::StartupFiles => format!(
+            "Tide could not write its own files in {}. Nothing was deleted. \
+             Close other programs that use Tide's folder and start Tide again.",
+            data_dir.display()
+        ),
+    }
+}
+
 /// (device_id, label) of every trusted paired device, read straight from the database file; used
 /// only while the service cannot answer. Label as the service shows it: nickname, else the name
 /// the device announced, else "Device <short id>".
 fn paired_devices_from_db(db_path: &std::path::Path) -> Vec<(String, String)> {
+    // A2 (design 2.3 b): while an identity switch is pending the shell must not open the database (the file is
+    // about to be moved; on Windows an open handle would block the move).
+    if switch_journal_pending(db_path) {
+        return Vec::new();
+    }
     let Ok(conn) = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1093,7 +1133,7 @@ async fn sync_op(
     op: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    const ALLOWED: [&str; 30] = [
+    const ALLOWED: [&str; 33] = [
         "device_info",
         // TD-104: which commit the backend was built from (About screen).
         "build_info",
@@ -1139,6 +1179,12 @@ async fn sync_op(
         // DC-20 §7.1 live-apply: options-window Save pushes scheduler
         // settings to the already-running scheduler runtime.
         "update_settings",
+        // A2 (design 2.3): Start fresh, the crash-safe identity switch. The sidecar refuses without
+        // confirmed:true, and exits right after its reply (the supervisor restarts it).
+        "start_fresh",
+        // A2 (design 1.5): "Is this the same device starting fresh?" list + answer.
+        "list_same_device_questions",
+        "answer_same_device_question",
     ];
     if !ALLOWED.contains(&op.as_str()) {
         return Err(format!("op not allowed over this command: {op}"));
@@ -1519,6 +1565,14 @@ fn mdns_reregister_needed(registered: u16, reported: u16) -> bool {
     reported != 0 && reported != registered
 }
 
+/// A2 (design 2.5, M2/n2): the registration key is (port, instance name). A new identity has a new instance name
+/// on the SAME port, which the port-only rule missed.
+#[cfg_attr(not(feature = "mdns"), allow(dead_code))]
+fn mdns_registration_changed(registered: (u16, &str), reported: (u16, &str)) -> bool {
+    mdns_reregister_needed(registered.0, reported.0)
+        || (reported.0 != 0 && !reported.1.is_empty() && reported.1 != registered.1)
+}
+
 /// (instance name, port, TXT records) out of a device_info answer; None without port/instance.
 #[cfg_attr(not(feature = "mdns"), allow(dead_code))]
 fn mdns_registration_from_info(
@@ -1549,6 +1603,9 @@ fn bring_listener_back(sc: &supervisor::Supervisor) -> Result<serde_json::Value,
 /// port re-registers.
 #[cfg(feature = "mdns")]
 static REGISTERED_MDNS_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+/// A2: the instance name announced with that port (empty = never).
+#[cfg(feature = "mdns")]
+static REGISTERED_MDNS_INSTANCE: Mutex<String> = Mutex::new(String::new());
 
 /// DC-21 §6.3 / DC-28: hand a restarted service the saved own name and the current browse snapshot.
 fn replay_after_restart(app: &AppHandle) {
@@ -1560,11 +1617,18 @@ fn replay_after_restart(app: &AppHandle) {
         Ok(info) => {
             let port = info["listening_port"].as_u64().unwrap_or(0) as u16;
             #[cfg(feature = "mdns")]
-            if mdns_reregister_needed(REGISTERED_MDNS_PORT.load(Ordering::SeqCst), port) {
+            if mdns_registration_changed(
+                (REGISTERED_MDNS_PORT.load(Ordering::SeqCst), REGISTERED_MDNS_INSTANCE.lock().unwrap().as_str()),
+                (port, info["instance_name"].as_str().unwrap_or("")),
+            ) {
                 if let Some((instance, port, txt)) = mdns_registration_from_info(&info) {
                     let host_label = tide_discovery::host_label_for(&instance);
+                    // register() withdraws the previous announcement first when the instance name changed.
                     match mdns_register_shared(app, &instance, port, &txt, &host_label) {
-                        Ok(()) => REGISTERED_MDNS_PORT.store(port, Ordering::SeqCst),
+                        Ok(()) => {
+                            REGISTERED_MDNS_PORT.store(port, Ordering::SeqCst);
+                            *REGISTERED_MDNS_INSTANCE.lock().unwrap() = instance;
+                        }
                         Err(e) => log::warn!("mdns re-registration after restart failed: {e}"),
                     }
                 }
@@ -1934,6 +1998,10 @@ pub fn run() {
                                     serde_json::json!({ "applied": applied }),
                                 );
                             }
+                            // A2: the backend raised the restore warning; the window re-reads its state.
+                            Some("restore_warning") => {
+                                let _ = notice_app.emit("tide://restore-warning", serde_json::json!({}));
+                            }
                             // DC-11 A.2: a paired peer was unreachable in a
                             // background pass; BrowseService rate-limits.
                             Some("discovery_kick") => {
@@ -1947,6 +2015,7 @@ pub fn run() {
                     // DC-13 A.5: what the window is told; DC-21 §6.3: a restarted service gets
                     // the saved device name and the browse snapshot again.
                     let events_app = app.handle().clone();
+                    let switch_data_dir = data_dir.clone();
                     let events: Arc<dyn Fn(supervisor::SupervisorEvent) + Send + Sync> =
                         Arc::new(move |ev| match ev {
                             supervisor::SupervisorEvent::Restarted { count } => {
@@ -1958,6 +2027,18 @@ pub fn run() {
                             }
                             supervisor::SupervisorEvent::RestartsExhausted => {
                                 let _ = events_app.emit("tide://service-exhausted", json!({}));
+                            }
+                            supervisor::SupervisorEvent::SwitchFailed(cause) => {
+                                // A2 (n6): never a silent exit. The log line has the same cause.
+                                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                                let text = switch_failed_message(&switch_data_dir, cause);
+                                log::error!("{text}");
+                                events_app
+                                    .dialog()
+                                    .message(text)
+                                    .kind(MessageDialogKind::Error)
+                                    .title("Tide")
+                                    .show(|_| {});
                             }
                         });
                     let cfg = supervisor::SupervisorConfig {
@@ -1971,6 +2052,7 @@ pub fn run() {
                     };
                     match supervisor::Supervisor::start(cfg, notices, events) {
                         Ok(sc) => {
+                            sc.set_switch_journal(data_dir.join(SWITCH_JOURNAL));
                             match sc.ping() {
                                 Ok(_) => log::info!(
                                     "tide sidecar ready at {}",
@@ -2047,7 +2129,10 @@ pub fn run() {
                                         log::warn!("mdns service registration failed: {e} (browsing still active; peers must have a last-known endpoint to reach us)");
                                     } else {
                                         #[cfg(feature = "mdns")]
-                                        REGISTERED_MDNS_PORT.store(port, Ordering::SeqCst);
+                                        {
+                                            REGISTERED_MDNS_PORT.store(port, Ordering::SeqCst);
+                                            *REGISTERED_MDNS_INSTANCE.lock().unwrap() = instance.clone();
+                                        }
                                         log::info!("mdns service registered: {instance} on port {port}");
                                     }
                                 }
@@ -2688,6 +2773,62 @@ mod stepa_review_fix_tests {
         );
         assert!(paired_devices_from_db(&dir.join("missing.db")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A2 (M2/n2): the registration key is (port, instance name): a new identity on the same port re-registers.
+    #[test]
+    fn a2_mdns_registration_key_is_port_and_instance() {
+        assert!(!mdns_registration_changed((47471, "a"), (47471, "a")));
+        assert!(mdns_registration_changed((47471, "a"), (47471, "b")), "same port, new identity");
+        assert!(mdns_registration_changed((47471, "a"), (47472, "a")));
+        assert!(mdns_registration_changed((0, ""), (47471, "a")), "never registered");
+        assert!(!mdns_registration_changed((47471, "a"), (0, "b")), "no port reported: nothing to announce");
+        assert!(!mdns_registration_changed((47471, "a"), (47471, "")), "no name reported: no change");
+    }
+
+    /// A2 (M8): while a switch journal is pending the shell opens no database, even if the file exists.
+    #[test]
+    fn a2_shell_opens_no_database_while_the_switch_journal_is_pending() {
+        let dir = std::env::temp_dir().join(format!("tide-a2-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tide-domain.db");
+        {
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE peers (device_id TEXT, display_name TEXT, announced_name TEXT, status TEXT, paired_at INTEGER);
+                 INSERT INTO peers VALUES ('aaaaaaaa11','Nick',NULL,'trusted',1);",
+            )
+            .unwrap();
+        }
+        assert_eq!(paired_devices_from_db(&p).len(), 1, "control: readable without a journal");
+        assert!(!switch_journal_pending(&p));
+        std::fs::write(dir.join(SWITCH_JOURNAL), "{}").unwrap();
+        assert!(switch_journal_pending(&p));
+        assert!(paired_devices_from_db(&p).is_empty(), "journal pending: the database is not opened");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A2 (n6): the failure text is plain words, names the folder, and carries no internal jargon.
+    #[test]
+    fn a2_switch_failed_message_is_plain_and_names_the_folder() {
+        use supervisor::SwitchCause::*;
+        let dir = std::path::Path::new("/tmp/tide-data");
+        for cause in [FilesBusy, JournalDamaged, StartupFiles] {
+            let m = switch_failed_message(dir, cause);
+            assert!(m.contains("/tmp/tide-data"), "{cause:?} names the folder");
+            assert!(m.contains("Nothing was") || m.contains("nothing was"), "{cause:?} says nothing was lost");
+            assert!(!m.contains("sidecar") && !m.contains("DC-"), "{cause:?}: no internal jargon");
+        }
+        let busy = switch_failed_message(dir, FilesBusy);
+        assert!(busy.starts_with("Tide could not finish starting fresh. Nothing was deleted."));
+        assert!(busy.contains("Close other programs that use Tide's folder and start Tide again."));
+        let bad = switch_failed_message(dir, JournalDamaged);
+        assert!(bad.contains("damaged or does not belong to this installation"), "says what is wrong");
+        assert!(bad.contains("move that one file out of the folder"), "says what the user can do");
+        assert!(!bad.to_lowercase().contains("try again") && !bad.contains("and start Tide again"), "never just 'retry'");
+        let files = switch_failed_message(dir, StartupFiles);
+        assert!(files.contains("could not write its own files"));
     }
 
     /// bring_listener_back re-registration decision and payload (the mDNS daemon itself needs a

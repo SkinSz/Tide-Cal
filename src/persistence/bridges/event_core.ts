@@ -10,7 +10,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { openDatabase, createLocalChange } from "../database.ts";
+import { openDatabase, createLocalChange, assertEditingAllowed } from "../database.ts";
 
 export interface CalendarEvent {
   id: string;
@@ -413,13 +413,28 @@ export class EventCore {
     return this.hlc.now();
   }
 
-  constructor(dbPath: string, deviceId?: string) {
+  constructor(dbPath: string, deviceId?: string, opts: { silentDefaultCalendar?: boolean } = {}) {
     this.dbPath = dbPath;
     this.db = openDatabase({ path: dbPath });
     // Explicit id keeps one device = ONE identity across core + sync engine;
     // the marker-file fallback stays for legacy/standalone constructions.
     this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath);
-    this.ensureDefaultCalendar();
+    if (opts.silentDefaultCalendar === true) this.ensureDefaultCalendarSilently();
+    else this.ensureDefaultCalendar();
+  }
+
+  /**
+   * A2 (Start fresh): the first start of a NEW identity writes no change at all (its calendar must hold exactly what
+   * the other devices send back, none under the new id). The default calendar row, which events reference, is created
+   * without a change record and with hlc 0, so the calendar change that arrives from the other devices wins.
+   */
+  private ensureDefaultCalendarSilently(): void {
+    this.db
+      .prepare(
+        `INSERT INTO calendars (calendar_id, title, color, created_hlc, updated_hlc)
+         VALUES (?, 'My Calendar', NULL, 0, 0) ON CONFLICT(calendar_id) DO NOTHING`,
+      )
+      .run(DEFAULT_CALENDAR_ID);
   }
 
   get selfDeviceId(): string {
@@ -515,6 +530,7 @@ export class EventCore {
 
   /** Remove ALL of the event's reminders (member_remove each). Idempotent. */
   clearReminder(eventId: string): void {
+    assertEditingAllowed(this.db); // A2: refused while editing is off even when there is nothing to clear
     for (const memberId of this.reminderMemberIds(eventId)) this.removeReminderMember(eventId, memberId);
   }
 
