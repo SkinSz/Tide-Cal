@@ -1089,7 +1089,7 @@ export function reapplyQuarantinedInPlace(
           @schema_version)`).run(serializeChange(record));
       recordEntityVersion(db, record);
       // A1: the change is stored first; conflict records and rows follow stored history (conflict_state.ts).
-      const res = applyWithFirstSeen(db, record, () => postStore(db, record, mutate, { notice: true })); // DC-22 C.6
+      const res = applyWithFirstSeen(db, record, () => postStore(db, record, mutate)); // DC-22 C.6
       if (res === "target_absent") {
         const pre = prerequisiteState(db, record);
         if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
@@ -1230,7 +1230,7 @@ export function applyRemoteChangeDetailed(
             insertChange.run(serializeChange(record));
             // Pkg1: durable version state rides the same T2 transaction (INV-1a).
             recordEntityVersion(db, record);
-            const res = applyWithFirstSeen(db, record, () => postStore(db, record, mutate, { notice: true })); // DC-22 C.6
+            const res = applyWithFirstSeen(db, record, () => postStore(db, record, mutate)); // DC-22 C.6
             if (res === "target_absent") {
               // Target row missing: decide by causal readiness (DC-02).
               const pre = prerequisiteState(db, record);

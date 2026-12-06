@@ -815,5 +815,4 @@ describe("stopped items (spec ambiguous or no seam to observe) - listed so they 
   test.todo("[A1-19] STOPPED: a throwing entity mutator leaves no change, no status flip, no clock advance: no way to inject a failing mutator into a real device");
   test.todo("[A1-20 / f] STOPPED: the dialog must not offer 'keep mine' when there is no local participant: no frontend seam is defined (the backend refusal is tested above)");
   test.todo("[A1-37] STOPPED: 'Calendar colour' label: the field path of a calendar colour change is not named in the design or contracts");
-  test.todo("[A1-31] STOPPED: the dialog shows '1 date you changed separately is now its own appointment.' after saving, and the shell shows the stored notice once and then marks it seen: no seam for the dialog text or for marking a notice seen is defined");
 });

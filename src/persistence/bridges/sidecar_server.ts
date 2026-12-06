@@ -18,6 +18,7 @@
 //   delete_event {id}                         -> null
 //   list_series {}                            -> SeriesRow[] (read-only)
 //   update_series_rule {series_id, rule}      -> {seriesId, recurrenceRule}
+//   make_series {event_id, rule}             -> {seriesId, recurrenceRule}  (existing single appointment starts repeating)
 //   update_occurrence {series_id, recurrence_id, patch} -> {seriesId, recurrenceId, changed}
 
 import { getBuildInfo } from "../../application/build_info.ts";
@@ -1565,6 +1566,11 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
         }
         return core.updateSeriesRule(args.series_id, args.rule);
       }
+      case "make_series": {
+        if (typeof args.event_id !== "string" || args.event_id.length === 0) fail("make_series: args.event_id must be a non-empty string");
+        if (typeof args.rule !== "string") fail("make_series: args.rule must be a string (RFC 5545 RRULE)");
+        return core.makeSeries(args.event_id, args.rule);
+      }
       case "update_occurrence": {
         if (
           typeof args.series_id !== "string" ||
@@ -1606,18 +1612,6 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
           clean[k] = v;
         }
         return core.updateOccurrence(args.series_id, rid, clean);
-      }
-      // DC-07 amendment E: one-time notices of this device (never synced).
-      case "local_notices":
-        return {
-          notices: core.db
-            .prepare("SELECT notice_id, kind, created_at FROM local_notices WHERE seen = 0 ORDER BY created_at, notice_id")
-            .all(),
-        };
-      case "local_notice_seen": {
-        if (typeof args.notice_id !== "string" || args.notice_id.length === 0) fail("local_notice_seen: args.notice_id required");
-        core.db.prepare("UPDATE local_notices SET seen = 1 WHERE notice_id = ?").run(args.notice_id);
-        return { seen: true };
       }
       // --- Pkg5 (QA M-2): read-only Conflicts surface (DC-14 §3.1/§3.2/§5).
       // Delegates to ConflictsViewModel so response shapes are the exact

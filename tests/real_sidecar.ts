@@ -113,6 +113,7 @@ export class RealSidecar {
     mkdirSync(this.dir, { recursive: true });
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      TIDE_NOTIFY_FILE: join(this.dir, "desktop-notifications.txt"), // tests never reach the real desktop
       TIDE_DB_PATH: join(this.dir, "tide.db"),
       TIDE_DATA_DIR: this.dir,
       TIDE_SYNC_CONNECT_TIMEOUT_MS: "3000",

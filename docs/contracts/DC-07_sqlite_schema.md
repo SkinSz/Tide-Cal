@@ -7,7 +7,8 @@ AMENDED by project owner (2026-11-27, via DC-27 §4.16). See the A2 (F)
         amendment note (no table change; identity table in use;
         synchronous = FULL; allocator).
 AMENDED 2026-11-27 (owner-approved design A1): schema version 14, local-only
-        table local_notices (see the end of this file).
+        table local_notices (see the end of this file). Owner decision 2026-11-29: the table is kept
+        but unused; nothing writes or reads it any more (see E.2).
 
 OWNER DECISION (2026-08-25), resolves the §12 encryption-at-rest open item:
 The calendar database MUST be encrypted at rest using SQLCipher-style
@@ -756,11 +757,10 @@ E.1 LOCAL-ONLY table (joins C.1-C.3 and D.3), never part of a change record, nev
         kind        TEXT NOT NULL      -- "separate_appointment" (DC-12 R1)
         created_at  INTEGER NOT NULL   -- this device's clock, epoch ms
         seen        INTEGER NOT NULL DEFAULT 0  -- 0 = not shown yet, 1 = shown once
-E.2 Written when a separate appointment appears on this device because of a change that arrived from
-    another device (DC-12 R1). NOT written at start-up (dates converted at the first start after an
-    upgrade get one log line with the count and no notice) and NOT written on the device where the
-    user saved the change (that device shows the note at save). The application shows the one-line notice once per
-    unseen row ("1 date you changed separately is now its own appointment.") and then sets seen = 1.
+E.2 Owner decision 2026-11-29: the notice is removed. The table stays in the schema (version 14, no migration)
+    but is unused: no row is written on any device (not when a separate appointment appears because of a
+    change from another device, not at start-up, not at save) and the application shows no note. The
+    separate appointment itself is unchanged (DC-12 R1).
 E.3 Fresh DDL (schema.ts), migration 13 -> 14, and idempotent repair at the current-version branch
     (project convention). Additive only (8.2); no data rewriting; the migration inserts no rows.
 E.4 The comment under conflict_participants (4.7) was rewritten in place: participants are recomputed from stored history (DC-03 3.8).

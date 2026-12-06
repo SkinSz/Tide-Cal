@@ -89,6 +89,8 @@ export interface EventStoreBridge {
     seriesId: string,
     rule: string,
   ): { seriesId: string; recurrenceRule: string } | Promise<{ seriesId: string; recurrenceRule: string }>;
+  /** An existing single appointment starts repeating (optional; same series record as a create-time rule). */
+  makeSeries?(eventId: string, rule: string): { seriesId: string; recurrenceRule: string } | Promise<{ seriesId: string; recurrenceRule: string }>;
   /**
    * DC-12 §2.2/§4.1 write path: create/edit one occurrence override keyed
    * (series_id, recurrence_id). Optional.
@@ -454,6 +456,22 @@ export function updateSeriesRule(
     return withFallback(() => Promise.resolve(run()), fallback);
   }
   return withFallback(() => run(), fallback);
+}
+
+/** An existing single appointment starts repeating with `rule`; it keeps its id, title, time and reminders. */
+export function makeSeries(eventId: string, rule: string): Promise<{ seriesId: string; recurrenceRule: string }> {
+  const bridge = injectedBridge();
+  const fallback = () => {
+    const series: LsSeries = { seriesId: newId(), baseEventId: eventId, recurrenceRule: rule };
+    localStorage.setItem(LS_SERIES_KEY, JSON.stringify([...lsJson<LsSeries>(LS_SERIES_KEY), series]));
+    return Promise.resolve({ seriesId: series.seriesId, recurrenceRule: rule });
+  };
+  if (bridge?.makeSeries) return withFallback(() => Promise.resolve(bridge.makeSeries!(eventId, rule)), fallback);
+  // In the desktop shell a refusal must reach the user (no silent local copy); only a plain browser falls back.
+  if ("__TAURI_INTERNALS__" in globalThis) {
+    return invoke<{ seriesId: string; recurrenceRule: string }>("sync_op", { op: "make_series", args: { event_id: eventId, rule } });
+  }
+  return fallback();
 }
 
 export interface OccurrencePatch {

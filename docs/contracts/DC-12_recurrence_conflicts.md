@@ -56,6 +56,35 @@ out of scope (R6), and one deletion rule (D7).
      tz_id, ...) live on the events table and are ordinary per-field conflict
      entities under DC-03 exactly as for single events.
 
+     Making an existing single appointment repeat (op make_series): writes
+     the same creating change as a create-time rule (entity_type "series",
+     field "recurrence_rule", payload {value, base_event_id}); the event
+     itself is not rewritten. Its series_id is NOT random: it is
+     "ser-mk-" + the first 32 hex characters of
+     SHA-256(`tide-mk-v1|<event_id>`) (same idea as the separate-appointment
+     ids), so every device that makes the same appointment repeat writes the
+     SAME series entity. Two such changes at once are then an ordinary rule
+     conflict on (series_id, "recurrence_rule") under R1/R2: one open
+     question, the same on every device; equal rules raise none. Refused,
+     with nothing written: unknown event, an event that already repeats
+     (also after the series was ended with an UNTIL date: ticking Repeat
+     again is a rule change of that same series), an invalid rule. The
+     series_id is derived from the appointment id (the "ser-mk-" form above)
+     for EVERY creation path (create-time rule, ICS import, make_series), so
+     a series on one appointment is the same entity on every device and two
+     devices can never hold two different series for it. A creating change
+     that still finds a DIFFERENT series on its base event can only come
+     from data written before this rule (random ids); it is not applied and
+     is logged to stderr, never thrown and never dropped without a trace.
+     Making an appointment repeat
+     while another device deletes the appointment is an ordinary
+     edit-versus-delete conflict (owner decision 2026-12-03): the delete
+     (an event-level remove, written without knowing the series) counts as
+     a candidate of (series_id, "recurrence_rule") next to the creating
+     change, so the same one open question appears on every device. Keep
+     restores the appointment and the repeat everywhere (restore bundle);
+     Delete removes both everywhere.
+
 2.2  Occurrence Override
 
      One row per modified/cancelled occurrence (DC-07
@@ -152,12 +181,8 @@ series and becomes its own separate appointment.
     cancelled).
   - A deleted separate appointment is never created again; a series
     delete that dominates the rule change and the date deletes it.
-  - The device on which the user saves the change shows: "1 date you
-    changed separately is now its own appointment." (several: "<n> dates
-    you changed separately are now their own appointments."). Every
-    other device on which a separate appointment appeared because of
-    concurrent changes shows the same one-line notice once, when the
-    appointment appears.
+  - No notice is shown on any device (the one-line notice was removed by
+    owner decision 2026-11-29); the separate appointment simply appears.
   - Detection and conversion are pure functions of stored changes. This
     closes the orphan part of deferred item #12.
 
@@ -318,9 +343,8 @@ exactly like any RRULE edit under R1/R2 above.
      matches nothing → the moved date becomes its own separate appointment
      (the series no longer draws it). Desktop converges to the same
      appointment, with the same id and content, purely from the stored
-     changes — no conflict record, no deletion. The phone's user sees:
-     "1 date you changed separately is now its own appointment."; the
-     desktop shows the same one-line notice once.
+     changes — no conflict record, no deletion. No notice is shown on
+     either device (removed by owner decision 2026-11-29).
 
 5.2  R2 identity anchored across a date shift
 
@@ -452,8 +476,8 @@ TR-8  (Idempotence) Re-delivering any change covered by this contract k≥1
 AMENDMENT 2026-11-27 (owner-approved design A1): SEPARATE APPOINTMENTS, RESTORE
 ==================================================
 
-Changed: R1 (orphaned dates replaced by separate appointments, with a
-one-line notice on every device where one appears); R2 (one sentence);
+Changed: R1 (orphaned dates replaced by separate appointments; the one-line
+notice was removed by owner decision 2026-11-29); R2 (one sentence);
 4.2 D7 (series restore replays dates); new 4.3 (series remove vs rule) and
 new 4.4 (restore as one transaction, refused when disputed).
 2.4, R2, R4, 5.1, 5.2, TR-1, TR-7 and section 7/8 were rewritten in place

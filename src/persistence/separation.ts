@@ -19,6 +19,8 @@ import {
   mkRemove,
   mkValueCand,
   reconcileEvent,
+  reconcileSeries,
+  seriesOfBase,
   reminderValue,
   scheduleValue,
   type Cand,
@@ -313,6 +315,11 @@ function forceOverrideRow(cx: Ctx, info: SepInfo): void {
 export function reconcileSeparation(cx: Ctx, _sid: string, list: SepInfo[]): void {
   for (const info of list) {
     if (cx.mutate !== undefined) forceOverrideRow(cx, info);
-    if (info.appointment) reconcileEvent(cx, info.sepId);
+    if (info.appointment) {
+      reconcileEvent(cx, info.sepId);
+      // a repeat made on the separate appointment disputes the cancel of its date too (its rule record counts that cancel)
+      const own = seriesOfBase(cx.db, info.sepId);
+      if (own !== null) reconcileSeries(cx, own);
+    }
   }
 }

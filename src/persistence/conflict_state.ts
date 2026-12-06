@@ -186,6 +186,24 @@ export function candidatesOf(h: Hist, id: string, field: string): Cand[] {
   }
   const sep = sepInfoOf(h, id);
   if (sep !== null) out.push(...sepCandidates(h, sep, field));
+  // A delete of the appointment that did not know the repeat (it was made at the same time elsewhere, make_series)
+  // has no series-level remove: it still disputes the creating rule, like any delete against an edit.
+  if (field === "recurrence_rule") {
+    const base = baseEventOf(h, id, "series");
+    if (base !== null) {
+      for (const c of h.changes(base)) {
+        if (c.entity_type === "event" && c.field_path === "*" && c.operation === "remove") out.push(mkRemove(c));
+      }
+      // ...and so does a cancel of the date the separate appointment came from, made without seeing the separation
+      const bsep = sepInfoOf(h, base);
+      if (bsep !== null) {
+        const seen = new Set(out.map((x) => x.c.change_id));
+        for (const m of sepCandidates(h, bsep, "title")) {
+          if (m.entityRemove && !seen.has(m.c.change_id)) out.push(mkRemove(m.c, m.mapped));
+        }
+      }
+    }
+  }
   return out;
 }
 
@@ -267,20 +285,17 @@ export interface Ctx {
   self: string;
   /** the change being applied now: a "target_absent" answer for it is reported to the apply loop */
   incoming?: ChangeRecord;
-  /** a remote apply: a created separate appointment leaves a local notice */
-  notice: boolean;
   absent: boolean;
   /** separate appointments created by this operation */
   created: string[];
 }
-export function makeCtx(db: Db, mutate: EntityMutator | undefined, opts: { incoming?: ChangeRecord; notice?: boolean } = {}): Ctx {
+export function makeCtx(db: Db, mutate: EntityMutator | undefined, opts: { incoming?: ChangeRecord } = {}): Ctx {
   return {
     db,
     h: new Hist(db),
     ...(mutate ? { mutate } : {}),
     self: selfDeviceOf(db),
     ...(opts.incoming ? { incoming: opts.incoming } : {}),
-    notice: opts.notice === true,
     absent: false,
     created: [],
   };
@@ -513,7 +528,12 @@ export function reconcileEvent(cx: Ctx, id: string): void {
   const live = liveRemoves(cx, id, sep);
   const heldBy = (r: ChangeRecord): boolean => {
     for (const st of states.values()) if (st.open && st.M.some((m) => m.c.change_id === r.change_id)) return true;
-    return sep === null && ruleConcurrent(cx, id, r);
+    if (sep === null) return ruleConcurrent(cx, id, r);
+    // a separate appointment with a repeat of its own: the repeat's open rule record may hold the cancel of its date
+    const own = seriesOfBase(db, id);
+    if (own === null) return false;
+    const rs = stateOf(h, own, "recurrence_rule");
+    return rs.open && rs.M.some((m) => m.c.change_id === r.change_id);
   };
   // "own" delete (F1 = 1a, 7.3): the device that wrote a delete or a cancel shows the appointment gone while the record
   // about it is open; a remove that comes from elsewhere is held back by an open record.
@@ -563,9 +583,6 @@ export function reconcileEvent(cx: Ctx, id: string): void {
     exists = true;
     if (sep !== null) {
       cx.created.push(id);
-      if (cx.notice) {
-        db.prepare("INSERT OR IGNORE INTO local_notices (notice_id, kind, created_at, seen) VALUES (?, 'separate_appointment', ?, 0)").run(id, Date.now());
-      }
     }
   }
   const defaults = sep === null ? null : sepDefaults(h, sep);
@@ -668,10 +685,10 @@ export function reconcileSeriesGroup(cx: Ctx, seriesId: string): void {
  * everything `c` touches and, with a mutator, the rows. Returns "target_absent" when `c` itself could not be applied
  * for want of a target row (the apply loop then holds it or counts it done, by the one prerequisite rule).
  */
-export function postStore(db: Db, c: ChangeRecord, mutate: EntityMutator | undefined, opts: { notice: boolean }): MutateResult {
+export function postStore(db: Db, c: ChangeRecord, mutate: EntityMutator | undefined): MutateResult {
   const created = (c.payload as { base_event_id?: unknown }).base_event_id;
   if (c.entity_type === "series" && typeof created === "string") noSeries.get(db)?.delete(created);
-  const cx = makeCtx(db, mutate, { incoming: c, notice: opts.notice });
+  const cx = makeCtx(db, mutate, { incoming: c });
   switch (c.entity_type) {
     case "event":
     case "reminder":
@@ -692,7 +709,7 @@ export function postStore(db: Db, c: ChangeRecord, mutate: EntityMutator | undef
 
 /** A local write: only the records are maintained here (the writer wrote its own rows). */
 export function recordsAfterLocal(db: Db, c: ChangeRecord): void {
-  postStore(db, c, undefined, { notice: false });
+  postStore(db, c, undefined);
 }
 
 /**
@@ -706,7 +723,7 @@ export function backfillConflictState(db: Db, mutate: EntityMutator): { separate
       .prepare("SELECT DISTINCT entity_id, entity_type FROM changes WHERE entity_type IN ('event','reminder','series','occurrence_override','calendar')")
       .all() as Array<{ entity_id: string; entity_type: string }>;
     const done = new Set<string>();
-    const cx = makeCtx(db, mutate, { notice: false });
+    const cx = makeCtx(db, mutate);
     for (const { entity_id, entity_type } of ids) {
       if (entity_type === "calendar") {
         reconcileCalendar(cx, entity_id);

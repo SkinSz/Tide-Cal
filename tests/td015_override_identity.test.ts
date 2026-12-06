@@ -319,8 +319,9 @@ describe("TD-015: second edit of a MOVED occurrence keys the ORIGINAL override",
 
     // Retitle the moved chip again and Save as THIS-occurrence.
     byId.get("ev-title")!.value = "Standup (moved twice)";
-    byId.get("ev-scope")!.value = "occurrence";
     byId.get("ev-save")!.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    byId.get("scope-one")!.dispatch("click"); // "Only this appointment"
     await new Promise((r) => setTimeout(r, 0));
 
     // EXACTLY ONE patch, keyed by the ORIGINAL rid (20260902T100000) —
@@ -337,11 +338,10 @@ describe("TD-015: second edit of a MOVED occurrence keys the ORIGINAL override",
   test("delete-after-move cancels the ORIGINAL occurrence, not a phantom", async () => {
     await openMovedChipDialog();
 
-    // Two-step confirm delete, scoped to this occurrence.
-    byId.get("ev-scope")!.value = "occurrence";
+    // Delete asks the question; answer: only this appointment.
     byId.get("ev-delete")!.dispatch("click");
     await new Promise((r) => setTimeout(r, 0));
-    byId.get("ev-delete")!.dispatch("click");
+    byId.get("scope-one")!.dispatch("click"); // "Only this appointment"
     await new Promise((r) => setTimeout(r, 0));
 
     // The cancellation lands on the ORIGINAL rid — the phantom override the

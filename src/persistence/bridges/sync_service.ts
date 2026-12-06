@@ -68,7 +68,14 @@ function applySeries(db: Database, record: ChangeRecord): MutateResult {
     if (!eventRowExists(db, p.base_event_id)) {
       return ABSENT; // the base event is gone: nothing to attach the series to
     }
-    if (db.prepare("SELECT 1 FROM series WHERE base_event_id = ?").get(p.base_event_id)) return;
+    const other = db.prepare("SELECT series_id FROM series WHERE base_event_id = ?").get(p.base_event_id) as { series_id: string } | undefined;
+    if (other !== undefined) {
+      // Two different series for one appointment cannot both exist (unique base_event_id). make_series ids are derived from
+      // the event id, so this is only a create-time series racing a make_series, or data written before derived ids: loud, never silent.
+      // (Throwing would poison every later sync and the start-up back-fill, so it is logged to stderr and skipped.)
+      console.error(`[series] dropped creating change for ${id}: event ${p.base_event_id} already has series ${other.series_id}`);
+      return;
+    }
     db.prepare(
       `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
        VALUES (?, ?, ?, ?, ?)`,

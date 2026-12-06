@@ -17,7 +17,6 @@ import {
   ORDERS, RID_1, RULE_BIWEEKLY, changesOf, makeTrio, openKeys, openRecords, seedSeries, sepIdOf, settleLine, sync, type Trio,
 } from "./helpers/a1_real.ts";
 import { classifyField, fieldLabel, inferEntityKind } from "../frontend/conflicts.ts";
-import { separatedNoteText } from "../frontend/notices.ts";
 
 guardProcess();
 setTz(TZ_REAL);
@@ -122,15 +121,13 @@ describe("[A1-37] plain language", () => {
     expect(label).toBe("Calendar colour");
     expect(label).not.toMatch(/\b(identity|sequence|clock|participant|hash|orphan|override|tombstone)\b/i);
   });
-  test("the note about a date that became its own appointment is one plain line (one date, several dates)", () => {
-    expect(separatedNoteText(1)).toBe("1 date you changed separately is now its own appointment.");
-    expect(separatedNoteText(3)).toBe("3 dates you changed separately are now their own appointments.");
-    for (const n of [1, 3]) expect(separatedNoteText(n)).not.toMatch(/\b(identity|sequence|clock|participant|hash|orphan|override|tombstone)\b/i);
+  test("the note about a date that became its own appointment is gone from the app (owner decision 2026-11-29)", () => {
+    expect(existsSync(join(REPO_ROOT, "frontend", "notices.ts"))).toBe(false);
   });
 });
 
-describe("one-time local notices (design 8.9)", () => {
-  test("a device that merges a separated date gets ONE unseen notice; reading it shows it, marking it seen hides it; the saving device has none", async () => {
+describe("no local notice for a separated date (owner decision 2026-11-29)", () => {
+  test("a device that merges a separated date writes NO notice row and the notice ops no longer exist; the separated appointment itself is unchanged", async () => {
     const t = await makeTrio(releaseBundle, live, "xn");
     const { sid } = await seedSeries(t);
     await t.a.rpc("update_series_rule", { series_id: sid, rule: RULE_BIWEEKLY });
@@ -138,12 +135,10 @@ describe("one-time local notices (design 8.9)", () => {
     await settleLine(t);
     const sep = sepIdOf(sid, RID_1);
     for (const d of t.all) {
-      const n = (await d.rpc("local_notices", {})).notices as Array<{ notice_id: string; kind: string }>;
-      expect(n.map((x) => [x.notice_id, x.kind]), d.name).toEqual([[sep, "separate_appointment"]]);
+      expect(q(d, "SELECT * FROM local_notices"), d.name).toEqual([]);
+      expect(q(d, "SELECT title FROM events WHERE event_id = ?", sep).map((r: any) => r.title), `${d.name}: the date is still its own appointment`).toEqual(["Dentist"]);
+      await expect(d.rpc("local_notices", {})).rejects.toThrow(/local_notices/);
+      await expect(d.rpc("local_notice_seen", { notice_id: sep })).rejects.toThrow(/local_notice_seen/);
     }
-    await t.c.rpc("local_notice_seen", { notice_id: sep });
-    expect((await t.c.rpc("local_notices", {})).notices, "seen once, not shown again").toEqual([]);
-    expect((await t.a.rpc("local_notices", {})).notices, "marking one device's notice does not touch another's").toHaveLength(1);
-    await expect(t.c.rpc("local_notice_seen", {})).rejects.toThrow(/notice_id/);
   }, T);
 });

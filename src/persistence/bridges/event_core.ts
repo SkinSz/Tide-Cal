@@ -8,7 +8,10 @@
 // The domain core itself is NOT modified — this file only supplies the
 // entity-row `mutate` callbacks and the mapping to/from CalendarEvent.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+
+/** The series id make_series gives an existing appointment: the same on every device. */
+export const makeSeriesId = (eventId: string): string => "ser-mk-" + createHash("sha256").update(`tide-mk-v1|${eventId}`).digest("hex").slice(0, 32);
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { openDatabase, createLocalChange, assertEditingAllowed } from "../database.ts";
 import type { ChangeRecord } from "../../sync/change_record.ts";
@@ -659,6 +662,44 @@ export class EventCore {
     return rows.map(rowToEvent).sort(byStart);
   }
 
+  /** The series row + its change record (own conflict entity, DC-12 §3); shared by every path that makes a series. */
+  private insertSeries(baseEventId: string, rule: string): string {
+    // Derived from the appointment id on EVERY creation path, so two devices can never end up with two different series for one appointment.
+    const seriesId = makeSeriesId(baseEventId);
+    const seriesHlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      {
+        entity_id: seriesId,
+        entity_type: "series",
+        field_path: "recurrence_rule",
+        operation: "set",
+        // base_event_id lets a receiving device materialize the series row.
+        payload: { value: rule, base_event_id: baseEventId },
+        hlc_now: () => seriesHlc,
+      },
+      (db) => {
+        db.prepare(
+          `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(seriesId, baseEventId, rule, seriesHlc, seriesHlc);
+      },
+    );
+    return seriesId;
+  }
+
+  /** Make an existing single appointment repeat: same series change record as a create-time rule; the event is untouched. */
+  makeSeries(eventId: string, rule: string): { seriesId: string; recurrenceRule: string } {
+    if (typeof eventId !== "string" || eventId.length === 0) throw new Error("make_series: event_id must be a non-empty string");
+    const validated = validateRRule(rule, "make_series");
+    if (this.getEventRow(eventId) === undefined) throw new Error(`make_series: event not found: ${eventId}`);
+    if (this.db.prepare("SELECT 1 FROM series WHERE base_event_id = ?").get(eventId) !== undefined) {
+      throw new Error(`make_series: event already repeats: ${eventId}`);
+    }
+    return { seriesId: this.insertSeries(eventId, validated), recurrenceRule: validated };
+  }
+
   createEvent(input: EventInput): CalendarEvent {
     // M-1/BND-01: identity is core-owned. Explicit field pick instead of
     // `{id, ...input}` so a client-injected `input.id` can never override
@@ -703,27 +744,7 @@ export class EventCore {
     // the rule is its own conflict entity, DC-12 §3) only after the event
     // write succeeded — a failed event create never leaves a dangling series.
     if (rule !== undefined) {
-      const seriesId = `ser-${randomUUID()}`;
-      const seriesHlc = this.hlc.now();
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: seriesId,
-          entity_type: "series",
-          field_path: "recurrence_rule",
-          operation: "set",
-          // base_event_id lets a receiving device materialize the series row.
-          payload: { value: rule, base_event_id: event.id },
-          hlc_now: () => seriesHlc,
-        },
-        (db) => {
-          db.prepare(
-            `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
-             VALUES (?, ?, ?, ?, ?)`,
-          ).run(seriesId, event.id, rule, seriesHlc, seriesHlc);
-        },
-      );
+      this.insertSeries(event.id, rule);
     }
     return event;
   }
@@ -779,27 +800,7 @@ export class EventCore {
       },
     );
     if (rule !== undefined) {
-      const seriesId = `ser-${randomUUID()}`;
-      const seriesHlc = this.hlc.now();
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: seriesId,
-          entity_type: "series",
-          field_path: "recurrence_rule",
-          operation: "set",
-          // base_event_id lets a receiving device materialize the series row.
-          payload: { value: rule, base_event_id: event.id },
-          hlc_now: () => seriesHlc,
-        },
-        (db) => {
-          db.prepare(
-            `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
-             VALUES (?, ?, ?, ?, ?)`,
-          ).run(seriesId, event.id, rule, seriesHlc, seriesHlc);
-        },
-      );
+      this.insertSeries(event.id, rule);
     }
     return event;
   }
@@ -1004,7 +1005,7 @@ export class EventCore {
         });
       }
       // N3: the repeat's date changes are replayed from stored history; rows follow history
-      reconcileEventGroup(makeCtx(this.db, this.mutate, { notice: false }), eventId);
+      reconcileEventGroup(makeCtx(this.db, this.mutate), eventId);
     })();
     if (last === undefined) throw new RestoreRefused();
     return last;
@@ -1057,7 +1058,7 @@ export class EventCore {
 
   /** Bring the appointment's group (repeat, dates, separate appointments) to what history says; returns the separate appointments created. */
   private reconcileGroup(id: string, type: "event" | "series"): number {
-    const cx = makeCtx(this.db, this.mutate, { notice: false });
+    const cx = makeCtx(this.db, this.mutate);
     if (type === "event") reconcileEventGroup(cx, id);
     else reconcileSeriesGroup(cx, id);
     return cx.created.length;

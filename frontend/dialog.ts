@@ -6,20 +6,15 @@
 // datetime ranges. Internally everything still maps to startMs/endMs so the
 // domain core / DC-07 payload shapes are untouched.
 import { isEditingOff } from "./editing_state.ts";
-import { separatedNoteText } from "./notices.ts";
+import { askScope, initScopeQuestion, type ScopeChoice } from "./scope_question.ts";
 
-/** design-A1 8.7 (m3): a base-time change can also make dates leave the repeat; the save says so once. */
-function noteSeparated(saved: { separated?: number }): void {
-  if ((saved.separated ?? 0) > 0) {
-    document.dispatchEvent(new CustomEvent("tide:note", { detail: separatedNoteText(saved.separated!) }));
-  }
-}
 import {
   createEvent,
   deleteEvent,
   updateEvent,
   updateOccurrence,
   updateSeriesRule,
+  makeSeries,
   listSeries,
   listEvents,
   getReminder,
@@ -191,6 +186,7 @@ function syncRecurrenceLine(existing?: CalendarEvent): void {
       const info = rows.find((r) => r.baseEventId === existing.id);
       if (!info) return;
       currentSeries = info;
+      field<HTMLParagraphElement>("ev-series-note").hidden = false;
       syncRecurrenceControls(existing);
     })
     .catch((e) => console.warn("[tide] series lookup unavailable:", e));
@@ -244,9 +240,25 @@ function clearRuleDraft(): void {
 /** RRULE built from the dialog controls; null = does not repeat. */
 function builderRule(): string | null {
   const d = readDraft();
+  return buildRRule(d, builderBase());
+}
+
+function builderBase(): Date {
   const dayStr = field<HTMLInputElement>("ev-date").value;
-  const base = dayStr ? new Date(`${dayStr}T00:00:00`) : new Date();
-  return buildRRule(d, base);
+  return dayStr ? new Date(`${dayStr}T00:00:00`) : new Date();
+}
+
+/**
+ * The stored rule in the builder's own spelling (part order, INTERVAL=1, BYDAY order), so "did the rule change?" does
+ * not trip on a rule written elsewhere (calendar import, another device). Rules outside the builder subset stay as is.
+ */
+function storedRuleAsBuilt(stored: string): string {
+  try {
+    const d = draftFromRule(stored);
+    return (d && buildRRule(d, builderBase())) ?? stored;
+  } catch {
+    return stored;
+  }
 }
 
 /** Show/hide the builder + interval/weekday/Until pickers for the current draft. */
@@ -279,21 +291,17 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
   const repeatBox = field<HTMLInputElement>("ev-repeat-on");
   const everyWrap = field<HTMLDivElement>("ev-every-wrap");
   const bydayRow = field<HTMLDivElement>("ev-byday-row");
-  const scopeRow = field<HTMLDivElement>("ev-scope-row");
   if (!currentSeries) {
     // New / non-series event: builder stays hidden until "Repeat" is ticked.
     repeatSel.disabled = false;
     everyWrap.hidden = true;
     bydayRow.hidden = true;
-    scopeRow.hidden = true;
     syncRepeatVisibility();
     return;
   }
   // Editing a series base event: the builder shows CHECKED (it IS a series)
   // and prefills from the stored rule.
   repeatBox.checked = true;
-  scopeRow.hidden = false;
-  field<HTMLSelectElement>("ev-scope").value = "series";
   const draft = draftFromRule(currentSeries.recurrenceRule);
   if (!draft) {
     // Exotic rule: keep the builder out of the way; rule stays verbatim.
@@ -322,14 +330,6 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
   }
   void existing;
   syncRepeatVisibility();
-}
-
-/** True when the Save should write an occurrence override ("this occurrence"). */
-function occurrenceScope(): boolean {
-  return (
-    currentSeries !== null &&
-    field<HTMLSelectElement>("ev-scope").value === "occurrence"
-  );
 }
 
 /** Reminders held by the event being edited (0 for a new event); drives the notice. */
@@ -563,6 +563,7 @@ function openFor(date: Date, existing?: CalendarEvent): void {
   clearInlineError();
   dialogEvent = existing;
   currentSeries = null;
+  field<HTMLParagraphElement>("ev-series-note").hidden = true;
   // TD-015: capture the chip's ORIGINAL occurrence id (see variable doc).
   // The chip object is replaced on every re-render, so this must be captured
   // at open time — the Save handler can no longer reach the WeakMap.
@@ -615,7 +616,6 @@ function openFor(date: Date, existing?: CalendarEvent): void {
   if (noneOpt) noneOpt.disabled = false;
   clearRuleDraft();
   syncRepeatVisibility();
-  field<HTMLDivElement>("ev-scope-row").hidden = true;
   syncRecurrenceLine(existing);
   (dlg().querySelector("#ev-delete") as HTMLButtonElement).hidden =
     !existing;
@@ -719,6 +719,7 @@ function readInput(): EventInput | null {
 }
 
 export function initDialog(): void {
+  initScopeQuestion();
   // Review r1 M4: after Save/Cancel/Delete the grid keeps keyboard focus.
   dlg()?.addEventListener?.("close", () => setTimeout(returnFocusToGridIfLost, 0));
 
@@ -882,9 +883,35 @@ export function initDialog(): void {
           return;
         }
       }
+      // Repeating appointment, one date edited: ask whether the change is for
+      // this date only or the whole series. Changing the repeat rule itself is
+      // series-wide by nature (no question); so is ending the repetition.
+      let scope: ScopeChoice = "series";
+      if (id && existing && currentSeries && !repeatOn()) {
+        // Unticking Repeat ends the series at this date and removes later dates: ask first.
+        if ((await askScope("end")) === null) return; // Cancel: back to the edit dialog, nothing saved
+      } else if (id && existing && currentSeries) {
+        const rule = builderRule();
+        const ruleChanged =
+          !repeatOn() || (rule !== null && rule !== storedRuleAsBuilt(currentSeries.recurrenceRule));
+        if (!ruleChanged) {
+          const choice = await askScope("save");
+          if (choice === null) return; // Cancel: back to the edit dialog, nothing saved
+          scope = choice;
+        }
+      }
+      // DC-22: reminder member follows the checkbox (update path), for timed and
+      // whole-day events alike (C.10). TD-087: only once the lookup has returned;
+      // otherwise the checkbox is an unloaded default and the reminders are left alone.
+      // Every save path that saves anything writes it (the untick-Repeat path too).
+      const saveReminder = async (): Promise<void> => {
+        if (!reminderWrite) return;
+        if (reminderWrite.on) await setReminder(id, reminderWrite.minutes, reminderWrite.atTime);
+        else await clearReminder(id);
+      };
       try {
         if (id) {
-          if (existing && currentSeries && !repeatOn() && !occurrenceScope()) {
+          if (existing && currentSeries && !repeatOn()) {
             // TD-016 (owner decision, 2026-09-02, binding): unchecking
             // "Repeat" is NOT a delete. It means "END RECURRENCE AT THIS
             // POINT": the series rule is terminated (UNTIL = the edited
@@ -919,7 +946,7 @@ export function initDialog(): void {
               endMs: baseEndMs,
               allDay: input.allDay,
             };
-            noteSeparated(await updateEvent(id, baseKeepsSchedule));
+            await updateEvent(id, baseKeepsSchedule);
             // Pkg8 review F1 (secondary): derive the edit point from the
             // ORIGINAL occurrence id (dialogOccurrenceId, TD-015), never from
             // the chip's possibly-moved startMs.
@@ -944,11 +971,12 @@ export function initDialog(): void {
             if (terminated !== currentSeries.recurrenceRule) {
               await updateSeriesRule(currentSeries.seriesId, terminated);
             }
+            await saveReminder();
             dlg().close();
             document.dispatchEvent(new CustomEvent("tide:refresh"));
             return;
           }
-          if (existing && occurrenceScope()) {
+          if (existing && scope === "occurrence") {
             // DC-12 §2.2/§4.1: THIS-occurrence-only edit -> occurrence
             // override keyed (series_id, recurrence_id). TD-015: the id comes
             // from the chip's ORIGINAL occurrence (captured at open via
@@ -998,31 +1026,20 @@ export function initDialog(): void {
               endMs: baseEndMs + (input.endMs - chip.endMs),
               allDay: input.allDay,
             };
-            noteSeparated(await updateEvent(id, seriesInput));
+            await updateEvent(id, seriesInput);
             // DC-12 §3: rule edits go to their OWN conflict entity
             // (series_id, "recurrence_rule"); only when the builder produced
             // a different rule. Unparsable rules (builder disabled) are kept
             // verbatim — never rewritten.
             const rule = builderRule();
-            if (currentSeries && rule && rule !== currentSeries.recurrenceRule) {
-              const saved = await updateSeriesRule(currentSeries.seriesId, rule);
-              // design-A1 8.7: dates changed separately that no longer fit become their own appointment; say so once
-              if ((saved.separated ?? 0) > 0) {
-                document.dispatchEvent(new CustomEvent("tide:note", { detail: separatedNoteText(saved.separated!) }));
-              }
+            if (currentSeries && rule && rule !== storedRuleAsBuilt(currentSeries.recurrenceRule)) {
+              await updateSeriesRule(currentSeries.seriesId, rule);
+            } else if (!currentSeries && rule) {
+              // Repeat ticked on an existing single appointment: it becomes a series with the chosen rule.
+              await makeSeries(id, rule);
             }
           }
-          // DC-22: reminder member follows the checkbox (update path), for timed and
-          // whole-day events alike (C.10).
-          // TD-087: and only once the lookup has returned; otherwise the
-          // checkbox is an unloaded default and the reminders are left alone.
-          if (reminderWrite) {
-            if (reminderWrite.on) {
-              await setReminder(id, reminderWrite.minutes, reminderWrite.atTime);
-            } else {
-              await clearReminder(id);
-            }
-          }
+          await saveReminder();
         } else {
           // New event: optional create-time RRULE makes it a series (DC-12 §2.1).
           const rule = builderRule();
@@ -1047,35 +1064,41 @@ export function initDialog(): void {
       const btn = document.getElementById("ev-delete") as HTMLButtonElement;
       const id = field<HTMLInputElement>("ev-id").value;
       if (!id) return;
+      const run = async (scope: ScopeChoice | "single"): Promise<void> => {
+        try {
+          if (dialogEvent && scope === "occurrence") {
+            // DC-12 §4.1: cancelling ONE occurrence writes the override
+            // (series_id, "overrides.<rid>.cancelled") — the series and its
+            // other occurrences are untouched. Whole-series delete (below)
+            // is D7. TD-015: rid from the ORIGINAL occurrence (chip meta),
+            // not the moved start — same identity rule as the Save path.
+            const rid =
+              dialogOccurrenceId ??
+              deriveRecurrenceId(dialogEvent.startMs, dialogEvent.allDay);
+            await updateOccurrence(currentSeries!.seriesId, rid, {
+              cancelled: true,
+            });
+          } else {
+            // Whole-series delete (or single event): EventCore applies D7 —
+            // the series tombstone structurally removes all overrides.
+            await deleteEvent(id);
+          }
+          dlg().close();
+          document.dispatchEvent(new CustomEvent("tide:refresh"));
+        } catch (err) {
+          showInlineError(`Failed to delete event: ${String(err)}`);
+        }
+      };
+      if (dialogEvent && currentSeries) {
+        // Repeating appointment: the question itself is the confirmation.
+        void askScope("delete").then((choice) => {
+          if (choice !== null) void run(choice);
+        });
+        return;
+      }
       // Two-step in-app confirmation (no native confirm() — owner flagged
       // the WebKit popup chrome). Second click executes the delete.
-      armDeleteConfirm(btn, () => {
-        void (async () => {
-          try {
-            if (dialogEvent && occurrenceScope()) {
-              // DC-12 §4.1: cancelling ONE occurrence writes the override
-              // (series_id, "overrides.<rid>.cancelled") — the series and its
-              // other occurrences are untouched. Whole-series delete (below)
-              // is D7. TD-015: rid from the ORIGINAL occurrence (chip meta),
-              // not the moved start — same identity rule as the Save path.
-              const rid =
-                dialogOccurrenceId ??
-                deriveRecurrenceId(dialogEvent.startMs, dialogEvent.allDay);
-              await updateOccurrence(currentSeries!.seriesId, rid, {
-                cancelled: true,
-              });
-            } else {
-              // Whole-series delete (or single event): EventCore applies D7 —
-              // the series tombstone structurally removes all overrides.
-              await deleteEvent(id);
-            }
-            dlg().close();
-            document.dispatchEvent(new CustomEvent("tide:refresh"));
-          } catch (err) {
-            showInlineError(`Failed to delete event: ${String(err)}`);
-          }
-        })();
-      });
+      armDeleteConfirm(btn, () => void run("single"));
     });
 
   document

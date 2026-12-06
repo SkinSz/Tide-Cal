@@ -103,6 +103,7 @@
           </span>
         </label>
         <p id="ev-remind-note" class="muted" hidden></p>
+        <p id="ev-series-note" class="muted" hidden>Applies to every date of this series.</p>
         <div id="ev-time-row">
           <label>Start
             <span class="time-wrap">
@@ -162,19 +163,23 @@
           </div>
           <p id="ev-rule-preview" class="recurrence-info" hidden></p>
         </div>
-        <div id="ev-scope-row" hidden>
-          <label>Apply to
-            <select id="ev-scope">
-              <option value="series">Whole series</option>
-              <option value="occurrence">This occurrence only</option>
-            </select>
-          </label>
-        </div>
         <menu>
           <button type="button" id="ev-delete" class="danger" hidden>Delete</button>
           <span class="spacer"></span>
           <button type="button" id="ev-cancel">Cancel</button>
           <button type="button" id="ev-save" class="primary">Save</button>
+        </menu>
+      </div>
+    </dialog>
+
+    <dialog id="scope-dialog" aria-labelledby="scope-question">
+      <div class="dlg-body">
+        <h2 id="scope-question"></h2>
+        <menu>
+          <button type="button" id="scope-one" class="primary" autofocus>Only this appointment</button>
+          <button type="button" id="scope-all">Whole series</button>
+          <span class="spacer"></span>
+          <button type="button" id="scope-cancel">Cancel</button>
         </menu>
       </div>
     </dialog>

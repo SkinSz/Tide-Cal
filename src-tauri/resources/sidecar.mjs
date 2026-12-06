@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.1.1",
-    commit: "0902483c008ca8444398cc5928a06f7e297f5e7b",
+    commit: "f281c2ec8f726ece7cb479f25c06ef9ca3bf20e9",
     dirty: !0,
-    label: "0902483c008c-dirty"
+    label: "f281c2ec8f72-dirty"
   };
 }
 
@@ -12,7 +12,7 @@ function getBuildInfo() {
 import { createInterface } from "node:readline";
 
 // src/persistence/bridges/event_core.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 // src/persistence/database.ts
@@ -863,7 +863,7 @@ function applyWithFirstSeen(db, record, apply) {
 // src/security/identity.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
 
-// ../../../node_modules/@noble/ed25519/index.js
+// node_modules/@noble/ed25519/index.js
 var ed25519_CURVE = Object.freeze({
   p: 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffedn,
   n: 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3edn,
@@ -1140,7 +1140,7 @@ var W = 8, scalarBits = 256, pwindows = Math.ceil(scalarBits / W) + 1, pwindowSi
   return n !== 0n && err("invalid wnaf"), { p, f };
 };
 
-// ../../../node_modules/@noble/hashes/_u64.js
+// node_modules/@noble/hashes/_u64.js
 var U32_MASK64 = BigInt(4294967295), _32n = /* @__PURE__ */ BigInt(32);
 function fromBig(n, le = !1) {
   return le ? { h: Number(n & U32_MASK64), l: Number(n >> _32n & U32_MASK64) } : { h: Number(n >> _32n & U32_MASK64) | 0, l: Number(n & U32_MASK64) | 0 };
@@ -1165,7 +1165,7 @@ function add(Ah, Al, Bh, Bl) {
 }
 var add3L = (Al, Bl, Cl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0), add3H = (low, Ah, Bh, Ch) => Ah + Bh + Ch + (low / 2 ** 32 | 0) | 0, add4L = (Al, Bl, Cl, Dl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0), add4H = (low, Ah, Bh, Ch, Dh) => Ah + Bh + Ch + Dh + (low / 2 ** 32 | 0) | 0, add5L = (Al, Bl, Cl, Dl, El) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0) + (El >>> 0), add5H = (low, Ah, Bh, Ch, Dh, Eh) => Ah + Bh + Ch + Dh + Eh + (low / 2 ** 32 | 0) | 0;
 
-// ../../../node_modules/@noble/hashes/utils.js
+// node_modules/@noble/hashes/utils.js
 function isBytes2(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1;
 }
@@ -1283,7 +1283,7 @@ var oidNist = (suffix) => ({
   oid: Uint8Array.from([6, 9, 96, 134, 72, 1, 101, 3, 4, 2, suffix])
 });
 
-// ../../../node_modules/@noble/hashes/_md.js
+// node_modules/@noble/hashes/_md.js
 function Chi(a, b, c) {
   return a & b ^ ~a & c;
 }
@@ -1374,7 +1374,7 @@ var SHA512_IV = /* @__PURE__ */ Uint32Array.from([
   327033209
 ]);
 
-// ../../../node_modules/@noble/hashes/sha2.js
+// node_modules/@noble/hashes/sha2.js
 var SHA256_K = /* @__PURE__ */ Uint32Array.from([
   1116352408,
   1899447441,
@@ -2273,7 +2273,11 @@ function forceOverrideRow(cx, info) {
 }
 function reconcileSeparation(cx, _sid, list) {
   for (let info of list)
-    cx.mutate !== void 0 && forceOverrideRow(cx, info), info.appointment && reconcileEvent(cx, info.sepId);
+    if (cx.mutate !== void 0 && forceOverrideRow(cx, info), info.appointment) {
+      reconcileEvent(cx, info.sepId);
+      let own = seriesOfBase(cx.db, info.sepId);
+      own !== null && reconcileSeries(cx, own);
+    }
 }
 
 // src/persistence/conflict_state.ts
@@ -2386,7 +2390,20 @@ function candidatesOf(h2, id, field) {
       p && out.push(p);
     }
   let sep = sepInfoOf(h2, id);
-  return sep !== null && out.push(...sepCandidates(h2, sep, field)), out;
+  if (sep !== null && out.push(...sepCandidates(h2, sep, field)), field === "recurrence_rule") {
+    let base = baseEventOf(h2, id, "series");
+    if (base !== null) {
+      for (let c of h2.changes(base))
+        c.entity_type === "event" && c.field_path === "*" && c.operation === "remove" && out.push(mkRemove(c));
+      let bsep = sepInfoOf(h2, base);
+      if (bsep !== null) {
+        let seen = new Set(out.map((x) => x.c.change_id));
+        for (let m of sepCandidates(h2, bsep, "title"))
+          m.entityRemove && !seen.has(m.c.change_id) && out.push(mkRemove(m.c, m.mapped));
+      }
+    }
+  }
+  return out;
 }
 function stateOf(h2, id, field) {
   let cands = candidatesOf(h2, id, field), M2 = cands.filter((x) => !cands.some((y) => y !== x && covers(y.c, x.c))).sort((a, b) => a.c.change_id < b.c.change_id ? -1 : a.c.change_id > b.c.change_id ? 1 : 0), open = M2.length >= 2 && new Set(M2.map((x) => x.key)).size > 1 && !M2.every((x) => x.mapped === "override"), typed = cands.find((x) => !x.entityRemove && x.mapped === void 0) ?? cands.find((x) => !x.entityRemove) ?? cands[0], etype = field.startsWith("reminders.") ? "reminder" : field === "recurrence_rule" ? "series" : field.startsWith("overrides.") ? "occurrence_override" : typed?.c.entity_type === "calendar" ? "calendar" : "event";
@@ -2424,7 +2441,6 @@ function makeCtx(db, mutate, opts = {}) {
     ...mutate ? { mutate } : {},
     self: selfDeviceOf(db),
     ...opts.incoming ? { incoming: opts.incoming } : {},
-    notice: opts.notice === !0,
     absent: !1,
     created: []
   };
@@ -2548,7 +2564,11 @@ function reconcileEvent(cx, id) {
   if (cx.mutate === void 0) return;
   let live = liveRemoves(cx, id, sep), heldBy = (r) => {
     for (let st of states.values()) if (st.open && st.M.some((m) => m.c.change_id === r.change_id)) return !0;
-    return sep === null && ruleConcurrent(cx, id, r);
+    if (sep === null) return ruleConcurrent(cx, id, r);
+    let own = seriesOfBase(db, id);
+    if (own === null) return !1;
+    let rs = stateOf(h2, own, "recurrence_rule");
+    return rs.open && rs.M.some((m) => m.c.change_id === r.change_id);
   }, removed = live.filter((r) => r.device_id === cx.self || !heldBy(r)), exists = rowExists(db, "events", "event_id", id);
   if (removed.length > 0) {
     let r = removed.find((x) => x.change_id === cx.incoming?.change_id) ?? removed[0], rec = r.entity_id === id && r.entity_type === "event" ? r : { ...r, entity_id: id, entity_type: "event", field_path: "*", operation: "remove", payload: {} };
@@ -2580,7 +2600,7 @@ function reconcileEvent(cx, id) {
       cx.incoming && (cx.incoming.entity_id === id || rec.change_id === cx.incoming.change_id) && (cx.absent = !0);
       return;
     }
-    restoring = !0, exists = !0, sep !== null && (cx.created.push(id), cx.notice && db.prepare("INSERT OR IGNORE INTO local_notices (notice_id, kind, created_at, seen) VALUES (?, 'separate_appointment', ?, 0)").run(id, Date.now()));
+    restoring = !0, exists = !0, sep !== null && cx.created.push(id);
   }
   let defaults = sep === null ? null : sepDefaults(h2, sep);
   for (let [f, st] of states) {
@@ -2638,10 +2658,10 @@ function reconcileSeriesGroup(cx, seriesId) {
   let creating = creatingChange(cx.h, seriesId), base = creating === null ? null : creating.payload.base_event_id;
   base !== null && reconcileEvent(cx, base), reconcileSeries(cx, seriesId);
 }
-function postStore(db, c, mutate, opts) {
+function postStore(db, c, mutate) {
   let created = c.payload.base_event_id;
   c.entity_type === "series" && typeof created == "string" && noSeries.get(db)?.delete(created);
-  let cx = makeCtx(db, mutate, { incoming: c, notice: opts.notice });
+  let cx = makeCtx(db, mutate, { incoming: c });
   switch (c.entity_type) {
     case "event":
     case "reminder":
@@ -2660,12 +2680,12 @@ function postStore(db, c, mutate, opts) {
   return cx.absent ? "target_absent" : void 0;
 }
 function recordsAfterLocal(db, c) {
-  postStore(db, c, void 0, { notice: !1 });
+  postStore(db, c, void 0);
 }
 function backfillConflictState(db, mutate) {
   let created = [];
   return db.transaction(() => {
-    let ids = db.prepare("SELECT DISTINCT entity_id, entity_type FROM changes WHERE entity_type IN ('event','reminder','series','occurrence_override','calendar')").all(), done = /* @__PURE__ */ new Set(), cx = makeCtx(db, mutate, { notice: !1 });
+    let ids = db.prepare("SELECT DISTINCT entity_id, entity_type FROM changes WHERE entity_type IN ('event','reminder','series','occurrence_override','calendar')").all(), done = /* @__PURE__ */ new Set(), cx = makeCtx(db, mutate);
     for (let { entity_id, entity_type } of ids) {
       if (entity_type === "calendar") {
         reconcileCalendar(cx, entity_id);
@@ -3247,7 +3267,7 @@ function reapplyQuarantinedInPlace(db, record, mutate) {
           causality_clock, schema_version)
         VALUES (@change_id, @device_id, @local_seq, @entity_id, @entity_type,
           @field_path, @operation, @payload, @hlc_timestamp, @causality_clock,
-          @schema_version)`).run(serializeChange(record)), recordEntityVersion(db, record), applyWithFirstSeen(db, record, () => postStore(db, record, mutate, { notice: !0 })) === "target_absent") {
+          @schema_version)`).run(serializeChange(record)), recordEntityVersion(db, record), applyWithFirstSeen(db, record, () => postStore(db, record, mutate)) === "target_absent") {
         let pre = prerequisiteState(db, record);
         if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
       }
@@ -3328,7 +3348,7 @@ function applyRemoteChangeDetailed(db, incoming, knowledge, mutate) {
         }
         try {
           db.transaction(() => {
-            if (insertChange.run(serializeChange(record)), recordEntityVersion(db, record), applyWithFirstSeen(db, record, () => postStore(db, record, mutate, { notice: !0 })) === "target_absent") {
+            if (insertChange.run(serializeChange(record)), recordEntityVersion(db, record), applyWithFirstSeen(db, record, () => postStore(db, record, mutate)) === "target_absent") {
               let pre = prerequisiteState(db, record);
               if (pre.missingOrigin !== null) throw new NotApplicableYet();
               if (pre.rejectedPrerequisite)
@@ -5217,7 +5237,11 @@ function applySeries(db, record) {
       if (seriesRowExists(db, id)) return;
       if (!eventRowExists(db, p.base_event_id))
         return ABSENT;
-      if (db.prepare("SELECT 1 FROM series WHERE base_event_id = ?").get(p.base_event_id)) return;
+      let other = db.prepare("SELECT series_id FROM series WHERE base_event_id = ?").get(p.base_event_id);
+      if (other !== void 0) {
+        console.error(`[series] dropped creating change for ${id}: event ${p.base_event_id} already has series ${other.series_id}`);
+        return;
+      }
       db.prepare(
         `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
        VALUES (?, ?, ?, ?, ?)`
@@ -5347,7 +5371,7 @@ function makeEntityMutator() {
 }
 
 // src/persistence/bridges/event_core.ts
-var DEFAULT_CALENDAR_ID = "local", HlcTicker = class {
+var makeSeriesId = (eventId) => "ser-mk-" + createHash2("sha256").update(`tide-mk-v1|${eventId}`).digest("hex").slice(0, 32), DEFAULT_CALENDAR_ID = "local", HlcTicker = class {
   last = 0;
   now() {
     let wall = Date.now();
@@ -5682,6 +5706,38 @@ var EventCore = class {
            FROM events ORDER BY utc_start_ms`
     ).all(), rows.map(rowToEvent).sort(byStart);
   }
+  /** The series row + its change record (own conflict entity, DC-12 §3); shared by every path that makes a series. */
+  insertSeries(baseEventId, rule) {
+    let seriesId = makeSeriesId(baseEventId), seriesHlc = this.hlc.now();
+    return createLocalChange(
+      this.db,
+      this.deviceId,
+      {
+        entity_id: seriesId,
+        entity_type: "series",
+        field_path: "recurrence_rule",
+        operation: "set",
+        // base_event_id lets a receiving device materialize the series row.
+        payload: { value: rule, base_event_id: baseEventId },
+        hlc_now: () => seriesHlc
+      },
+      (db) => {
+        db.prepare(
+          `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(seriesId, baseEventId, rule, seriesHlc, seriesHlc);
+      }
+    ), seriesId;
+  }
+  /** Make an existing single appointment repeat: same series change record as a create-time rule; the event is untouched. */
+  makeSeries(eventId, rule) {
+    if (typeof eventId != "string" || eventId.length === 0) throw new Error("make_series: event_id must be a non-empty string");
+    let validated = validateRRule(rule, "make_series");
+    if (this.getEventRow(eventId) === void 0) throw new Error(`make_series: event not found: ${eventId}`);
+    if (this.db.prepare("SELECT 1 FROM series WHERE base_event_id = ?").get(eventId) !== void 0)
+      throw new Error(`make_series: event already repeats: ${eventId}`);
+    return { seriesId: this.insertSeries(eventId, validated), recurrenceRule: validated };
+  }
   createEvent(input) {
     assertNoInjectedId(input, "create");
     let rule = input.recurrenceRule !== void 0 ? validateRRule(input.recurrenceRule, "create_event") : void 0, event = {
@@ -5694,7 +5750,7 @@ var EventCore = class {
     };
     validateEventValues(event, "create_event");
     let hlc = this.hlc.now();
-    if (createLocalChange(
+    return createLocalChange(
       this.db,
       this.deviceId,
       {
@@ -5708,29 +5764,7 @@ var EventCore = class {
       (db, _record) => {
         insertEventRow(db, event, hlc);
       }
-    ), rule !== void 0) {
-      let seriesId = `ser-${randomUUID2()}`, seriesHlc = this.hlc.now();
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: seriesId,
-          entity_type: "series",
-          field_path: "recurrence_rule",
-          operation: "set",
-          // base_event_id lets a receiving device materialize the series row.
-          payload: { value: rule, base_event_id: event.id },
-          hlc_now: () => seriesHlc
-        },
-        (db) => {
-          db.prepare(
-            `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
-             VALUES (?, ?, ?, ?, ?)`
-          ).run(seriesId, event.id, rule, seriesHlc, seriesHlc);
-        }
-      );
-    }
-    return event;
+    ), rule !== void 0 && this.insertSeries(event.id, rule), event;
   }
   /**
    * DC-23 §4 Case B: create an event with a CALLER-SUPPLIED canonical Tide
@@ -5757,7 +5791,7 @@ var EventCore = class {
     };
     validateEventValues(event, "create_event");
     let hlc = this.hlc.now();
-    if (createLocalChange(
+    return createLocalChange(
       this.db,
       this.deviceId,
       {
@@ -5771,29 +5805,7 @@ var EventCore = class {
       (db, _record) => {
         insertEventRow(db, event, hlc);
       }
-    ), rule !== void 0) {
-      let seriesId = `ser-${randomUUID2()}`, seriesHlc = this.hlc.now();
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: seriesId,
-          entity_type: "series",
-          field_path: "recurrence_rule",
-          operation: "set",
-          // base_event_id lets a receiving device materialize the series row.
-          payload: { value: rule, base_event_id: event.id },
-          hlc_now: () => seriesHlc
-        },
-        (db) => {
-          db.prepare(
-            `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
-             VALUES (?, ?, ?, ?, ?)`
-          ).run(seriesId, event.id, rule, seriesHlc, seriesHlc);
-        }
-      );
-    }
-    return event;
+    ), rule !== void 0 && this.insertSeries(event.id, rule), event;
   }
   updateEvent(id, input) {
     assertNoInjectedId(input, "update");
@@ -5928,7 +5940,7 @@ var EventCore = class {
           operation: "member_update",
           payload: { value: { minutes_before: m.value.minutes_before, enabled: m.value.enabled ? 1 : 0, ...m.value.at_time !== null ? { at_time: m.value.at_time } : {} } }
         });
-      reconcileEventGroup(makeCtx(this.db, this.mutate, { notice: !1 }), eventId);
+      reconcileEventGroup(makeCtx(this.db, this.mutate), eventId);
     })(), last === void 0) throw new RestoreRefused();
     return last;
   }
@@ -5967,7 +5979,7 @@ var EventCore = class {
   }
   /** Bring the appointment's group (repeat, dates, separate appointments) to what history says; returns the separate appointments created. */
   reconcileGroup(id, type) {
-    let cx = makeCtx(this.db, this.mutate, { notice: !1 });
+    let cx = makeCtx(this.db, this.mutate);
     return type === "event" ? reconcileEventGroup(cx, id) : reconcileSeriesGroup(cx, id), cx.created.length;
   }
   getEventRow(id) {
@@ -6253,7 +6265,7 @@ import { networkInterfaces } from "node:os";
 // src/network/noise_transport.ts
 import { createRequire } from "node:module";
 
-// ../../../node_modules/@noble/curves/utils.js
+// node_modules/@noble/curves/utils.js
 function aarray(item, title, inner = () => {
 }) {
   if (!Array.isArray(item))
@@ -6355,7 +6367,7 @@ function validateObject(object, fields = {}, optFields = {}, title = "object") {
   iter(fields, !1), iter(optFields, !0);
 }
 
-// ../../../node_modules/@noble/curves/abstract/modular.js
+// node_modules/@noble/curves/abstract/modular.js
 var _0n2 = /* @__PURE__ */ BigInt(0), _1n2 = /* @__PURE__ */ BigInt(1), _2n = /* @__PURE__ */ BigInt(2), _3n = /* @__PURE__ */ BigInt(3), _4n = /* @__PURE__ */ BigInt(4), _5n = /* @__PURE__ */ BigInt(5), _7n = /* @__PURE__ */ BigInt(7), _8n = /* @__PURE__ */ BigInt(8), _9n = /* @__PURE__ */ BigInt(9), _15n = /* @__PURE__ */ BigInt(15), _16n = /* @__PURE__ */ BigInt(16), POW_WINDOWED_MIN = /* @__PURE__ */ BigInt("0x10000000000000000");
 function mod(a, b) {
   if (b <= _0n2)
@@ -6653,7 +6665,7 @@ function Field(ORDER, opts = {}) {
   return Object.freeze(_Field.prototype), new _Field(ORDER, opts);
 }
 
-// ../../../node_modules/@noble/curves/abstract/curve.js
+// node_modules/@noble/curves/abstract/curve.js
 var _0n3 = /* @__PURE__ */ BigInt(0), _1n3 = /* @__PURE__ */ BigInt(1), _4n2 = /* @__PURE__ */ BigInt(4), BLIND_BYTES = 16, BLIND_BITS = 128, FW_WINDOW = 5, TABLE_BYTES_MAX = 2 ** 31;
 function validatePointCons(Point2) {
   let pc = Point2;
@@ -6936,7 +6948,7 @@ function createKeygen(randomSecretKey, getPublicKey2) {
   };
 }
 
-// ../../../node_modules/@noble/curves/abstract/edwards.js
+// node_modules/@noble/curves/abstract/edwards.js
 var _0n4 = /* @__PURE__ */ BigInt(0), _1n4 = /* @__PURE__ */ BigInt(1), _2n2 = /* @__PURE__ */ BigInt(2), _4n3 = /* @__PURE__ */ BigInt(4), _8n2 = /* @__PURE__ */ BigInt(8);
 function isEdValidXY(Fp2, CURVE, x, y) {
   let x2 = Fp2.sqr(x), y2 = Fp2.sqr(y), left = Fp2.add(Fp2.mul(CURVE.a, x2), y2), right = Fp2.add(Fp2.ONE, Fp2.mul(CURVE.d, Fp2.mul(x2, y2)));
@@ -7246,7 +7258,7 @@ function eddsa(Point2, cHash, eddsaOpts = {}) {
   });
 }
 
-// ../../../node_modules/@noble/curves/abstract/montgomery.js
+// node_modules/@noble/curves/abstract/montgomery.js
 var _0n5 = /* @__PURE__ */ BigInt(0), _1n5 = /* @__PURE__ */ BigInt(1), _2n3 = /* @__PURE__ */ BigInt(2);
 function cmask(P2, swap) {
   return P2 + swap - (swap >> _1n5 << _1n5);
@@ -7342,7 +7354,7 @@ function montgomery(curveDef) {
   });
 }
 
-// ../../../node_modules/@noble/curves/ed25519.js
+// node_modules/@noble/curves/ed25519.js
 var _0n6 = /* @__PURE__ */ BigInt(0), _1n6 = /* @__PURE__ */ BigInt(1), _2n4 = /* @__PURE__ */ BigInt(2), _3n2 = /* @__PURE__ */ BigInt(3), _5n2 = /* @__PURE__ */ BigInt(5), _8n3 = /* @__PURE__ */ BigInt(8), ed25519_CURVE_p = /* @__PURE__ */ BigInt("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"), ed25519_CURVE2 = {
   p: ed25519_CURVE_p,
   n: BigInt("0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"),
@@ -8167,10 +8179,10 @@ function localIpHint() {
 import { isIP } from "node:net";
 
 // src/network/discovery.ts
-import { createHash as createHash2, randomBytes as randomBytes4 } from "node:crypto";
+import { createHash as createHash3, randomBytes as randomBytes4 } from "node:crypto";
 var PROTOCOL_VERSION = "1", MAX_TXT_VALUE_BYTES = 64, TXT_KEY_PV = "pv", TXT_KEY_DN = "dn";
 function instancePrefix(deviceId) {
-  return createHash2("sha256").update(deviceId, "utf8").digest("hex").slice(0, 8);
+  return createHash3("sha256").update(deviceId, "utf8").digest("hex").slice(0, 8);
 }
 function buildInstanceName(deviceId) {
   return `${instancePrefix(deviceId)}-${randomBytes4(2).toString("hex")}`;
@@ -9020,7 +9032,7 @@ function applyImportPlan(core, plan) {
 }
 
 // src/security/pairing.ts
-import { createHash as createHash3, createHmac, randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
+import { createHash as createHash4, createHmac, randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
 var ERROR_MESSAGES = {
   MALFORMED_JSON: "payload is not valid JSON",
   BAD_VERSION: "unsupported payload version (expected v===2)",
@@ -9171,7 +9183,7 @@ function digestToDigits(digest, digits) {
   return decimal.length >= digits ? decimal.slice(0, digits) : decimal.padStart(digits, "0");
 }
 function safetyNumber(pkA, pkB, transcriptHash) {
-  let sorted = [Buffer.from(pkA), Buffer.from(pkB)].sort((a, b) => a.compare(b)), [lo, hi] = sorted, base = createHash3("sha256").update(concat(lo, hi)).digest(), effective = transcriptHash !== void 0 ? createHmac("sha256", Buffer.from(transcriptHash)).update(base).digest() : base, digits = digestToDigits(effective, 40);
+  let sorted = [Buffer.from(pkA), Buffer.from(pkB)].sort((a, b) => a.compare(b)), [lo, hi] = sorted, base = createHash4("sha256").update(concat(lo, hi)).digest(), effective = transcriptHash !== void 0 ? createHmac("sha256", Buffer.from(transcriptHash)).update(base).digest() : base, digits = digestToDigits(effective, 40);
   return [0, 8, 16, 24, 32].map((i) => digits.slice(i, i + 8)).join("-");
 }
 var PairingSession = class _PairingSession {
@@ -11533,6 +11545,8 @@ function makeDispatcher(core, sync) {
       // validation failure; a rejected request never mutates state.
       case "update_series_rule":
         return (typeof args.series_id != "string" || args.series_id.length === 0) && fail("update_series_rule: args.series_id must be a non-empty string"), typeof args.rule != "string" && fail("update_series_rule: args.rule must be a string (RFC 5545 RRULE)"), core.updateSeriesRule(args.series_id, args.rule);
+      case "make_series":
+        return (typeof args.event_id != "string" || args.event_id.length === 0) && fail("make_series: args.event_id must be a non-empty string"), typeof args.rule != "string" && fail("make_series: args.rule must be a string (RFC 5545 RRULE)"), core.makeSeries(args.event_id, args.rule);
       case "update_occurrence": {
         (typeof args.series_id != "string" || args.series_id.length === 0) && fail("update_occurrence: args.series_id must be a non-empty string");
         let rid = validateRecurrenceId(args.recurrence_id, "update_occurrence"), rawPatch = args.patch;
@@ -11551,13 +11565,6 @@ function makeDispatcher(core, sync) {
         }
         return core.updateOccurrence(args.series_id, rid, clean2);
       }
-      // DC-07 amendment E: one-time notices of this device (never synced).
-      case "local_notices":
-        return {
-          notices: core.db.prepare("SELECT notice_id, kind, created_at FROM local_notices WHERE seen = 0 ORDER BY created_at, notice_id").all()
-        };
-      case "local_notice_seen":
-        return (typeof args.notice_id != "string" || args.notice_id.length === 0) && fail("local_notice_seen: args.notice_id required"), core.db.prepare("UPDATE local_notices SET seen = 1 WHERE notice_id = ?").run(args.notice_id), { seen: !0 };
       // --- Pkg5 (QA M-2): read-only Conflicts surface (DC-14 §3.1/§3.2/§5).
       // Delegates to ConflictsViewModel so response shapes are the exact
       // ConflictListItem / ConflictDetailView the frontend bridge consumes.

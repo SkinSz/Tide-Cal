@@ -777,8 +777,7 @@ input[type="time"]::-webkit-time-picker-indicator { display: none; }
   border-color: var(--accent);
   color: var(--on-accent);
 }
-#ev-scope-row { margin-top: 6px; }
-#ev-scope-row select { width: 100%; margin-top: 4px; }
+#scope-dialog { max-width: min(92vw, 460px); }
 
 /* Background service notices (restarted: dismissible; keeps stopping: stays). */
 .service-notice {

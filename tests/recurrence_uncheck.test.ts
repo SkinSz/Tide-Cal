@@ -285,6 +285,10 @@ async function uncheckAndSave(newTitle: string): Promise<void> {
   byId.get("ev-title")!.value = newTitle;
   byId.get("ev-save")!.dispatch("click");
   await new Promise((r) => setTimeout(r, 0));
+  // Unticking Repeat asks "End the series on this date?" first; "End series here" is today's TD-016 behaviour.
+  expect(byId.get("scope-question")!.textContent).toBe("End the series on this date? Later dates will be removed.");
+  byId.get("scope-all")!.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
 }
 
 /**
@@ -443,17 +447,21 @@ describe("Pkg8 F1/F2 regression: uncheck+Save from a NON-BASE chip keeps the anc
   });
 });
 
-describe("TD-016: whole-series delete remains ONLY the explicit two-step delete path", () => {
-  test("delete requires the second (confirm) click, then tombstones the whole series", async () => {
+describe("TD-016: whole-series delete remains ONLY the explicit, asked delete path", () => {
+  test("Delete asks first; only the 'Whole series' answer tombstones the whole series", async () => {
     await openSeriesDialog();
 
-    // First click: arms the confirm — nothing deleted yet.
+    // Delete click: the question opens - nothing deleted yet.
     byId.get("ev-delete")!.dispatch("click");
     await new Promise((r) => setTimeout(r, 0));
+    expect(byId.get("scope-dialog")!.shown).toBe(true);
+    expect(byId.get("scope-question")!.textContent).toBe(
+      "Delete only this appointment, or the whole series?",
+    );
     expect(calls.deletes).toEqual([]);
 
-    // Second click: executes the whole-series delete (D7).
-    byId.get("ev-delete")!.dispatch("click");
+    // "Whole series": executes the whole-series delete (D7).
+    byId.get("scope-all")!.dispatch("click");
     await new Promise((r) => setTimeout(r, 0));
     expect(calls.deletes).toEqual([BASE_ID]);
     // The delete path must not go through update/rule edits.

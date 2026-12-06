@@ -1,7 +1,9 @@
 // Tide calendar grid: month view and week view, vanilla TS DOM rendering.
 import { isEditingOff } from "./editing_state.ts";
 import type { CalendarEvent } from "./store.ts";
-import { listEvents, listSeries, updateEvent, deleteEvent, type SeriesRow } from "./store.ts";
+import { listEvents, listSeries, updateEvent, updateOccurrence, deleteEvent, type SeriesRow } from "./store.ts";
+import { askScope } from "./scope_question.ts";
+import { wallStamp } from "./recurrence_edit.ts";
 import { recurrenceBadge, type SeriesInfo } from "./recurrence.ts";
 import { expandOccurrences } from "../src/domain/recurrence_conflicts.ts";
 import { msFromWallId, baseStartWall } from "../src/domain/wall_time.ts";
@@ -551,6 +553,51 @@ function updateAllDayGhost(col: HTMLElement, ev: CalendarEvent): void {
   dragGhost.title = "Release to move the whole-day appointment to this day";
 }
 
+/**
+ * Write a drag-move. A plain appointment just moves. A chip of a repeating
+ * appointment asks first: this date only (a change to that one date) or the
+ * whole series (every date shifts by the same amount). Returns false when the
+ * user cancelled (nothing written).
+ */
+export async function moveChip(ev: CalendarEvent, startMs: number, endMs: number): Promise<boolean> {
+  const meta = occurrenceOf(ev);
+  if (!meta) {
+    await updateEvent(ev.id, {
+      title: ev.title,
+      description: ev.description,
+      startMs,
+      endMs,
+      allDay: ev.allDay,
+    });
+    return true;
+  }
+  const choice = await askScope("move");
+  if (choice === null) return false;
+  if (choice === "occurrence") {
+    const row = (await listSeries()).find((s) => s.baseEventId === ev.id);
+    if (!row) throw new Error("series not found");
+    await updateOccurrence(row.seriesId, meta.recurrenceId, {
+      start_wall: wallStamp(startMs),
+      end_wall: wallStamp(Math.max(endMs, startMs)),
+    });
+    return true;
+  }
+  // Whole series: shift the stored first date by the same distance the chip
+  // moved (the chip's own date is NOT the series' first date), keeping the
+  // series' own title and notes (the chip may show a single date's override).
+  const base = (await listEvents({ fromMs: 0, toMs: Date.now() + 3_155_760_000_000 })).find(
+    (e) => e.id === ev.id,
+  );
+  await updateEvent(ev.id, {
+    title: base?.title ?? ev.title,
+    description: base?.description ?? ev.description,
+    startMs: (base?.startMs ?? ev.startMs) + (startMs - ev.startMs),
+    endMs: (base?.endMs ?? ev.endMs) + (endMs - ev.endMs),
+    allDay: ev.allDay,
+  });
+  return true;
+}
+
 function wireWeekColumnDrop(col: HTMLElement, cell: DayCell): void {
   col.addEventListener("dragover", (e) => {
     if (!dragEvent) return; // only accept our own chips
@@ -576,13 +623,7 @@ function wireWeekColumnDrop(col: HTMLElement, cell: DayCell): void {
       if (startMs === ev.startMs) return; // no-op drop
       void (async () => {
         try {
-          await updateEvent(ev.id, {
-            title: ev.title,
-            description: ev.description,
-            startMs,
-            endMs: startMs + dur,
-            allDay: true,
-          });
+          if (!(await moveChip(ev, startMs, startMs + dur))) return;
           selectedEvent = null;
           document.dispatchEvent(new CustomEvent("tide:refresh"));
         } catch (err) {
@@ -602,13 +643,7 @@ function wireWeekColumnDrop(col: HTMLElement, cell: DayCell): void {
     if (startMs === ev.startMs) return; // no-op drop
     void (async () => {
       try {
-        await updateEvent(ev.id, {
-          title: ev.title,
-          description: ev.description,
-          startMs,
-          endMs: startMs + dur,
-          allDay: ev.allDay,
-        });
+        if (!(await moveChip(ev, startMs, startMs + dur))) return;
         selectedEvent = null;
         document.dispatchEvent(new CustomEvent("tide:refresh"));
       } catch (err) {

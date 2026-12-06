@@ -23,7 +23,6 @@ afterEach(async () => {
 });
 const trio = (tag: string, mesh = false): Promise<Trio> => makeTrio(bundle, live, tag, mesh);
 const T = 600_000;
-const NOTE_ONE = "1 date you changed separately is now its own appointment.";
 const notices = (d: RealSidecar) => q<{ notice_id: string; kind: string }>(d, "SELECT notice_id, kind FROM local_notices ORDER BY notice_id");
 const eventRow = (d: RealSidecar, id: string) => q<any>(d, "SELECT * FROM events WHERE event_id = ?", id)[0];
 const TEN_THIRTY = L(2027, 1, 25, 10, 30);
@@ -74,7 +73,7 @@ describe("[A1-31] the user who changes the rule", () => {
     const ov = rows(t.a).overrides.find((o: any) => o.recurrence_id === RID_1)!;
     expect(ov.cancelled, "the series no longer draws that date").toBe(1);
     expect((await t.a.rpc("list_series"))[0].overrides.find((o: any) => o.recurrenceId === RID_1).cancelled).toBe(true);
-    expect(notices(t.a), "no notice on the saving device (it is told at save)").toEqual([]);
+    expect(notices(t.a), "no notice row on the saving device (owner decision 2026-11-29: the notice is removed)").toEqual([]);
     await settleLine(t);
     for (const d of t.all) expect(sepEvents(d), d.name).toEqual([sep]);
     expectSameState(t, "after the rule change");
@@ -109,7 +108,7 @@ describe("[A1-31] the user who changes the rule", () => {
 });
 
 describe("[A1-32] concurrent: one device changes the rule, another changes a date", () => {
-  test.each(ORDERS)("exactly ONE appointment with the same id and content on every device, no change record for it, and each device gets the one-line notice once ($name)", async ({ steps }) => {
+  test.each(ORDERS)("exactly ONE appointment with the same id and content on every device, no change record for it, and NO device writes a notice row ($name)", async ({ steps }) => {
     const t = await trio("s32");
     const { sid } = await seedSeries(t);
     await t.a.rpc("update_series_rule", { series_id: sid, rule: RULE_BIWEEKLY });
@@ -121,11 +120,10 @@ describe("[A1-32] concurrent: one device changes the rule, another changes a dat
       expect(sepEvents(d), d.name).toEqual([sep]);
       expect(eventRow(d, sep).title, d.name).toBe("Dentist");
       expect(changesOf(d, sep), `${d.name}: no change record`).toEqual([]);
-      expect(notices(d), `${d.name}: one notice about it`).toEqual([{ notice_id: sep, kind: "separate_appointment" }]);
+      expect(notices(d), `${d.name}: no notice row (removed by owner decision 2026-11-29)`).toEqual([]);
       expect(openKeys(d), `${d.name}: no conflict`).toEqual([]);
     }
     expectSameState(t, "concurrent separation");
-    void NOTE_ONE;
   }, T);
 
   test.each(ORDERS.slice(0, 4))("(a) with an OPEN rule conflict on the series the same dates become the same appointments on every device, whichever rule a device displays ($name)", async ({ steps }) => {
