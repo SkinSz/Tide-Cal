@@ -240,6 +240,18 @@ Rules:
      losing participants MAY be compacted normally via §3.1. The winning
      value's record follows §3.1 like any ordinary record.
 
+4.4  STORAGE COUNTS AND SET-ASIDE ORIGINALS (AMENDMENT 2026-11-29, batch B,
+     owner approved; designed as "4.3" in design B, numbered 4.4 here
+     because 4.3 exists). The per-origin storage counts of DC-07
+     amendment F are kept exact by DELETE triggers: every row a sweep
+     removes lowers its origin's count. A sweep NEVER removes a set-aside
+     original (a quarantined change whose origin and number are known,
+     DC-04 4.3e); such rows are served to peers (DC-08 D.2 C1). A refusal
+     mark of kind "budget" (DC-08 Appendix F) may clear after a sweep
+     once the origin's count is at most 90 percent of its allowance; a
+     "runaway" mark never clears (DC-16 2.6). Compaction is never
+     triggered by a refusal.
+
 Compaction therefore never decides a winner, hides a conflict from a peer,
 or erases user-facing unresolved state.
 
@@ -393,3 +405,7 @@ AMENDMENT 2026-11-27 (owner-approved design A1): WHAT COMPACTION MUST KEEP
 Compaction never removes a non-superseded change, an unsuperseded `*`
 remove, or the `*` remove of a separate appointment (DC-12 R1). Compaction
 itself stays switched off (see the operating constraint at the top).
+
+AMENDMENT 2026-12-07 (check r6): before compaction is switched on, it must keep
+the `cancelled` change of a date as long as any other change of that date is
+kept. Otherwise DC-12 STALE REMOVAL can show a cancelled date again.

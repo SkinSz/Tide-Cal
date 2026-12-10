@@ -196,8 +196,8 @@ describe("Pkg6 item 3 (BND-06): list_series is a read-only sidecar op", () => {
 
 describe("Pkg6 item 5 (F-5): quarantine re-delivery never creates a second row", () => {
   const raw = {
-    change_id: "dev-x:2",
-    device_id: "dev-x",
+    change_id: "d-1c93a27a8092f7bef36b407d4377c432f08e143f25f287726b3a41a9a34bcfd4:2",
+    device_id: "d-1c93a27a8092f7bef36b407d4377c432f08e143f25f287726b3a41a9a34bcfd4",
     local_seq: 2,
     entity_id: "evt-z",
     entity_type: "event",
@@ -221,7 +221,7 @@ describe("Pkg6 item 5 (F-5): quarantine re-delivery never creates a second row",
       quarantineRecord(db, {
         reason: "r2",
         senderDeviceId: "s",
-        rawRecord: { ...raw, local_seq: 9, change_id: "dev-x:9", device_id: "dev-y" },
+        rawRecord: { ...raw, local_seq: 9, change_id: "d-1c93a27a8092f7bef36b407d4377c432f08e143f25f287726b3a41a9a34bcfd4:9", device_id: "d-6650d936283e73754ad89265d58e7149198527d23d6392f08f3dee4448c71bca" },
       });
       expect(countQuarantined(db)).toBe(2);
       db.close();
@@ -237,7 +237,7 @@ describe("Pkg6 item 5 (F-5): quarantine re-delivery never creates a second row",
   test("engine-level: invalid record re-delivered across sessions after frontier advance -> 1 row", async () => {
     const core = new EventCore(join(mkDir(), "tide.db"));
     try {
-      const fake = "dev-fake-producer";
+      const fake = "d-91640a07b9062bc3daa9d8493b7cba6142a763cd52ff4a79675ed959ff6e8902";
       const t = Date.now();
       const invalid = {
         change_id: `${fake}:1`,
@@ -322,7 +322,7 @@ describe("Pkg6 item 6 (F-6): zombie pending rows are GC'd once the frontier pass
   test("engine construction removes pending rows at/below the frontier, keeps real ones", () => {
     const core = new EventCore(join(mkDir(), "tide.db"));
     try {
-      const P = "dev-zombie-producer";
+      const P = "d-c03330ec085e165950a07c22cfc8a149a6c00e2071a9408d2e2dda6de656363d";
       core.db
         .prepare("INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)")
         .run(P, 5);
@@ -331,7 +331,7 @@ describe("Pkg6 item 6 (F-6): zombie pending rows are GC'd once the frontier pass
       );
       ins.run(P, 3, "{}", Date.now()); // zombie: frontier already at 5
       ins.run(P, 7, "{}", Date.now()); // legit: still waiting for the gap
-      ins.run("dev-no-frontier", 2, "{}", Date.now()); // no frontier row: kept
+      ins.run("d-7772eb6ce560d0f6f6eedfeff60e3a680f0ed48f216471949f5583f191f46caf", 2, "{}", Date.now()); // no frontier row: kept
 
       createSyncEngine({
         db: core.db,
@@ -344,7 +344,7 @@ describe("Pkg6 item 6 (F-6): zombie pending rows are GC'd once the frontier pass
           .all() as Array<{ d: string; s: number }>
       ).sort((x, y) => (x.d + x.s).localeCompare(y.d + y.s));
       expect(rows).toEqual([
-        { d: "dev-no-frontier", s: 2 },
+        { d: "d-7772eb6ce560d0f6f6eedfeff60e3a680f0ed48f216471949f5583f191f46caf", s: 2 },
         { d: P, s: 7 },
       ]);
       core.db.close();
@@ -439,7 +439,7 @@ describe("Pkg6 item 8: HELLO clock anomaly signal (DC-02 §4.1 impossibility)", 
       });
       const stats = await runScripted(
         eng,
-        scriptedPeer({ "dev-honest-peer": 3 }) as never,
+        scriptedPeer({ "d-2a04711db4235b8f3eb3743dd5b8234b804cad9e10147fb328b7cd36d8ecc95f": 3 }) as never,
       );
       expect(stats.helloClockAnomaly).toBeUndefined();
       expect(getHelloClockAnomalyCount()).toBe(before);

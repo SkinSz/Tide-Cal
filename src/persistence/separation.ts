@@ -18,9 +18,7 @@ import {
   mkDefault,
   mkRemove,
   mkValueCand,
-  reconcileEvent,
-  reconcileSeries,
-  seriesOfBase,
+  reconcileEventGroup,
   reminderValue,
   scheduleValue,
   type Cand,
@@ -78,21 +76,38 @@ export function separatedDates(h: Hist, sid: string): SepInfo[] {
   if (memo === undefined) planMemo.set(h, (memo = new Map()));
   const hit = memo.get(sid);
   if (hit !== undefined) return hit;
-  const out = compute(h, sid);
-  memo.set(sid, out);
-  return out;
+  // Parents first, in a loop: compute asks whether the base is a listed separate appointment, and a forged chain or ring
+  // of series must not recurse. In a ring every series meets the empty placeholder, so none of them lists a date.
+  const chain: string[] = [];
+  for (let s: string | undefined = sid; s !== undefined && !memo.has(s); s = parentSeries(h, s)) {
+    memo.set(s, []);
+    chain.push(s);
+  }
+  for (const s of chain.reverse()) memo.set(s, compute(h, s));
+  return memo.get(sid)!;
+}
+
+/** The series whose separated date is the base appointment of `sid`. */
+function parentSeries(h: Hist, sid: string): string | undefined {
+  const c = creatingChange(h, sid, true);
+  const base = c === null ? "" : (c.payload as { base_event_id: string }).base_event_id;
+  return base.startsWith("evt-sep-") ? h.sepIndex(sepIdFor).get(base)?.seriesId : undefined;
 }
 
 function compute(h: Hist, sid: string): SepInfo[] {
-  const creating = creatingChange(h, sid);
+  // DC-12 R1: only stored changes that pass today's receive validation take part (no borrowing from invalid records)
+  if (!h.changes(sid).some((c) => c.entity_type === "occurrence_override" && c.operation === "set")) return []; // cheap exit before any validation
+  const creating = creatingChange(h, sid, true);
   if (creating === null) return [];
   const baseId = (creating.payload as { base_event_id: string }).base_event_id;
-  const sc = h.changes(sid);
+  // a base that is itself a separate appointment counts only while its own date is listed (DC-12 TR-10)
+  if (baseId.startsWith("evt-sep-") && sepInfoOf(h, baseId) === null) return [];
+  const sc = h.validChanges(sid);
   const ovs = sc.filter((c) => c.entity_type === "occurrence_override" && c.operation === "set");
   if (ovs.length === 0) return [];
   const ruleChanges = sc.filter((c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && c.operation === "set" && ruleOf(c) !== null);
   const startChanges = h
-    .changes(baseId)
+    .validChanges(baseId)
     .filter((c) => c.entity_type === "event" && c.operation === "set" && (c.field_path === "schedule" || c.field_path === "event") && startOf(c) !== null);
   if (ruleChanges.length === 0 || startChanges.length === 0) return [];
   const RS = [...ruleChanges, ...startChanges];
@@ -110,19 +125,37 @@ function compute(h: Hist, sid: string): SepInfo[] {
     }
     return s;
   };
-  const expOf = new Map<string, Set<string>>();
-  const expansionAt = (R: ChangeRecord): Set<string> => {
+  // A rule change with no valid start in its causal past, or a start change with no valid rule in its past, decides
+  // nothing (null): no whole-set fallback, so a verdict never depends on later arrivals (design B r5.3, N1).
+  const expOf = new Map<string, Set<string> | null>();
+  const expansionAt = (R: ChangeRecord): Set<string> | null => {
     let e = expOf.get(R.change_id);
     if (e === undefined) {
       const isRule = R.entity_type === "series";
       const pastRules = isRule ? [R] : maximal(ruleChanges.filter((y) => covers(R, y)));
       const pastStarts = isRule ? maximal(startChanges.filter((y) => covers(R, y))) : [R];
-      const rule = ruleOf(pastRules[0] ?? ruleChanges[0]!)!;
-      const start = startOf(pastStarts[0] ?? [...startChanges].sort(byId)[0]!)!;
-      e = expansion(rule, start);
+      e = pastRules[0] === undefined || pastStarts[0] === undefined ? null : expansion(ruleOf(pastRules[0])!, startOf(pastStarts[0])!);
       expOf.set(R.change_id, e);
     }
     return e;
+  };
+  // DC-12 R1: a start change with no valid rule in its past is judged, per date change o, with the lowest-id maximal valid
+  // rule in o's past; only if its past holds a valid whole-appointment record of the base (an evt-sep- base: always)
+  const wholeOf = new Map<string, boolean>();
+  const holdsWhole = (R: ChangeRecord): boolean => {
+    let w = wholeOf.get(R.change_id);
+    if (w === undefined) {
+      w =
+        baseId.startsWith("evt-sep-") ||
+        h.validChanges(baseId).some((y) => y.entity_type === "event" && y.field_path === "event" && y.operation === "set" && (y.change_id === R.change_id || covers(R, y)));
+      wholeOf.set(R.change_id, w);
+    }
+    return w;
+  };
+  const ruleSeenBy = (R: ChangeRecord, o: ChangeRecord): Set<string> | null => {
+    if (R.entity_type === "series" || !holdsWhole(R)) return null;
+    const r = maximal(ruleChanges.filter((y) => covers(o, y)))[0];
+    return r === undefined ? null : expansion(ruleOf(r)!, startOf(R)!);
   };
   const rids = new Set<string>();
   for (const o of ovs) {
@@ -132,7 +165,13 @@ function compute(h: Hist, sid: string): SepInfo[] {
   const out: SepInfo[] = [];
   for (const rid of [...rids].sort()) {
     const mine = ovs.filter((o) => o.field_path.startsWith(`overrides.${rid}.`));
-    const ex = RS.filter((R) => !expansionAt(R).has(rid) && mine.some((o) => !covers(o, R))).sort(byId);
+    const ex = RS.filter((R) =>
+      mine.some((o) => {
+        if (covers(o, R)) return false;
+        const e = expansionAt(R) ?? ruleSeenBy(R, o);
+        return e !== null && !e.has(rid);
+      }),
+    ).sort(byId);
     if (ex.length === 0) continue;
     const perField = new Map<string, ChangeRecord[]>();
     for (const o of mine) {
@@ -169,7 +208,7 @@ function baseAt(h: Hist, info: SepInfo): Base {
   if (hit !== undefined) return hit;
   const pick = (field: string): Cand | undefined => {
     const cs = candidatesOf(h, info.baseId, field).filter(
-      (x) => !x.entityRemove && (x.c.change_id === info.anchor.change_id || covers(info.anchor, x.c)),
+      (x) => !x.entityRemove && h.valid(x.c) && (x.c.change_id === info.anchor.change_id || covers(info.anchor, x.c)),
     );
     const live = cs.filter((x) => !cs.some((y) => y !== x && covers(y.c, x.c))).sort((a, b) => byId(a.c, b.c));
     return live[0];
@@ -225,7 +264,7 @@ export function sepDefaults(h: Hist, info: SepInfo): SepDefaults {
   fields.set("schedule", mkDefault(info.anchor, scheduleFrom(info, b, undefined, undefined)));
   const members = new Map<string, Cand>();
   const perMember = new Map<string, ChangeRecord[]>();
-  for (const c of h.changes(info.baseId)) {
+  for (const c of h.validChanges(info.baseId)) {
     if (c.entity_type !== "reminder" || !c.field_path.startsWith("reminders.")) continue;
     if (!(c.change_id === info.anchor.change_id || covers(info.anchor, c))) continue;
     perMember.set(c.field_path, [...(perMember.get(c.field_path) ?? []), c]);
@@ -246,7 +285,7 @@ export function sepDefaults(h: Hist, info: SepInfo): SepDefaults {
 
 export function sepCandidates(h: Hist, info: SepInfo, field: string): Cand[] {
   const b = baseAt(h, info);
-  const sc = h.changes(info.seriesId);
+  const sc = h.validChanges(info.seriesId);
   const prefix = `overrides.${info.rid}.`;
   const mine = sc.filter((o) => o.entity_type === "occurrence_override" && o.operation === "set" && o.field_path.startsWith(prefix));
   const out: Cand[] = [];
@@ -315,11 +354,7 @@ function forceOverrideRow(cx: Ctx, info: SepInfo): void {
 export function reconcileSeparation(cx: Ctx, _sid: string, list: SepInfo[]): void {
   for (const info of list) {
     if (cx.mutate !== undefined) forceOverrideRow(cx, info);
-    if (info.appointment) {
-      reconcileEvent(cx, info.sepId);
-      // a repeat made on the separate appointment disputes the cancel of its date too (its rule record counts that cancel)
-      const own = seriesOfBase(cx.db, info.sepId);
-      if (own !== null) reconcileSeries(cx, own);
-    }
+    // the group, not only the event: a repeat made on the separate appointment disputes the cancel of its date too
+    if (info.appointment) reconcileEventGroup(cx, info.sepId);
   }
 }

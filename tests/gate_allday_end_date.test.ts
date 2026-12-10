@@ -152,7 +152,7 @@ describe("T2: v8 data-repair migration fixes pre-fix all-day rows", () => {
     const row = reopened.db.prepare(
       "SELECT end_date, version FROM events, schema_version LIMIT 1",
     ).get() as { end_date: string; version: number };
-    expect(row.version).toBe(14); // v13 = reminder time + first-seen note (v10 = DC-28)
+    expect(row.version).toBe(15); // v13 = reminder time + first-seen note (v10 = DC-28)
     expect(row.end_date).toBe("2026-10-01");
     reopened.db.close();
     void endMs;

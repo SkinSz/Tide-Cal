@@ -11,6 +11,11 @@ AMENDED v3 by project owner (2026-11-14, via DC-27 Appendix B). See
         supersedes the §3.6 clock rule for producers with a held cutoff.
 AMENDED by project owner (2026-11-27, via DC-27 §4.16). See Appendix E
         (restore detection; paused device behaviour).
+AMENDED by project owner (2026-11-29, design B sync robustness). See
+        C.3/C.3.1 (frame limit, input bound), C.8 (tag "tide-sync/4"),
+        C.11 (record limits and stubs), Appendix D (relay of set-aside
+        originals, "storage_limit" and "runaway" outcomes) and Appendix F
+        (normative numbers of batch B).
 Depends on: Architecture Spec v0.3 §20, §21, §22, §23, §24, §30, §31;
             DC-01; DC-02; DC-03; DC-04; DC-05; DC-06; DC-07
 Unblocks: sync engine implementation, revocation propagation (#8),
@@ -443,7 +448,8 @@ non-throwing: no input at any stage crashes the session.
     member_id match/UUID form, forbidden whole-collection forms).
     Invalid records -> QUARANTINE durably per DC-04 §4.3 (reason code,
     received_at_hlc, sender_device_id = Noise peer, raw_record
-    verbatim) WITHOUT breaking the session or the batch. Valid ones
+    verbatim, except a record over the size limit, which is stored as
+    its stub, C.11) WITHOUT breaking the session or the batch. Valid ones
     proceed. One bad record NEVER poisons a batch.
 
   Stage 3 — DEDUPE vs APPLIED/PENDING (DC-02 §7.1).
@@ -789,10 +795,10 @@ Owner decisions this appendix implements (binding input, 2026-11-15):
     session end (Appendix A.2.2 unchanged).
   - No backwards compatibility (early alpha): no capability field, no
     compatibility matrix. Mismatched builds refuse each other at the
-    handshake (C.8: Noise prologue "tide-sync/3", DC-05 §4, approved
-    2026-11-15).
-  - Not in this change: a length bound on text fields (separate
-    follow-up), a pull throttle for older peers, and the duplicate
+    handshake (C.8: Noise prologue "tide-sync/3" at that time, "tide-sync/4"
+    since 2026-11-29, DC-05 §4, approved 2026-11-15).
+  - Not in this change: a length bound on text fields (done later by
+    batch B, C.11), a pull throttle for older peers, and the duplicate
     traffic of C.5.3 (separate technical-debt entry).
 Evidence: TD-064 (docs/technical-debt.md), tests/td064_batch_size.test.ts,
           harness scenario large_backlog.
@@ -898,8 +904,12 @@ C.3  REASSEMBLY CAP AND RECEIVER RULES
 
      Cap: MAX_MESSAGE_BYTES = 8,388,608 (8 MiB) of plaintext per message,
      a transport constant, the same on every peer. It is independent of
-     the TCP carrier's 4 MiB per-frame limit (sync_runtime.ts MAX_FRAME),
-     which applies to one Noise frame (at most 65,535 bytes).
+     the TCP carrier's per-frame limit, which applies to one Noise frame.
+     AMENDED 2026-11-29 (batch B): after authentication the carrier
+     limit is 65,535 bytes (one Noise frame, the Noise maximum), no
+     longer 4 MiB; a frame header announcing more closes the connection
+     at the header, before anything is buffered (the pre-authentication
+     limit of 4 KiB, DC-05 §4, is unchanged).
 
      Sender: a message larger than the cap is NEVER sent. The sender
      fails the session (C.6) before encrypting anything, with the local
@@ -914,7 +924,7 @@ C.3  REASSEMBLY CAP AND RECEIVER RULES
      At most ONE message is in reassembly per direction per session: the
      reassembly buffer is at most one cap (8 MiB) per inbound direction.
 
-C.3.1 MEMORY BOUNDS AS IMPLEMENTED (no backpressure added)
+C.3.1 MEMORY BOUNDS (REWRITTEN 2026-11-29, batch B, owner approved)
 
      The reassembly buffer is not the only buffer. As implemented:
        - outbound: the engine's send() only queues encrypted frames; the
@@ -923,17 +933,32 @@ C.3.1 MEMORY BOUNDS AS IMPLEMENTED (no backpressure added)
          record the peer asked for in one request (in the worst case the
          whole database, about 1.07x its JSON size with fragment headers
          and tags), plus the duplicate answers of C.5.3. Bound: the data
-         requested, not a fixed number.
-       - inbound: the TCP framing adapter (sync_runtime.ts socketFraming)
-         queues every complete frame the socket delivers until the
-         session reads it; it never pauses the socket. Bound: what the
-         peer sends before this side reads it, not a fixed number. Each
-         frame is limited to 4 MiB (MAX_FRAME) and in practice 65,535 B.
-     A backpressure bound was NOT added in this change: pausing the
-     socket would stall a peer that is still draining its queue after
-     this side's engine finished (C.6), and bounding send() changes
-     engine timing next to the snapshot waits that TD-052/TD-063 are
-     redesigning. Tracked in the TD-064 entry as a follow-up.
+         requested, which the storage bounds of Appendix F limit; there
+         is no separate outbound queue bound.
+       - inbound: at most 2 unread frames and 8 MiB per connection wait
+         for the session. The TCP framing adapter is pull-based: it
+         cuts a frame out of its raw buffer only when the session reads
+         one, and it PAUSES the socket while a complete frame waits and
+         the session queue is full; the receive path resumes it when no
+         complete frame is buffered. A post-authentication frame header
+         above 65,535 bytes closes the connection (C.3). Once the local
+         session has finished or is refused, all further input is read
+         and discarded (the socket is resumed and further bytes are
+         dropped), starting at the beginning of the session's end
+         handling, so a peer that is still draining its own queue after
+         this side's engine finished is never stalled; nothing arriving
+         after the engine finished is used (Appendix A; later frames
+         are C.5.3 duplicates). The engine never waits on a write (send()
+         only queues), so no wait cycle exists. Detection of FIN or error
+         does not depend on discard mode.
+       - sessions: the number of inbound sessions past the trust gate
+         and of sockets per state is bounded (DC-05 B.17).
+     The per-connection inbound bound is therefore 2 x 65,535 bytes in
+     the session queue plus the framing buffer plus one message in
+     reassembly (8 MiB, C.3), independent of what the peer sends.
+     Replaced text: the earlier version stated that the socket never
+     pauses and that the inbound bound was "what the peer sends before
+     this side reads it"; that was TD-068 and is withdrawn.
 
      Every case below is a PROTOCOL VIOLATION. The reassembly buffer is
      discarded, nothing from the partial message reaches the engine, the
@@ -1092,14 +1117,16 @@ C.8  MISMATCHED BUILDS (NO BACKWARDS COMPATIBILITY)
      (INFERRED from source: an older peer fails on a fragment or on its
      own oversize batch and closes with FIN). Therefore (APPROVED
      2026-11-15, owner decision C.10 item 1, option a): the Noise
-     prologue is "tide-sync/3" (DC-05 §4 as amended). Builds with a
+     prologue is "tide-sync/3" (DC-05 §4 as amended; the tag is
+     "tide-sync/4" since 2026-11-29, batch B, and every "tide-sync/3" in
+     this appendix reads "tide-sync/4" for current builds). Builds with a
      different prologue fail the XX handshake (the transcripts differ, so
      the second handshake message fails to decrypt), before any sync or
      pairing message, and both sides report the failure. This also
      separates pairing between mismatched builds.
 
      Version signal. The first handshake message carries the tag
-     "tide-sync/3" as its (plaintext) payload. "Incompatible version" is
+     "tide-sync/4" (was "tide-sync/3") as its (plaintext) payload. "Incompatible version" is
      reported ONLY on positive evidence of a version mismatch, which is
      exactly one of:
        (a) A responder that receives a well-formed first message whose
@@ -1200,10 +1227,47 @@ C.9  TESTABLE REQUIREMENTS (ACCEPTANCE)
 C.10 OWNER DECISIONS (2026-11-15)
 
      1. Protocol version bump for mismatched builds: APPROVED, option (a)
-        Noise prologue "tide-sync/3" (C.8, DC-05 §4). Rejected: (b)
+        Noise prologue "tide-sync/3" (C.8, DC-05 §4; HISTORICAL: the tag
+        is "tide-sync/4" since 2026-11-29). Rejected: (b)
         HELLO "v": 2 (one side could still see a valid FIN after HELLO),
         (c) none.
      2. Idle bound counts received fragments as activity (C.3): KEEP.
+
+C.11 RECORD LIMITS AND STUBS (AMENDMENT 2026-11-29, batch B, owner approved;
+     designed as "C.9" in design B, numbered C.11 here because C.9 and
+     C.10 exist)
+
+     The limits are DC-01 3.5 (id format, field limits, MAX_RECORD_BYTES =
+     131,072 bytes of wire JSON, confirmed by the owner 2026-12-03 after
+     measurement, design B test 25). Receiver rules, in this order for every record of
+     a CHANGES_BATCH (and of a relayed original):
+       1. A record whose origin, or whose delivering peer's storage, is
+          over a bound or marked (Appendix F) is dropped before any
+          other step: nothing stored, nothing set aside, no skip row,
+          the misbehaviour ladder (DC-16) is not fed.
+       2. A record over MAX_RECORD_BYTES is NEVER stored whole (a record
+          nested deeper than 64 levels is not measured and counts as over
+          the limit). It is replaced by a STUB
+              { "tide_stub": "too_large", "size": <bytes>,
+                "change_id"?, "device_id"?, "local_seq"? }
+          (identity fields only when well formed, DC-01 3.5 a; otherwise
+          "size" alone). A stub is recognised first, is invalid in the
+          ordinary way (reason "record_too_large"), is quarantined and
+          counts as an invalid record (DC-16 2.1); when its identity is
+          well formed the number is resolved as skipped. A stub received
+          from a relay is treated exactly as it came and is forwarded as
+          it is.
+       3. A record inside the byte limit with a field over its limit
+          ("field_too_long") or a malformed device_id or clock key
+          ("bad_id") is invalid in the ordinary way and is stored
+          verbatim in quarantine (at most 128 KiB, charged to its origin
+          or to the delivering peer's unattributed bucket); the sender's
+          other records keep applying.
+     A record that is set aside this way is the stored original of that
+     change for relaying (Appendix D C1, DC-04 4.3e); the user-visible
+     result is a quiet entry in the Sync errors list (D.7).
+     A sender never sends a stub of its own record: an own record over the
+     limit is refused at creation (DC-01 3.5 e).
 
 ==================================================
 APPENDIX D — AMENDMENT v5: WHEN A SYNC COUNTS AS COMPLETE
@@ -1228,13 +1292,26 @@ D.2  DEFINITIONS
 
      C1  ANNOUNCEMENT. HELLO carries, besides device_clock (knowledge,
          DC-02, unchanged), "servable_upto": per origin device, the
-         highest sequence number the sender can actually SERVE: the end
-         of the first unbroken run of changes it stores for that origin
-         (every change from the run's start up to it is stored). The run
-         starts at 1 for a history that was never compacted; a compacted
-         history (DC-06 sweep, dormant) is announced from its floor, so
-         that the request shows what is gone (D.3 M3). Numbers a device
-         only heard about (TD-072) are not announced.
+         highest sequence number the sender can actually SERVE.
+         AMENDED 2026-11-29 (batch B, owner decision TD-118 (a)):
+         servable_upto is the end of the first unbroken run of numbers
+         the sender stores either as an applied change or as the
+         ORIGINAL of a change it set aside (quarantined, skipped by the
+         user, or a stub). A run that starts above 1 is announced (from
+         its floor) only when its first number is an applied change; a
+         set-aside number may extend a run or start one at 1, never
+         start one above 1. The sender's own origin is announced from
+         applied changes only (a set-aside record claiming the sender's
+         own origin is never announced or served). The run starts at 1
+         for a history that was never compacted; a compacted history
+         (DC-06 sweep, dormant) is announced from its floor, so that the
+         request shows what is gone (D.3 M3). A change that is held or
+         buffered (not yet applied, never stored as an original) is not
+         stored and keeps blocking the announcement past it. Numbers a
+         device only heard about (TD-072) are not announced.
+         Documented limit: a forged set-aside number placed next to a
+         real run extends the announcement by one, exactly as a forged
+         device_clock claim can (technical-debt TD-134).
      C2  SESSION TARGET. When a pull starts, the receiver fixes per origin
          target = the peer's servable_upto, lowered to the cutoff of a
          removed device (DC-27). The target never moves in the session;
@@ -1255,7 +1332,11 @@ D.3  MESSAGES
      M1  CHANGES_REQUEST { request_id, ranges }: request_id is chosen by
          the receiver (1, 2, ... in the session).
      M2  CHANGES_BATCH { request_id, changes }: zero or more per request,
-         byte-sized (Appendix C.4). Then exactly one
+         byte-sized (Appendix C.4). The records sent for a range are the
+         applied changes plus, for numbers with no applied change, the
+         stored original of the set-aside change (AMENDED 2026-11-29,
+         batch B; an applied change wins; the receiver validates every
+         record again and may set it aside itself). Then exactly one
          CHANGES_END { request_id, ranges: [{ device_id, lo, hi,
          served_upto, count }] }: per requested range the highest
          sequence number actually sent and the number of records sent.
@@ -1269,13 +1350,15 @@ D.3  MESSAGES
          range (hi - lo + 1). This is checked on the count, so a gap in
          the MIDDLE of a range shows as well as a short tail. The
          difference is reported (outcome not_servable) and is not
-         requested again in the session.
+         requested again in the session. Records of set-aside originals
+         count as sent (AMENDED 2026-11-29), so served_upto and count
+         show a complete range.
      M4  FINAL ACK. CHANGES_ACK { applied_upto, complete }: complete is
          true only when the sender's own pull is COMPLETE (D.4 O1). It
          lets the serving side learn whether the other device got
          everything.
      M5  VERSION. These are wire changes; the Noise prologue moves to
-         "tide-sync/3" (DC-05 §4). This is the single tag step of the
+         "tide-sync/3" (DC-05 §4; now "tide-sync/4" since 2026-11-29). This is the single tag step of the
          TD-064 batch: the intermediate tag "tide-sync/2" existed only on
          the unreleased fix branch (Appendix C.8 text of that branch) and
          was never part of a release. Builds of other tags refuse each
@@ -1296,6 +1379,20 @@ D.4  OUTCOME OF A PULL (per direction, decided by the receiver)
      O3  INCOMPLETE (not servable): CHANGES_END shows the peer cannot
          send numbers it announced (M3). reason "not_servable", with the
          count. A defect signal (TD-072 family), never a silent success.
+     O3b INCOMPLETE (storage limit), AMENDED 2026-11-29 (batch B):
+         reason "storage_limit". An origin (or, while the global mark is
+         set, every foreign origin) is excluded from the pull because its
+         stored volume is at its per-origin allowance or the global
+         ceiling (Appendix F) and the peer announced more numbers than
+         are stored here. The refused origin is not requested again and
+         nothing is stored or set aside for it. Never "held", never a
+         failure.
+     O3c INCOMPLETE (runaway), AMENDED 2026-11-29 (batch B): reason
+         "runaway". The origin carries the sticky runaway mark (DC-16
+         2.6, Appendix F rule F.6); it is not requested again, nothing
+         more is accepted from it, what is already stored stays.
+         Priority when several apply: interrupted, not_servable, runaway,
+         storage_limit, held.
      O4  FAILED: the session could not run (refused, incompatible
          version, transport error or idle bound before the HELLO exchange is
          complete, protocol violation). Rejected as before.
@@ -1343,6 +1440,72 @@ D.7  UI (minimal, A1/A2)
      "No address known for device X yet. Searching the network; try
      again in a moment.") in the Devices & Sync log.
 
+     AMENDED 2026-11-29 (batch B, owner approved texts). The sync is
+     INCOMPLETE while one of these holds; what is already stored stays;
+     nothing is deleted on good devices. Three conditions, one line each,
+     on the device row and in the sync log (reasons "runaway" and
+     "storage_limit" show their message like held / not servable):
+       - Runaway: "<Device> produced far more changes than a person could
+         (over 100,000 within a day by its own clock), so this device
+         stopped accepting changes from it. What it already sent is kept.
+         To use that device again: on that device choose Start fresh,
+         then pair it again; it comes back as a new device."
+       - Over its allowance: "<Device> has sent more data than this
+         device accepts from one device (288 MB). New changes from it are
+         not stored; what is already stored stays. To use that device
+         again: on that device choose Start fresh, then pair it again; it
+         comes back as a new device." (288 MB is confirmed by the owner
+         2026-12-03 after measurement, design B test 25.)
+       - Overall ceiling: "This device holds the most data it accepts
+         from other devices (2.25 GB). New changes from other devices are
+         not stored." (Confirmed, same.)
+     A change from another device that was refused for size or text length
+     is shown quietly: a badge and an entry in the Sync errors list:
+       "A change from <device> was too big (210 KB; the most Tide accepts
+       is 128 KB) and was set aside. Nothing from it was applied. The rest
+       of that device's changes are unaffected."
+       "A change from <device> has a <title> longer than 500 characters
+       (or notes longer than 5,000) and was set aside. Nothing from it was
+       applied."
+     AMENDMENT 2026-12-06 (batch B, design r5.3; owner decision A = 1):
+     an entry about a refused change closes by itself when the problem it
+     describes is repaired. The rule is a pure function of stored state,
+     evaluated at session start next to the other quarantine
+     reconciliation, and it applies ONLY to unresolved quarantine rows
+     whose reason is "invalid_change_record:*" (the refused creating or
+     edit record itself). It is FIELD-SCOPED: a row about an appointment
+     (entity_type "event"; field_path "title", "description", "schedule"
+     or "event") is closed only by a stored VALID whole-appointment record
+     of the same entity_id whose clock covers the row's origin and number
+     (DC-01 3.5 f); a row about a series creating record (field_path
+     "recurrence_rule") only by a stored valid series creating form of the
+     same series. A row about any other field (a refused reminder, a
+     refused date title) is never closed by an appointment record, and a
+     row for which entity and field cannot be read from the stored
+     original (a stub, C.11) is not closed; the user can remove it. Rows with reason
+     "depends_on_quarantined_change" are never closed by this rule; they
+     close when their retry applies them (DC-04 4.3 f). The closed row is
+     marked resolved with the reason "replaced_by_newer_version"; it is
+     never deleted, and the stored original keeps being relayed (the
+     servable run of its origin is unchanged). A resolved row whose change
+     is not in the change history and whose reason is
+     "invalid_change_record:*" or "depends_on_quarantined_change" is never
+     pruned by retention (DC-07 H.2). Limit, accepted: a paired device can
+     write a whole-appointment record whose clock claims to cover the row
+     and thereby hide the entry; the entry is informational, the refused
+     original stays quarantined and relayed. No new wording is added: the
+     entry disappears, no sentence mentions the repair. A note shortened
+     BEFORE the update shows nothing and repairs nothing automatically
+     (owner decision B = 1; DC-01 3.5 f6).
+     There is no "Accept more" button; recovery is Start fresh of the
+     broken device (DC-27 4.16). A device behind a relay now receives an
+     origin's later changes even when the relay set one change aside, and
+     may show an appointment the relay does not show (the relay's Sync
+     errors list names the change).
+     A dialer reset because the other side is at its session cap
+     (DC-05 B.17) reads "The connection was interrupted." and is retried;
+     it is never shown as a refusal.
+
 D.8  TESTS
 
      tests/td064_completion_rule.test.ts (real built sidecars, real TCP +
@@ -1388,3 +1551,71 @@ E.2  A paused device makes no outgoing connection (scheduler, "Sync now"
      when the warning is raised are ended abruptly, not drained.
 E.3  Detection is best effort. The cases it cannot detect are listed in
      DC-27 §4.16 k.
+
+==================================================
+APPENDIX F — AMENDMENT 2026-11-29 (owner-approved design B): NORMATIVE NUMBERS AND RULES OF BATCH B
+==================================================
+
+The storage numbers (record limit, per-origin allowance, global ceiling) are
+confirmed by the owner 2026-12-03 after measurement (design B test 25:
+counted bytes per change on a real 6,000-change fixture and a 3,001-event
+import, with a realistic clock of 5-10 keys including retired identities;
+measured about 680 B per change at 5 clock keys and about 1,050 B at 10).
+The runaway threshold (F.6) stays provisional.
+
+F.1  Transport: unauthenticated connections 16 / active inbound sessions 16
+     / finished-and-waiting 32 / listener ceiling 64 (DC-05 B.17); at most
+     2 unread frames and 8 MiB per connection, socket paused while full
+     (C.3.1); post-authentication frame 65,535 bytes (C.3); Noise
+     prologue "tide-sync/4".
+F.2  Record: MAX_RECORD_BYTES 131,072 (128 KiB; confirmed); field limits
+     and id format DC-01 3.5; stub C.11.
+F.3  Storage counts (DC-07 amendment G): counted bytes per origin over the
+     whole lifetime of that origin on this device, including pending and
+     set-aside rows. Per-origin allowance 288 MiB (confirmed; rule: 1.5 x
+     182,500 changes x measured counted bytes per change, rounded up to a
+     multiple of 16 MiB; range 128-288 MiB). Global ceiling 2.25 GiB over
+     non-own origins (confirmed; 8 x the allowance: expected 6 devices
+     plus a margin of 2). Unattributed bucket 1 MiB per delivering peer
+     (records without a usable origin; no mark). The own origin is never
+     marked.
+F.4  Refusal gate (before any stub or validation step): a record is dropped
+     (nothing stored, nothing set aside, no skip row, ladder not fed) when
+     its origin has a sticky mark, the global mark is set, its origin's
+     count plus its charge would pass the allowance (the origin's "budget"
+     mark is set), the global total plus its charge would pass the ceiling
+     (the global mark is set), or the delivering peer's unattributed
+     bucket would pass 1 MiB. A duplicate is not charged. Overshoot is at
+     most one record per concurrent session.
+F.5  Marks: a "budget" mark clears at the next session start only when the
+     origin's count is at most 90 percent of its allowance (after a sweep,
+     DC-06 4.4); a "runaway" mark never clears. The pull target excludes
+     every marked origin and, while the global mark is set, every foreign
+     origin; the outcome is O3b / O3c.
+F.6  Runaway rule (DC-16 2.6): an origin O is marked when it has produced
+     more than 100,000 changes within 24 hours of its own clock
+     (provisional, confirmed after measurement, design B tests 55-56; the
+     worst tested legitimate same-day cycle, import, delete and re-import
+     of 3,001 events with 5 alarms and a repeat rule each, is about
+     48,000 changes). The rule is evaluated when a number s of O is
+     RESOLVED on this device (stored in order, including the drain of
+     buffered numbers; set aside; or turned into a stub), never when it is
+     merely buffered. Let h be the hlc of number s and h0 the hlc of
+     number s - 100,000 (lookup in the changes and in the set-aside
+     originals by origin and number; if s - 100,000 is absent, the nearest
+     lower number within 16 positions; if none, no trip). Let d = h - h0.
+     The rule trips ONLY when 0 <= d < 86,400,000 ms; a negative d (a
+     backward clock jump of the origin) is skipped with a log line and
+     never trips. The mark keeps the LOWEST satisfying number as its trip
+     number; that number is STORED and every number above it is refused
+     (gate test local_seq > trip_seq); pending rows of O above it are
+     deleted. The rule looks only at O's own numbers and clock, never at
+     the delivering peer: a relay is never marked for O's burst. The
+     start-up audit (log only) runs the same rule over the stored history
+     and marks nothing.
+F.7  Resulting divergence (documented): a device that has not yet resolved
+     O's stream up to the trip number still accepts until it does; a
+     missing lookup record can shift the trip by up to 16 numbers; a device
+     that cannot evaluate relies on the allowance; a forger can evade the
+     rule with forged hlc values or provoke a mark on an honest device's
+     name (technical-debt TD-134).

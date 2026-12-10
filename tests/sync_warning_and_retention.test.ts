@@ -180,7 +180,8 @@ test("the retention cap spares user-skip records and rejection proofs; the decis
   deleteQuarantineByUser(db, skipRow.quarantine_id, { confirm: true });
   // plenty of prunable resolved rows (changes applied) beyond the cap
   for (let i = 0; i < 12; i++) {
-    quarantineRecord(db, { reason: "invalid_change_record:synthetic", senderDeviceId: "d-n", rawRecord: rec("d-n", i + 1, {}) });
+    // DC-07 H.2: a resolved "invalid_change_record:*" row whose change is not in the history is never pruned, so the filler uses another reason
+    quarantineRecord(db, { reason: "retention_filler", senderDeviceId: "d-n", rawRecord: rec("d-n", i + 1, {}) });
   }
   for (const r of qrows(db).filter((q) => q.resolved_at_hlc === null)) markQuarantineResolved(db, r.quarantine_id, "revalidated_on_restart");
   const pruned = pruneResolvedQuarantine(db, 3);

@@ -39,7 +39,7 @@ import type { Database } from "better-sqlite3";
 import { seedEvent } from "./sync_seed_helpers.ts";
 
 const T0 = Date.UTC(2026, 8, 1, 9, 0, 0); // fixed epoch ms — deterministic
-const PRODUCER = "d-bad";
+const PRODUCER = "d-9e5d74fae10d84e111dba9bd0930c1a07b9aba428de02f91d0d2709704582989";
 
 let dir: string;
 let dbPath: string;
@@ -133,7 +133,7 @@ async function runReceiverSession(
   const { transport } = scriptedPeer(clock, batches);
   const engine = createSyncEngine({
     db: database,
-    selfDeviceId: "d-self",
+    selfDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588",
     mutateEntity: makeEntityMutator(),
   });
   return engine.runSession(transport);
@@ -179,7 +179,7 @@ describe("TD-001 §3.1 quarantine of N", () => {
     expect(row.quarantine_reason.startsWith("invalid_change_record:")).toBe(true);
     // DC-04 TR-7: raw record stored VERBATIM.
     expect(JSON.parse(row.raw_record)).toEqual(bad);
-    expect(row.sender_device_id).toBe("d-self");
+    expect(row.sender_device_id).toBe("d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588");
     // No semantic state: nothing applied, nothing buffered.
     expect(changesCount(db)).toBe(0);
     expect(pendingCount(db)).toBe(0);
@@ -257,7 +257,7 @@ describe("TD-001 §3.3 restart durability", () => {
     // restored state excludes seq 2.
     const engine = createSyncEngine({
       db,
-      selfDeviceId: "d-self",
+      selfDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588",
       mutateEntity: makeEntityMutator(),
     });
     void engine;
@@ -281,7 +281,7 @@ describe("TD-001 §3.4 restart-time revalidation attempted", () => {
     ]);
     quarantineRecord(db, {
       reason: "invalid_change_record:synthetic",
-      senderDeviceId: "d-self",
+      senderDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588",
       rawRecord: bad3,
     });
     markSeqSkipped(db, PRODUCER, 4);
@@ -296,7 +296,7 @@ describe("TD-001 §3.4 restart-time revalidation attempted", () => {
     expect(changesCount(db)).toBe(1);
 
     // Engine init runs the same pass (idempotent; nothing changes).
-    createSyncEngine({ db, selfDeviceId: "d-self" });
+    createSyncEngine({ db, selfDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588" });
     expect(countQuarantined(db)).toBe(2);
     expect(listSkippedSeqs(db, PRODUCER)).toEqual([2, 4]);
   });
@@ -352,7 +352,7 @@ describe("TD-001 §3.6 revalidation of now-valid records", () => {
     const recovered = makeRecord({ local_seq: 2 });
     quarantineRecord(db, {
       reason: "invalid_change_record:old_validator_rule",
-      senderDeviceId: "d-self",
+      senderDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588",
       rawRecord: recovered,
     });
     markSeqSkipped(db, PRODUCER, 2);
@@ -383,7 +383,7 @@ describe("TD-001 §3.6 revalidation of now-valid records", () => {
       },
       receive: () => poll(inbox),
     };
-    await createSyncEngine({ db, selfDeviceId: "d-self" }).runSession(transport);
+    await createSyncEngine({ db, selfDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588" }).runSession(transport);
     const ackMsg = ack[0] as Extract<SyncMessage, { type: "CHANGES_ACK" }>;
     expect(ackMsg.applied_upto[PRODUCER]).toBe(2);
   });
@@ -409,7 +409,7 @@ describe("TD-001 §3.7 honest ACK + exclusive outcome classes", () => {
     };
     const engine = createSyncEngine({
       db,
-      selfDeviceId: "d-self",
+      selfDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588",
       mutateEntity: makeEntityMutator(),
     });
     const stats = await engine.runSession(transport);
@@ -443,7 +443,7 @@ describe("TD-001 §3.8 snapshot dominated-merge around skipped seqs", () => {
     applyRemoteChange(db, makeRecord({ local_seq: 1 }), knowledge);
     quarantineRecord(db, {
       reason: "invalid_change_record:bad_operation",
-      senderDeviceId: "d-self",
+      senderDeviceId: "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588",
       rawRecord: invalidRecord(2),
     });
     markSeqSkipped(db, PRODUCER, 2);

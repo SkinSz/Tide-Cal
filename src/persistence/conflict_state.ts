@@ -13,9 +13,11 @@
 // back-fill and a local resolution write rows in exactly one way. With no mutator only the records are maintained.
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import type { ChangeRecord } from "../sync/change_record.ts";
+import { validateChangeRecord, type ChangeRecord } from "../sync/change_record.ts";
+import { checkRecordLimits } from "../sync/record_limits.ts";
 import type { EntityMutator, MutateResult } from "./database.ts";
-import { reconcileSeparation, sepInfoOf, sepCandidates, sepDefaults, separatedDates, type SepInfo } from "./separation.ts";
+import { prep } from "./prepared.ts";
+import { reconcileSeparation, sepIdFor, sepInfoOf, sepCandidates, sepDefaults, separatedDates, type SepInfo } from "./separation.ts";
 
 type Db = Database.Database;
 
@@ -37,15 +39,42 @@ export function selfDeviceOf(db: Db): string {
 // ---------------------------------------------------------------------------------------------
 // history access (one instance per top-level operation: no changes are inserted while it is alive)
 
+const sepIndexByDb = new WeakMap<object, { rowid: number; changeId: string; map: Map<string, { seriesId: string; rid: string }> }>();
+
 export class Hist {
   private byEntity = new Map<string, ChangeRecord[]>();
   private sepIndexCache: Map<string, { seriesId: string; rid: string }> | null = null;
+  private validMemo = new Map<string, boolean>();
+  private fitsMemo = new Map<string, boolean>();
   constructor(readonly db: Db) {}
+  /** DC-12 R1: the stored change would pass today's receive validation (structure, then DC-01 3.5 limits). */
+  valid(c: ChangeRecord): boolean {
+    let v = this.validMemo.get(c.change_id);
+    if (v === undefined) {
+      try {
+        validateChangeRecord(c);
+        v = true;
+      } catch {
+        v = false;
+      }
+      this.validMemo.set(c.change_id, v);
+    }
+    return v;
+  }
+  /** DC-01 3.5 f: the stored change passes the size and field limits (the repair test; an id-format breach cannot be repaired by a new record). */
+  fits(c: ChangeRecord): boolean {
+    let v = this.fitsMemo.get(c.change_id);
+    if (v === undefined) this.fitsMemo.set(c.change_id, (v = checkRecordLimits(c, { ids: false }) === null));
+    return v;
+  }
+  validChanges(entityId: string): ChangeRecord[] {
+    return this.changes(entityId).filter((c) => this.valid(c));
+  }
   changes(entityId: string): ChangeRecord[] {
     let v = this.byEntity.get(entityId);
     if (v === undefined) {
-      const rows = this.db
-        .prepare(
+      const rows = prep(this.db,
+
           `SELECT change_id, device_id, local_seq, entity_id, entity_type, field_path, operation, payload,
                   hlc_timestamp, causality_clock, schema_version FROM changes WHERE entity_id = ? ORDER BY rowid`,
         )
@@ -58,14 +87,24 @@ export class Hist {
   /** separate-appointment id -> (series, recurrence id), from the stored date changes. */
   sepIndex(hash: (seriesId: string, rid: string) => string): Map<string, { seriesId: string; rid: string }> {
     if (this.sepIndexCache === null) {
-      const m = new Map<string, { seriesId: string; rid: string }>();
-      const rows = this.db
-        .prepare("SELECT DISTINCT entity_id, field_path FROM changes WHERE entity_type = 'occurrence_override'")
-        .all() as Array<{ entity_id: string; field_path: string }>;
+      // Kept per database and extended by the rows stored after the last look (a rowid range, no scan of the old rows):
+      // sepInfoOf runs from targetWasDeleted once per set-aside row. If the row the cache ended at is gone or replaced
+      // (compaction), it is rebuilt. Stale extra entries are harmless: sepInfoOf re-derives the verdict from the changes.
+      let kept = sepIndexByDb.get(this.db);
+      if (kept !== undefined && (prep(this.db, "SELECT change_id || '|' || hlc_timestamp AS c FROM changes WHERE rowid = ?").get(kept.rowid) as { c: string } | undefined)?.c !== kept.changeId) kept = undefined;
+      const m = kept?.map ?? new Map<string, { seriesId: string; rid: string }>();
+      const rows = prep(
+        this.db,
+        "SELECT DISTINCT entity_id, field_path FROM changes NOT INDEXED WHERE rowid > ? AND entity_type = 'occurrence_override'",
+      ).all(kept?.rowid ?? 0) as Array<{ entity_id: string; field_path: string }>;
       for (const r of rows) {
         const mm = /^overrides\.([^.]+)\./.exec(r.field_path);
         if (mm) m.set(hash(r.entity_id, mm[1]!), { seriesId: r.entity_id, rid: mm[1]! });
       }
+      // the row before the newest: the newest can be a record that is being set aside, and its row is rolled back.
+      // With the time stamp: a refused save gives its row and change numbers back, and the next save uses them again
+      const last = prep(this.db, "SELECT rowid AS r, change_id || '|' || hlc_timestamp AS c FROM changes ORDER BY rowid DESC LIMIT 1 OFFSET 1").get() as { r: number; c: string } | undefined;
+      if (last !== undefined) sepIndexByDb.set(this.db, { rowid: last.r, changeId: last.c, map: m });
       this.sepIndexCache = m;
     }
     return this.sepIndexCache;
@@ -241,8 +280,8 @@ export function stateOf(h: Hist, id: string, field: string): State {
 
 /** Make the stored record of E equal M(E): create, replace the participants, or close it. */
 export function refreshRecord(db: Db, st: State, closedBy?: string): void {
-  const existing = db
-    .prepare("SELECT conflict_id FROM conflicts WHERE entity_id = ? AND field_path = ? AND status = 'unresolved'")
+  const existing = prep(db,
+      "SELECT conflict_id FROM conflicts WHERE entity_id = ? AND field_path = ? AND status = 'unresolved'")
     .get(st.id, st.field) as { conflict_id: string } | undefined;
   if (!st.open) {
     if (existing !== undefined) {
@@ -314,13 +353,13 @@ function write(cx: Ctx, rec: ChangeRecord): MutateResult {
 function rowKey(db: Db, st: State): string | null {
   const { id, field, etype } = st;
   if (etype === "calendar") {
-    const r = db.prepare("SELECT title, color FROM calendars WHERE calendar_id = ?").get(id) as { title: string; color: string | null } | undefined;
+    const r = prep(db, "SELECT title, color FROM calendars WHERE calendar_id = ?").get(id) as { title: string; color: string | null } | undefined;
     if (!r) return null;
     return cj(field === "color" ? r.color : r.title);
   }
   if (field === "title" || field === "description" || field === "schedule") {
-    const r = db
-      .prepare("SELECT title, description, all_day, utc_start_ms, utc_end_ms FROM events WHERE event_id = ?")
+    const r = prep(db,
+      "SELECT title, description, all_day, utc_start_ms, utc_end_ms FROM events WHERE event_id = ?")
       .get(id) as { title: string; description: string; all_day: number; utc_start_ms: number | null; utc_end_ms: number | null } | undefined;
     if (!r) return null;
     if (field === "title") return cj(r.title);
@@ -328,19 +367,19 @@ function rowKey(db: Db, st: State): string | null {
     return cj({ startMs: r.utc_start_ms, endMs: r.utc_end_ms, allDay: r.all_day === 1 });
   }
   if (field.startsWith("reminders.")) {
-    const r = db
-      .prepare("SELECT entity_id, minutes_before, enabled, at_time FROM reminders WHERE member_id = ?")
+    const r = prep(db,
+      "SELECT entity_id, minutes_before, enabled, at_time FROM reminders WHERE member_id = ?")
       .get(field.slice("reminders.".length)) as { entity_id: string; minutes_before: number; enabled: number | null; at_time: string | null } | undefined;
     if (!r || r.entity_id !== id) return null;
     return cj({ minutes_before: r.minutes_before, enabled: r.enabled !== 0, at_time: r.at_time ?? null });
   }
   if (field === "recurrence_rule") {
-    const r = db.prepare("SELECT recurrence_rule FROM series WHERE series_id = ?").get(id) as { recurrence_rule: string } | undefined;
+    const r = prep(db, "SELECT recurrence_rule FROM series WHERE series_id = ?").get(id) as { recurrence_rule: string } | undefined;
     return r ? cj(r.recurrence_rule) : null;
   }
   const m = /^overrides\.([^.]+)\.([a-z_]+)$/.exec(field);
   if (m) {
-    const r = db.prepare("SELECT * FROM occurrence_overrides WHERE series_id = ? AND recurrence_id = ?").get(id, m[1]) as Record<string, unknown> | undefined;
+    const r = prep(db, "SELECT * FROM occurrence_overrides WHERE series_id = ? AND recurrence_id = ?").get(id, m[1]) as Record<string, unknown> | undefined;
     if (!r) return null;
     const col = r[m[2]!];
     if (m[2] === "cancelled") return cj(col === 1);
@@ -423,7 +462,7 @@ function ensureFieldRow(cx: Ctx, st: State, o: TargetOpts & { onlyIncoming?: boo
 // events
 
 const rowExists = (db: Db, table: string, col: string, id: string): boolean =>
-  db.prepare(`SELECT 1 FROM ${table} WHERE ${col} = ?`).get(id) !== undefined;
+  prep(db, `SELECT 1 FROM ${table} WHERE ${col} = ?`).get(id) !== undefined;
 
 const noSeries = new WeakMap<Db, Set<string>>();
 /**
@@ -435,18 +474,47 @@ export function seriesOfBase(db: Db, eventId: string): string | null {
   let neg = noSeries.get(db);
   if (neg === undefined) noSeries.set(db, (neg = new Set()));
   if (neg.has(eventId)) return null;
-  const row = db.prepare("SELECT series_id FROM series WHERE base_event_id = ?").get(eventId) as { series_id: string } | undefined;
+  const row = prep(db, "SELECT series_id FROM series WHERE base_event_id = ?").get(eventId) as { series_id: string } | undefined;
   if (row !== undefined) return row.series_id;
-  const r = db
-    .prepare("SELECT entity_id FROM changes WHERE entity_type = 'series' AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') = ? LIMIT 1")
+  const r = prep(db,
+      "SELECT entity_id FROM changes WHERE entity_type = 'series' AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') = ? LIMIT 1")
     .get(eventId) as { entity_id: string } | undefined;
   if (r === undefined) neg.add(eventId);
   return r?.entity_id ?? null;
 }
-export function creatingChange(h: Hist, seriesId: string): ChangeRecord | null {
+export function creatingChange(h: Hist, seriesId: string, validOnly = false): ChangeRecord | null {
   return (
-    h.changes(seriesId).find((c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && typeof (c.payload as { base_event_id?: unknown }).base_event_id === "string") ??
+    h.changes(seriesId).find((c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && typeof (c.payload as { base_event_id?: unknown }).base_event_id === "string" && (!validOnly || h.valid(c))) ??
     null
+  );
+}
+
+/**
+ * DC-01 3.5 f, REPAIR PENDING from the stored history (design B r5.3, 1.1 a): some stored change of `X` breaks the limits and
+ * no stored whole-record (`covering`) that itself fits has seen it. Reads only the indexed history of X (no scan of `changes`).
+ */
+function repairPendingIn(h: Hist, id: string, isTarget: (c: ChangeRecord) => boolean, isCover: (c: ChangeRecord) => boolean): boolean {
+  const all = h.changes(id);
+  const bad = all.filter((c) => c.operation === "set" && isTarget(c) && !h.fits(c));
+  if (bad.length === 0) return false;
+  const covering = all.filter((c) => isCover(c) && h.fits(c));
+  return bad.some((b) => !covering.some((s) => covers(s, b)));
+}
+export function eventRepairPending(h: Hist, eventId: string): boolean {
+  return repairPendingIn(
+    h,
+    eventId,
+    (c) => c.entity_type === "event" && ["title", "description", "schedule", "event"].includes(c.field_path),
+    (c) => c.entity_type === "event" && c.field_path === "event" && c.operation === "set",
+  );
+}
+/** The same test for the repeat rule of series `sid`; the covering record is a series creating form. */
+export function ruleRepairPending(h: Hist, sid: string): boolean {
+  return repairPendingIn(
+    h,
+    sid,
+    (c) => c.entity_type === "series" && c.field_path === "recurrence_rule",
+    (c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && c.operation === "set" && typeof (c.payload as { base_event_id?: unknown }).base_event_id === "string",
   );
 }
 
@@ -513,8 +581,32 @@ function sepUncancelled(cx: Ctx, sep: SepInfo, cancel: ChangeRecord): boolean {
     .some((o) => o.field_path === `overrides.${sep.rid}.cancelled` && (o.payload as { value?: unknown }).value === false && covers(o, cancel));
 }
 
+/**
+ * Design B r5.3 2.4e: a separate appointment that is no longer listed loses its rows, children first (DC-12 4.2 D7, foreign
+ * keys): its own repeats (with their separate appointments and overrides), its reminders, then the events row. History stays.
+ */
+function dropSeparateRows(db: Db, id: string): void {
+  for (const r of db.prepare("SELECT series_id FROM series WHERE base_event_id = ?").all(id) as Array<{ series_id: string }>) {
+    for (const f of db.prepare("SELECT DISTINCT field_path FROM changes WHERE entity_id = ? AND entity_type = 'occurrence_override'").all(r.series_id) as Array<{ field_path: string }>) {
+      const rid = /^overrides\.([^.]+)\./.exec(f.field_path)?.[1];
+      const child = rid === undefined ? null : sepIdFor(r.series_id, rid);
+      if (child !== null && rowExists(db, "events", "event_id", child)) dropSeparateRows(db, child);
+    }
+    db.prepare("DELETE FROM occurrence_overrides WHERE series_id = ?").run(r.series_id);
+    db.prepare("DELETE FROM series WHERE series_id = ?").run(r.series_id);
+  }
+  db.prepare("DELETE FROM reminders WHERE entity_id = ?").run(id);
+  db.prepare("DELETE FROM events WHERE event_id = ?").run(id);
+}
+/** The date's override row after `forceOverrideRow` was undone: empty, so its own changes (the ovStates pass) rebuild it. */
+function resetOverrideRow(db: Db, sid: string, rid: string): void {
+  db.prepare(
+    "UPDATE occurrence_overrides SET cancelled = 0, title = NULL, start_wall = NULL, end_wall = NULL, tz_id = NULL, utc_start_ms = NULL, utc_end_ms = NULL WHERE series_id = ? AND recurrence_id = ?",
+  ).run(sid, rid);
+}
+
 /** The event (and, through it, the repeat) are brought to what stored history says. */
-export function reconcileEvent(cx: Ctx, id: string): void {
+export function reconcileEvent(cx: Ctx, id: string, viaSeries = false): void {
   const { db, h } = cx;
   const sep = sepInfoOf(h, id);
   const fields = eventFieldList(h, id, sep);
@@ -525,6 +617,21 @@ export function reconcileEvent(cx: Ctx, id: string): void {
     refreshRecord(db, st);
   }
   if (cx.mutate === undefined) return;
+  if (sep === null && id.startsWith("evt-sep-")) {
+    // a separate appointment's row exists only while its date is listed (2.4e); its own changes stay and apply again then
+    if (rowExists(db, "events", "event_id", id)) {
+      dropSeparateRows(db, id);
+      const e = h.sepIndex(sepIdFor).get(id);
+      if (e !== undefined && !separatedDates(h, e.seriesId).some((s) => s.rid === e.rid)) {
+        resetOverrideRow(db, e.seriesId, e.rid);
+        if (!viaSeries) reconcileSeries(cx, e.seriesId);
+      }
+    } else {
+      // no row to keep: offer the incoming change to the mutator, which answers "target_absent" (the apply loop holds it)
+      for (const st of states.values()) ensureFieldRow(cx, st, { restoring: false, entityExists: true, self: cx.self, onlyIncoming: true });
+    }
+    return;
+  }
   const live = liveRemoves(cx, id, sep);
   const heldBy = (r: ChangeRecord): boolean => {
     for (const st of states.values()) if (st.open && st.M.some((m) => m.c.change_id === r.change_id)) return true;
@@ -616,6 +723,27 @@ export function reconcileSeries(cx: Ctx, sid: string): void {
   refreshRecord(db, ruleSt);
   for (const st of ovStates) refreshRecord(db, st);
   if (cx.mutate !== undefined) {
+    // 2.4e: a date that is no longer separated loses its appointment before the override rows are brought to history
+    const listed = new Set(sepList.filter((s) => s.appointment).map((s) => s.rid));
+    for (const f of ovFields) {
+      const rid = /^overrides\.([^.]+)\./.exec(f)?.[1];
+      if (rid !== undefined && !listed.has(rid) && rowExists(db, "events", "event_id", sepIdFor(sid, rid))) reconcileEvent(cx, sepIdFor(sid, rid), true);
+    }
+    // DC-12 stale removal: a date that was separated and is not any more keeps no hiding of its own. Only a row that looks
+    // exactly like forceOverrideRow left it (cancelled, every value cleared) while stored changes hold values for the date
+    // and none of them cancels it. A cancel whose change is stored is never undone here.
+    // Compaction (not wired today) could drop the cancel and keep a value change: see the last amendment of DC-06.
+    for (const f of ovFields) {
+      const rid = /^overrides\.([^.]+)\./.exec(f)?.[1];
+      if (rid === undefined || sepRids.has(rid) || ovFields.has(`overrides.${rid}.cancelled`)) continue;
+      if (!f.startsWith(`overrides.${rid}.`) || f.endsWith(".cancelled")) continue;
+      if (
+        prep(
+          db,
+          "SELECT 1 FROM occurrence_overrides WHERE series_id = ? AND recurrence_id = ? AND cancelled = 1 AND title IS NULL AND start_wall IS NULL AND end_wall IS NULL AND tz_id IS NULL AND utc_start_ms IS NULL AND utc_end_ms IS NULL",
+        ).get(sid, rid) !== undefined
+      ) resetOverrideRow(db, sid, rid);
+    }
     const live = all.filter((r) => r.field_path === "*" && r.operation === "remove" && !all.some((y) => covers(y, r)));
     // a delete of the repeat that comes from elsewhere is held back while its appointment is kept here (7.3: the
     // appointment, its repeat and its reminders stay together) or while the rule conflict holds it

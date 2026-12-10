@@ -464,8 +464,8 @@ describe("B15 schema version 13 (DC-07 amendment D)", () => {
 
   test("B15: a fresh database is version 13 with reminders.at_time and reminder_first_seen (columns per D.3)", () => {
     const db = openDatabase({ path: join(tmp(), "fresh.db") });
-    expect(SCHEMA_VERSION).toBe(14);
-    expect(version(db)).toBe(14);
+    expect(SCHEMA_VERSION).toBe(15);
+    expect(version(db)).toBe(15);
     expect(cols(db, "reminders")).toContain("at_time");
     expect(tables(db)).toContain("reminder_first_seen");
     expect(cols(db, "reminder_first_seen").sort()).toEqual(["ends_at_ms", "event_id", "first_seen_ms", "schedule_key"]);
@@ -492,7 +492,7 @@ describe("B15 schema version 13 (DC-07 amendment D)", () => {
     const before = snapshot(raw);
     raw.close();
     const db = openDatabase({ path: p });
-    expect(version(db)).toBe(14);
+    expect(version(db)).toBe(15);
     expect(cols(db, "reminders")).toContain("at_time");
     expect(tables(db)).toContain("reminder_first_seen");
     expect(snapshot(db), "row counts and contents identical").toBe(before);
@@ -511,7 +511,7 @@ describe("B15 schema version 13 (DC-07 amendment D)", () => {
     expect(tables(db)).toContain("reminder_first_seen");
     db.close();
     const again = openDatabase({ path: p }); // idempotent
-    expect(version(again)).toBe(14);
+    expect(version(again)).toBe(15);
     again.close();
   });
 

@@ -68,7 +68,9 @@ import {
 } from "../../application/scheduler_runtime.ts";
 import { replayReminderHistory } from "../reminder_replay.ts";
 import { backfillConflictState } from "../conflict_state.ts";
-import { debugSetCalendar } from "./debug_seams.ts";
+import { applyLimitOverrides, debugSetCalendar, engineCreateFault } from "./debug_seams.ts";
+import { RecordLimitError, LIMITS } from "../../sync/record_limits.ts";
+import { runStartupAudit } from "../storage_bounds.ts";
 declare const __TIDE_DEBUG_SEAMS__: boolean;
 import { createReminderRuntime, REMINDER_CHECK_INTERVAL_MS } from "../../application/reminder_runtime.ts";
 import { deliverMessage, deliverNotification } from "../../application/notification_delivery.ts";
@@ -100,7 +102,7 @@ import {
   pruneResolvedQuarantine,
 } from "../database.ts";
 // TD-005 remainder: per-item Retry shares the restart revalidation apply path.
-import { retryQuarantineRecord } from "../../sync/sync_engine.ts";
+import { markStillInvalidQuarantine, retryQuarantineRecord } from "../../sync/sync_engine.ts";
 // Pkg5 (QA M-2): read-only Conflicts surface (DC-14 §3.2/§5) over the same
 // DB handle — the view-model guarantees ConflictsViewModel-shaped responses.
 import {
@@ -188,12 +190,20 @@ export function notifyDataChanged(
  * before any sync message). The message is the §4.12 log line itself:
  * decision + short id only (no keys, no full ids).
  */
+/** "288 MB", "2.25 GB": the limits in the plain words of the user lines (DC-08 D.7). */
+function plainBytes(n: number): string {
+  const MiB = 1024 * 1024;
+  if (n >= 1024 * MiB) return `${Number((n / (1024 * MiB)).toFixed(2))} GB`;
+  if (n >= MiB) return `${Math.round(n / MiB)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
 /** Completion rule O1-O3 in the form the window and the shell see (sync_now result, last_sync). */
 export interface SyncOutcome {
   state: "complete" | "incomplete";
   needed: number;
   received: number;
-  reason?: "interrupted" | "held" | "not_servable" | "removed";
+  reason?: "interrupted" | "held" | "not_servable" | "removed" | "storage_limit" | "runaway";
   message?: string;
 }
 
@@ -211,6 +221,15 @@ export interface LastSync {
  * per-device record (last_sync) and nothing compares times. Keyed by the thrown object.
  */
 const ownSessionRecord = new WeakMap<object, LastSync>();
+
+/** DC-05 B.17: the 17th inbound session past the trust gate is reset, not served. */
+export const MAX_INBOUND_SESSIONS = 16;
+export class SyncBusyError extends Error {
+  constructor() {
+    super("too many sessions are open at once; this one was ended");
+    this.name = "SyncBusyError";
+  }
+}
 
 /** TD-111: DC-21 D3 refusal, typed so dialers can report the outcome. */
 export class IdentityMismatchError extends Error {
@@ -708,6 +727,13 @@ export class SyncManager {
     out.reason = o.reason;
     if (o.reason === "held") {
       out.message = `Waiting on a change from ${this.deviceRef(o.held_origin ?? peerId)}`;
+    } else if (o.reason === "runaway") {
+      out.message = `${this.labelOf(o.limited_origin ?? peerId)} produced far more changes than a person could (over ${LIMITS.haywireCount.toLocaleString("en-US")} within a day by its own clock), so this device stopped accepting changes from it. What it already sent is kept. To use that device again: on that device choose Start fresh, then pair it again; it comes back as a new device.`;
+    } else if (o.reason === "storage_limit") {
+      out.message =
+        o.overall === true || o.limited_origin === undefined
+          ? `This device holds the most data it accepts from other devices (${plainBytes(LIMITS.globalBytes)}). New changes from other devices are not stored.`
+          : `${this.labelOf(o.limited_origin)} has sent more data than this device accepts from one device (${plainBytes(LIMITS.originBytes)}). New changes from it are not stored; what is already stored stays. To use that device again: on that device choose Start fresh, then pair it again; it comes back as a new device.`;
     } else if (o.reason === "not_servable") {
       const n = o.unservable ?? 0;
       out.message = `${this.labelOf(peerId)} couldn't pass on ${n} change${n === 1 ? "" : "s"}: it does not have ${n === 1 ? "it" : "them"}.`;
@@ -806,6 +832,7 @@ export class SyncManager {
     // failure, including `throw undefined`.
     let resetOnFailure = false;
     let closed = false;
+    let slotHeld = false;
     const closeOnFailure = (err: unknown): void => {
       if (closed) return; // the first close decides (FIN or reset)
       closed = true;
@@ -863,12 +890,21 @@ export class SyncManager {
         return { sent: 1, receivedApplied: 0, receivedBuffered: 0, receivedDuplicate: 0, remote_device_id: trustedRemoteId };
       }
       resetOnFailure = true;
+      // DC-05 B.17 / TD-068: at most 16 inbound sessions past the trust gate. The check and the increment run in the
+      // same synchronous step (no race); the 17th is ended with a connection reset (closeOnFailure), which the dialer
+      // reports as an interrupted session and never counts as a refusal. Outbound sessions are not counted.
+      if (inbound) {
+        if (this.inboundActive >= MAX_INBOUND_SESSIONS) throw new SyncBusyError();
+        this.inboundActive++;
+        slotHeld = true;
+      }
       const revocations = makeDbRevocationChannel(this.core.db, {
         selfDeviceId: this.identity.deviceId,
         selfPublicKey: this.identity.publicKey,
         hlcNow: () => this.core.hlcNow(),
         onPeerRevoked: (id) => this.afterPeerRevoked(id),
       });
+      if (typeof __TIDE_DEBUG_SEAMS__ !== "undefined" && __TIDE_DEBUG_SEAMS__ === true) engineCreateFault(inbound);
       const engine = createSyncEngine({
         db: this.core.db,
         selfDeviceId: this.identity.deviceId,
@@ -995,8 +1031,12 @@ export class SyncManager {
       // inner finally was reached. Re-throw to preserve the loud failure.
       closeOnFailure(err);
       throw err;
+    } finally {
+      if (slotHeld) this.inboundActive--;
     }
   }
+  /** Inbound sessions past the trust gate that are alive (DC-05 B.17). */
+  private inboundActive = 0;
 
   /**
    * DC-27 §4.5 gate: match the handshake's remote static key against EVERY
@@ -1694,7 +1734,17 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
             );
         }
         const vm = new ConflictsViewModel(core.db, core.selfDeviceId, core);
-        return vm.resolve(args.conflict_id, option);
+        try {
+          return vm.resolve(args.conflict_id, option);
+        } catch (e) {
+          // A change the user did not type (design 1.1): stored text from before the limits can break one now.
+          if (e instanceof RecordLimitError) {
+            const row = core.db.prepare("SELECT title FROM events WHERE event_id = ?").get(e.entityId) as { title: string } | undefined;
+            const t = (row?.title ?? e.entityId).slice(0, 60);
+            throw new Error(e.untyped(t));
+          }
+          throw e;
+        }
       }
       case "skip_conflict": {
         if (
@@ -1972,6 +2022,9 @@ export function makeSyncDispatcher(
           // DC-21 §3.4/D4: the shell registers mDNS on this port (and
           // re-registers goodbye-first on change).
           listening_port: sync.ensureListener(),
+          // Batch B (design 2.2.7): how many other devices this device keeps in its own changes; the shell shows a plain
+          // line above 500 (it appears only after a forged-name flood).
+          device_clock_keys: (core.db.prepare("SELECT COUNT(*) AS n FROM device_clock").get() as { n: number }).n,
           // A2 (design 2.6): the restore warning, the identity mismatch, and whether editing is off.
           ...sync.restoreStatus(),
         };
@@ -2408,6 +2461,8 @@ function main(): void {
     Date.now = (): number => realDateNow() + offsetMs;
     console.error("[tide] test clock offset active");
   }
+  // Batch B (SEAMS.md B-L): harness-only limit overrides. A release build has no such module: the limits are constants.
+  if (typeof __TIDE_DEBUG_SEAMS__ !== "undefined" && __TIDE_DEBUG_SEAMS__ === true) applyLimitOverrides(process.env);
   const dbPath = process.env.TIDE_DB_PATH;
   if (!dbPath) {
     console.error("tide-sidecar: TIDE_DB_PATH is required");
@@ -2455,6 +2510,8 @@ function main(): void {
     console.error("[tide] conflict back-fill failed, not starting:", err instanceof Error ? err.message : String(err));
     process.exit(2);
   }
+  markStillInvalidQuarantine(core.db);
+  runStartupAudit(core.db, syncIdentity.deviceId); // batch B: log only (design 2.2.9)
   // DC-22 / TD-073: rebuild reminder rows from reminder changes already in
   // history (idempotent; every start, before the first alarm check).
   try {

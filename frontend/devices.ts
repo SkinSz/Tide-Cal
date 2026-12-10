@@ -23,6 +23,8 @@ export async function syncOp<T = Json>(op: string, args: Json = {}): Promise<T> 
 }
 
 interface DeviceInfo extends Partial<RestoreView> {
+  /** Batch B (design 2.2.7): how many other devices this device keeps in its own changes (a normal group has fewer than 20). */
+  device_clock_keys?: number;
   device_id: string;
   /** DC-28 §4.9 views (label computed by the sidecar, §4.7). */
   paired_peers: Array<PairedDeviceEntry & { short_id: string; paired_at: number }>;
@@ -207,6 +209,22 @@ async function renderDeviceInfo(): Promise<void> {
         info.paired_peers.length,
         { startFresh: () => startFreshRequest(syncOp) },
       );
+    }
+    // Batch B (design 2.2.7): a plain line only above 500 entries; it appears after a forged-name flood, never in honest use.
+    if (sfHost !== null) {
+      let line = document.getElementById("clock-keys-line");
+      if (line === null) {
+        line = document.createElement("p");
+        line.id = "clock-keys-line";
+        line.className = "muted";
+        sfHost.after(line);
+      }
+      const keys = info.device_clock_keys ?? 0;
+      line.hidden = keys <= 500;
+      line.textContent =
+        keys > 500
+          ? `This device's list of other devices has grown to an unusual size (${keys.toLocaleString("en-US")} entries; a normal group has fewer than 20). This points to a damaged or hostile paired device. Saving changes may soon stop working; your calendar stays readable.`
+          : "";
     }
     document.dispatchEvent(new Event("tide:devices-changed")); // A2: a pairing may have just completed
     const list = el<HTMLDivElement>("peers-list");

@@ -2,7 +2,7 @@
 
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { DDL, SCHEMA_VERSION } from "./schema.ts";
+import { BACKFILL_QUARANTINE_ORIGIN_SQL, DDL, RECOUNT_PRODUCER_BYTES_SQL, SCHEMA_VERSION, STORAGE_V15_SQL } from "./schema.ts";
 import { announcedNameFromPeer } from "../domain/device_names.ts";
 import { applyWithFirstSeen } from "./reminder_first_seen.ts";
 import { revokedCutoffs } from "../security/revocation_store.ts";
@@ -11,7 +11,11 @@ import {
   type ChangeRecord,
   type VectorClock,
 } from "../sync/change_record.ts";
-import { postStore, recordsAfterLocal } from "./conflict_state.ts";
+import { Hist, postStore, recordsAfterLocal } from "./conflict_state.ts";
+import { sepInfoOf } from "./separation.ts";
+import { evaluateRunaway } from "./storage_bounds.ts";
+import { checkRecordLimits, isDeviceId, limitError, usableOrigin } from "../sync/record_limits.ts";
+import { prep } from "./prepared.ts";
 import {
   classifyArrival,
   advanceApplied,
@@ -82,6 +86,8 @@ function initializeSchema(db: Database.Database): void {
     db.transaction(() => ensureReminderTimeSchemaV13(db))();
     // v14 (local_notices): additive, idempotent repair.
     db.transaction(() => ensureLocalNoticesV14(db))();
+    // v15 (storage counts, refusal marks, quarantine origin columns, triggers): additive, idempotent repair.
+    db.transaction(() => ensureStorageSchemaV15(db))();
   } else if (row.version < SCHEMA_VERSION) {
     // Forward migrations (run oldest-first, inside one transaction).
     const tx = db.transaction(() => {
@@ -243,10 +249,37 @@ function initializeSchema(db: Database.Database): void {
         // v14: local-only table local_notices (DC-07 amendment E): additive, no rows inserted.
         ensureLocalNoticesV14(db);
       }
+      if (row!.version < 15) {
+        // v15: storage counts, refusal marks, quarantine origin columns, triggers (DC-07 amendment G): additive.
+        ensureStorageSchemaV15(db);
+      }
       db.prepare("UPDATE schema_version SET version = ?").run(SCHEMA_VERSION);
     });
     tx();
   }
+}
+
+/**
+ * DC-07 amendment G (schema 15), same objects as schema.ts: additive and idempotent. Order (G.6): tables, columns and
+ * TRIGGERS first; then the backfill of the quarantine origin columns (an UPDATE fires no INSERT/DELETE trigger); then a
+ * full recount whenever producer_bytes was created or the columns were added. A second run changes nothing.
+ */
+function ensureStorageSchemaV15(db: Database.Database): void {
+  // Like the reminders step below: a hand-built old database without the change tables has nothing to count or charge.
+  const has = (t: string): boolean => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t) !== undefined;
+  if (!has("changes") || !has("pending_changes") || !has("quarantine")) return;
+  const hasBytes = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='producer_bytes'").get() !== undefined;
+  const cols = (db.prepare("PRAGMA table_info(quarantine)").all() as Array<{ name: string }>).map((c) => c.name);
+  let added = false;
+  for (const [name, type] of [["origin_device_id", "TEXT"], ["origin_seq", "INTEGER"], ["charged_to", "TEXT"]] as const) {
+    if (!cols.includes(name)) {
+      db.exec(`ALTER TABLE quarantine ADD COLUMN ${name} ${type}`);
+      added = true;
+    }
+  }
+  db.exec(STORAGE_V15_SQL);
+  if (added) db.exec(BACKFILL_QUARANTINE_ORIGIN_SQL);
+  if (added || !hasBytes) db.exec(RECOUNT_PRODUCER_BYTES_SQL);
 }
 
 /** DC-07 amendment E (schema 14), same DDL as schema.ts: additive, idempotent. Inserts no rows. */
@@ -633,6 +666,16 @@ export function createLocalChange(
       schema_version: 1,
     };
 
+    // DC-01 3.5 e: an own save that breaks a limit writes nothing (no row, no number, no clock advance); the throw
+    // rolls this transaction back before `mutate` or the insert ran.
+    const broken = checkRecordLimits(record, { ids: false });
+    if (broken !== null) {
+      // A record that fits without its clock but not with it: the cause is the grown list of other devices.
+      const bare = { ...record, causality_clock: { [selfDeviceId]: nextSeq } };
+      const clockCaused = broken.kind === "record_too_large" && checkRecordLimits(bare, { ids: false }) === null;
+      throw limitError(broken, record.entity_id, clockCaused ? Object.keys(clock).length : null);
+    }
+
     if (mutate !== undefined) applyWithFirstSeen(db, record, () => mutate(db, record)); // DC-22 C.6: first-seen note, same transaction
     insertChange.run(serializeChange(record));
     // Pkg1: durable version state rides the same T1 transaction (INV-1a).
@@ -885,6 +928,43 @@ export function prerequisiteState(
   return { missingOrigin, rejectedPrerequisite: rejected };
 }
 
+/**
+ * The target row of this change is missing and the item's CREATING record is stored (so applied: a set-aside record leaves
+ * no history row): the row was deleted, the change is done. A creating record that was refused leaves no stored record, so
+ * the change stays held/set aside (DC-02 4.4). Calendars have no delete: not decided here.
+ */
+export function targetWasDeleted(db: Database.Database, record: ChangeRecord): boolean {
+  let type = record.entity_type as string;
+  let id = record.entity_id;
+  let creating = "";
+  if (type === "reminder" || type === "event") {
+    if (type === "event" && record.field_path === "event") return false; // a create/restore itself: no verdict
+    type = "event";
+    creating = "AND field_path = 'event' AND operation = 'set'";
+  } else if (type === "occurrence_override") {
+    type = "series";
+    creating = "AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') IS NOT NULL";
+  } else if (type === "series") {
+    const base = (record.payload as { base_event_id?: unknown }).base_event_id;
+    if (typeof base === "string") {
+      type = "event"; // a series create whose base event is gone
+      id = base;
+      creating = "AND field_path = 'event' AND operation = 'set'";
+    } else {
+      creating = "AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') IS NOT NULL";
+    }
+  } else {
+    return false;
+  }
+  // a separate appointment has no creating record: it is "created" once its date is listed (DC-04 4.3 f 2a)
+  if (type === "event" && id.startsWith("evt-sep-") && sepInfoOf(new Hist(db), id) !== null) return true;
+  return (
+    db
+      .prepare(`SELECT 1 FROM changes WHERE entity_type = ? AND entity_id = ? ${creating} AND change_id != ? LIMIT 1`)
+      .get(type, id, record.change_id) !== undefined
+  );
+}
+
 /** A seq of `origin` up to `upTo` is skipped or quarantined and not applied here. */
 function hasUnappliedRejectedSeq(db: Database.Database, origin: string, upTo: number): boolean {
   if (
@@ -894,27 +974,35 @@ function hasUnappliedRejectedSeq(db: Database.Database, origin: string, upTo: nu
   ) {
     return true;
   }
-  const rows = db
-    .prepare(
-      `SELECT raw_record FROM quarantine
-       WHERE quarantine_reason NOT IN (?, ?)
-         AND CASE WHEN json_valid(raw_record)
-                  THEN json_extract(raw_record, '$.device_id') END = ?`,
-    )
-    .all(DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, origin) as Array<{
-    raw_record: string;
-  }>;
-  for (const r of rows) {
-    try {
-      const raw = JSON.parse(r.raw_record) as { change_id?: unknown; local_seq?: unknown };
-      if (typeof raw.local_seq !== "number" || raw.local_seq > upTo) continue;
-      const cid = typeof raw.change_id === "string" ? raw.change_id : `${origin}:${raw.local_seq}`;
-      if (db.prepare("SELECT 1 FROM changes WHERE change_id = ?").get(cid) === undefined) return true;
-    } catch {
-      /* unparsable: ignore */
-    }
+  // Rows with a recorded origin: one indexed lookup (idx_quarantine_origin), the stored change is matched by number.
+  if (
+    db
+      .prepare(
+        `SELECT 1 FROM quarantine q
+         WHERE q.origin_device_id = ? AND q.origin_seq <= ? AND q.quarantine_reason NOT IN (?, ?)
+           AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.device_id = q.origin_device_id AND c.local_seq = q.origin_seq)
+         LIMIT 1`,
+      )
+      .get(origin, upTo, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON) !== undefined
+  ) {
+    return true;
   }
-  return false;
+  // A row whose number is not usable proves nothing about a WELL-FORMED origin it names (DC-07 G.4). Rows from before v15 have
+  // their origin columns filled by the back-fill. Only an origin that is not a device id (never from a validated record) keeps the old check.
+  if (isDeviceId(origin)) return false;
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM quarantine
+         WHERE origin_device_id IS NULL AND json_valid(raw_record) AND json_extract(raw_record, '$.device_id') = ?
+           AND quarantine_reason NOT IN (?, ?)
+           AND json_type(raw_record, '$.local_seq') IN ('integer', 'real') AND json_extract(raw_record, '$.local_seq') <= ?
+           AND NOT EXISTS (SELECT 1 FROM changes WHERE change_id = CASE WHEN json_type(raw_record, '$.change_id') = 'text'
+                 THEN json_extract(raw_record, '$.change_id') ELSE ? || ':' || json_extract(raw_record, '$.local_seq') END)
+         LIMIT 1`,
+      )
+      .get(origin, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, upTo, origin) !== undefined
+  );
 }
 
 /** The origin whose change this record is waiting for (null when ready). */
@@ -959,10 +1047,15 @@ export function recordWaitingNotice(
     )
     .get(WAITING_ON_CHANGE_REASON, record.device_id, record.local_seq);
   if (exists !== undefined) return;
+  // DC-07 G.4: origin columns and charge as quarantineRecord writes them, so the live count agrees with the recount.
+  const usable = usableOrigin(record);
   db.prepare(
-    `INSERT INTO quarantine (quarantine_reason, received_at_hlc, sender_device_id, raw_record)
-     VALUES (?, ?, ?, ?)`,
-  ).run(WAITING_ON_CHANGE_REASON, Date.now(), missingOrigin, JSON.stringify(record));
+    `INSERT INTO quarantine (quarantine_reason, received_at_hlc, sender_device_id, raw_record, origin_device_id, origin_seq, charged_to)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    WAITING_ON_CHANGE_REASON, Date.now(), missingOrigin, JSON.stringify(record),
+    usable?.origin ?? null, usable?.seq ?? null, usable?.origin ?? `unattributed:${missingOrigin}`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,7 +1185,7 @@ export function reapplyQuarantinedInPlace(
       const res = applyWithFirstSeen(db, record, () => postStore(db, record, mutate)); // DC-22 C.6
       if (res === "target_absent") {
         const pre = prerequisiteState(db, record);
-        if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
+        if (pre.missingOrigin !== null || (pre.rejectedPrerequisite && !targetWasDeleted(db, record))) throw new Blocked();
       }
       db.prepare("DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq = ?").run(
         record.device_id,
@@ -1117,12 +1210,14 @@ export function applyRemoteChangeDetailed(
   incoming: ChangeRecord,
   knowledge: KnowledgeState,
   mutate?: EntityMutator,
+  /** Batch B: with it, the runaway rule (DC-08 F.6) is evaluated for every number this call resolves. */
+  guard?: { self: string },
 ): ApplyOutcomeDetailed {
-  const insertPending = db.prepare(`
+  const insertPending = prep(db, `
     INSERT INTO pending_changes (device_id, local_seq, record_payload, received_at_hlc)
     VALUES (?, ?, ?, ?)`);
 
-  const insertChange = db.prepare(`
+  const insertChange = prep(db, `
     INSERT INTO changes (change_id, device_id, local_seq, entity_id,
       entity_type, field_path, operation, payload, hlc_timestamp,
       causality_clock, schema_version)
@@ -1132,12 +1227,12 @@ export function applyRemoteChangeDetailed(
 
   // C1 (Review 2): applied_upto is monotone per producer; still use MAX so a
   // stale caller can never lower the stored frontier.
-  const setAppliedUpto = db.prepare(`
+  const setAppliedUpto = prep(db, `
     INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)
     ON CONFLICT(producer_device_id) DO UPDATE SET
       applied_through = MAX(applied_through, excluded.applied_through)`);
 
-  const deletePending = db.prepare(
+  const deletePending = prep(db,
     "DELETE FROM pending_changes WHERE device_id = ? AND local_seq = ?",
   );
 
@@ -1150,7 +1245,7 @@ export function applyRemoteChangeDetailed(
 
   // C3 (Review 2): element-wise MAX upsert — clock merge is a join, never an
   // overwrite.
-  const upsertClockStmt = db.prepare(`
+  const upsertClockStmt = prep(db, `
     INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, ?)
     ON CONFLICT(peer_device_id) DO UPDATE SET
       max_seq = MAX(max_seq, excluded.max_seq)`);
@@ -1203,6 +1298,7 @@ export function applyRemoteChangeDetailed(
       let quarantinedIncoming = false;
       let targetGone = false;
       let appliedAny = false;
+      let tripped = false;
       for (const step of drained) {
         let record: ChangeRecord;
         if (
@@ -1235,7 +1331,7 @@ export function applyRemoteChangeDetailed(
               // Target row missing: decide by causal readiness (DC-02).
               const pre = prerequisiteState(db, record);
               if (pre.missingOrigin !== null) throw new NotApplicableYet();
-              if (pre.rejectedPrerequisite) {
+              if (pre.rejectedPrerequisite && !targetWasDeleted(db, record)) {
                 throw new QuarantineRequest(DEPENDS_ON_QUARANTINED_REASON);
               }
               if (step === drained[0]) targetGone = true;
@@ -1259,6 +1355,10 @@ export function applyRemoteChangeDetailed(
             deletePending.run(step.device_id, step.local_seq);
             if (step === drained[0]) quarantinedIncoming = true;
             lastApplied = step.local_seq;
+            if (guard !== undefined && evaluateRunaway(db, record.device_id, record.local_seq, record.hlc_timestamp, guard.self) !== null) {
+              tripped = true;
+              break;
+            }
             continue;
           }
           if (!(e instanceof NotApplicableYet)) throw e;
@@ -1270,22 +1370,26 @@ export function applyRemoteChangeDetailed(
         }
         lastApplied = step.local_seq;
         appliedAny = true;
+        if (guard !== undefined && evaluateRunaway(db, record.device_id, record.local_seq, record.hlc_timestamp, guard.self) !== null) {
+          tripped = true; // nothing above the trip number is stored; its pending rows are gone
+          break;
+        }
       }
       if (lastApplied === null) {
         // Nothing applied: no history, no frontier move, no clock merge.
         dbKnowledge = loadKnowledgeFromDb(db);
         return "not_applicable" as const;
       }
-      if (lastApplied !== drained[drained.length - 1]!.local_seq) {
-        // Blocked part-way through a drained run: mirror the real DB state.
-        dbKnowledge = loadKnowledgeFromDb(db);
-      }
       setAppliedUpto.run(incoming.device_id, lastApplied);
       // TD-001 (4): the frontier advanced — skip rows at/below it are
       // resolved (quarantine diagnostic rows are NEVER touched).
-      db.prepare(
+      prep(db,
         "DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq <= ?",
       ).run(incoming.device_id, lastApplied);
+      if (tripped || lastApplied !== drained[drained.length - 1]!.local_seq) {
+        // Blocked part-way through a drained run: mirror the real DB state (after the new position is written).
+        dbKnowledge = loadKnowledgeFromDb(db);
+      }
       if (!appliedAny) return "quarantined" as const; // no clock merge for a quarantined record
       mergeClocks(incoming.causality_clock);
       if (quarantinedIncoming) return "quarantined" as const;
@@ -1376,6 +1480,8 @@ export interface QuarantineOptions {
   senderDeviceId: string;
   /** The offending record, stored JSON.stringify-verbatim for inspection. */
   rawRecord: unknown;
+  /** The delivering peer: the bucket that is charged when the record has no usable origin (DC-07 G.4). */
+  deliveredBy?: string;
 }
 
 /**
@@ -1400,43 +1506,37 @@ export function quarantineRecord(
   db: Database.Database,
   opts: QuarantineOptions,
 ): void {
-  const raw = opts.rawRecord;
-  if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
-    const deviceId = (raw as { device_id?: unknown }).device_id;
-    const seq = (raw as { local_seq?: unknown }).local_seq;
-    if (
-      typeof deviceId === "string" &&
-      deviceId.length > 0 &&
-      typeof seq === "number" &&
-      Number.isInteger(seq) &&
-      seq > 0
-    ) {
-      // A duplicate-different-content warning is deduped only against its own
-      // kind (an earlier row of another reason for the same (origin, seq)
-      // must not hide it); other reasons keep the one-row-per-seq rule, and
-      // the visible "waiting" notice never counts as a quarantine of the seq.
-      const sameKindOnly = opts.reason === DUPLICATE_DIFFERENT_CONTENT_REASON;
-      const existing = db
-        .prepare(
-          `SELECT 1 FROM quarantine
-           WHERE json_extract(raw_record, '$.device_id') = ?
-             AND json_extract(raw_record, '$.local_seq') = ?
-             AND quarantine_reason != ?
-             AND (? = 0 OR quarantine_reason = ?)
-           LIMIT 1`,
-        )
-        .get(deviceId, seq, WAITING_ON_CHANGE_REASON, sameKindOnly ? 1 : 0, DUPLICATE_DIFFERENT_CONTENT_REASON);
-      if (existing !== undefined) return; // already quarantined: exactly one row
-    }
+  // DC-07 G.4: the identity predicate (one definition, record_limits.usableOrigin) sets the origin columns; the bytes
+  // of the row are charged to the origin, else to the delivering peer's unattributed bucket.
+  const usable = usableOrigin(opts.rawRecord);
+  if (usable !== null) {
+    // A duplicate-different-content warning is deduped only against its own
+    // kind (an earlier row of another reason for the same (origin, seq)
+    // must not hide it); other reasons keep the one-row-per-seq rule, and
+    // the visible "waiting" notice never counts as a quarantine of the seq.
+    const sameKindOnly = opts.reason === DUPLICATE_DIFFERENT_CONTENT_REASON;
+    const existing = db
+      .prepare(
+        `SELECT 1 FROM quarantine
+         WHERE origin_device_id = ? AND origin_seq = ?
+           AND quarantine_reason != ?
+           AND (? = 0 OR quarantine_reason = ?)
+         LIMIT 1`,
+      )
+      .get(usable.origin, usable.seq, WAITING_ON_CHANGE_REASON, sameKindOnly ? 1 : 0, DUPLICATE_DIFFERENT_CONTENT_REASON);
+    if (existing !== undefined) return; // already quarantined: exactly one row
   }
-  db.prepare(`
+  prep(db, `
     INSERT INTO quarantine
-      (quarantine_reason, received_at_hlc, sender_device_id, raw_record)
-    VALUES (?, ?, ?, ?)`).run(
+      (quarantine_reason, received_at_hlc, sender_device_id, raw_record, origin_device_id, origin_seq, charged_to)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
     opts.reason,
     Date.now(),
     opts.senderDeviceId,
     JSON.stringify(opts.rawRecord),
+    usable?.origin ?? null,
+    usable?.seq ?? null,
+    usable?.origin ?? `unattributed:${opts.deliveredBy ?? opts.senderDeviceId}`,
   );
 }
 
@@ -1599,11 +1699,25 @@ export function reconcileQuarantineResolutions(
     >(
       // A duplicate-with-different-content warning is about a record whose
       // change_id IS in `changes` (the stored copy); it must not auto-resolve.
-      "SELECT quarantine_id, raw_record FROM quarantine WHERE resolved_at_hlc IS NULL AND quarantine_reason != ?",
+      "SELECT quarantine_id, raw_record FROM quarantine WHERE resolved_at_hlc IS NULL AND quarantine_reason != ? AND origin_device_id IS NULL",
     )
     .all(DUPLICATE_DIFFERENT_CONTENT_REASON);
   const exists = db.prepare("SELECT 1 FROM changes WHERE change_id = ?");
   let marked = 0;
+  // Rows with a recorded origin (schema 15) are matched in SQL without parsing their originals: a session start must not
+  // cost one JSON parse per set-aside row.
+  const known = db
+    .prepare<[string], { quarantine_id: number }>(
+      `SELECT q.quarantine_id FROM quarantine q JOIN changes c ON c.change_id = q.origin_device_id || ':' || q.origin_seq
+       WHERE q.resolved_at_hlc IS NULL AND q.quarantine_reason != ?`,
+    )
+    .all(DUPLICATE_DIFFERENT_CONTENT_REASON);
+  const withOrigin = (
+    db
+      .prepare("SELECT count(*) AS n FROM quarantine WHERE resolved_at_hlc IS NULL AND quarantine_reason != ? AND origin_device_id IS NOT NULL")
+      .get(DUPLICATE_DIFFERENT_CONTENT_REASON) as { n: number }
+  ).n;
+  for (const k of known) if (markQuarantineResolved(db, k.quarantine_id, "revalidated_on_restart")) marked++;
   for (const row of rows) {
     let deviceId: unknown;
     let localSeq: unknown;
@@ -1626,7 +1740,50 @@ export function reconcileQuarantineResolutions(
       }
     }
   }
-  return { examined: rows.length, marked };
+  return { examined: rows.length + withOrigin, marked };
+}
+
+/**
+ * DC-08 D.7 (design B r5.3): an entry about a refused change closes by itself when a stored VALID whole-appointment record
+ * (or series creating form) of the same entity covers the refused number. Only unresolved "invalid_change_record:*" rows;
+ * field-scoped (an appointment record closes appointment rows, a series creating form closes series-rule rows, nothing
+ * else); a row whose entity cannot be read (stub) stays. The row is marked resolved, never deleted.
+ */
+export function closeReplacedQuarantine(db: Database.Database): number {
+  const rows = db
+    .prepare(
+      `SELECT quarantine_id, origin_device_id AS o, origin_seq AS n, raw_record FROM quarantine
+       WHERE resolved_at_hlc IS NULL AND substr(quarantine_reason, 1, 22) = 'invalid_change_record:'
+         AND origin_device_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM changes c WHERE c.entity_id = json_extract(quarantine.raw_record, '$.entity_id') AND c.field_path IN ('event', 'recurrence_rule'))`,
+    )
+    .all() as Array<{ quarantine_id: number; o: string; n: number; raw_record: string }>;
+  if (rows.length === 0) return 0;
+  const h = new Hist(db);
+  let closed = 0;
+  for (const r of rows) {
+    let raw: { entity_id?: unknown; entity_type?: unknown; field_path?: unknown };
+    try {
+      raw = JSON.parse(r.raw_record);
+    } catch {
+      continue;
+    }
+    if (typeof raw.entity_id !== "string") continue;
+    const event = raw.entity_type === "event" && ["title", "description", "schedule", "event"].includes(raw.field_path as string);
+    const rule = raw.entity_type === "series" && raw.field_path === "recurrence_rule";
+    if (!event && !rule) continue;
+    const covering = h.changes(raw.entity_id).some(
+      (c) =>
+        c.operation === "set" &&
+        (c.causality_clock[r.o] ?? 0) >= r.n &&
+        h.valid(c) &&
+        (event
+          ? c.entity_type === "event" && c.field_path === "event"
+          : c.entity_type === "series" && c.field_path === "recurrence_rule" && typeof (c.payload as { base_event_id?: unknown }).base_event_id === "string"),
+    );
+    if (covering && markQuarantineResolved(db, r.quarantine_id, "replaced_by_newer_version")) closed++;
+  }
+  return closed;
 }
 
 /**
@@ -1700,13 +1857,17 @@ export function pruneResolvedQuarantine(
     // rejection proof for the prerequisite rule: a record marked retried whose
     // change was never applied (its seq stays skipped), so removing it would
     // flip a quarantine decision to "counted done". Active rows are never
-    // pruned. Rows resolved because their change was applied, and
+    // pruned. DC-07 H.2: a resolved "invalid_change_record:*" or dependent row whose change is not in the history is kept too
+    // (its stored original is what keeps the origin's run servable). Rows resolved because their change was applied, and
     // warnings/notices, are prunable.
     const prunable = `resolved_at_hlc IS NOT NULL
            AND COALESCE(resolved_reason, '') != 'user_deleted'
            AND json_valid(raw_record)
            AND NOT (COALESCE(resolved_reason, '') = 'retried_by_user'
                     AND quarantine_reason NOT IN (?, ?)
+                    AND NOT EXISTS (SELECT 1 FROM changes c
+                                    WHERE c.change_id = json_extract(raw_record, '$.change_id')))
+           AND NOT ((quarantine_reason = ? OR substr(quarantine_reason, 1, 22) = 'invalid_change_record:')
                     AND NOT EXISTS (SELECT 1 FROM changes c
                                     WHERE c.change_id = json_extract(raw_record, '$.change_id')))`;
     const info = db
@@ -1718,7 +1879,7 @@ export function pruneResolvedQuarantine(
              WHERE ${prunable}
              ORDER BY quarantine_id DESC LIMIT ?)`,
       )
-      .run(DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, cap);
+      .run(DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, DEPENDS_ON_QUARANTINED_REASON, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, DEPENDS_ON_QUARANTINED_REASON, cap);
     pruned = info.changes;
     if (pruned > 0) {
       db.prepare(

@@ -26,8 +26,8 @@ const cols = (db: Database.Database, t: string): string[] =>
 describe("L1 (schema): local-only tables, schema version 12", () => {
   test("L1: a fresh database is version 12 with delivered_reminders and peer_last_sync (columns per C.2/C.3)", () => {
     const db = openDatabase({ path: join(dir, "fresh.db") });
-    expect(SCHEMA_VERSION).toBe(14);
-    expect(version(db)).toBe(14);
+    expect(SCHEMA_VERSION).toBe(15);
+    expect(version(db)).toBe(15);
     expect(tables(db)).toContain("delivered_reminders");
     expect(tables(db)).toContain("peer_last_sync");
     expect(cols(db, "delivered_reminders").sort()).toEqual(["delivered_at_ms", "ends_at_ms", "event_id", "schedule_key"]);
@@ -51,7 +51,7 @@ describe("L1 (schema): local-only tables, schema version 12", () => {
     db.close();
 
     db = openDatabase({ path: p });
-    expect(version(db)).toBe(14);
+    expect(version(db)).toBe(15);
     expect(tables(db)).toContain("delivered_reminders");
     expect(tables(db)).toContain("peer_last_sync");
     expect((db.prepare("SELECT title FROM calendars WHERE calendar_id='c-1'").get() as any).title).toBe("Home");
@@ -68,7 +68,7 @@ describe("L1 (schema): local-only tables, schema version 12", () => {
     expect(tables(db)).toContain("peer_last_sync");
     db.close();
     db = openDatabase({ path: p }); // and a second open changes nothing
-    expect(version(db)).toBe(14);
+    expect(version(db)).toBe(15);
     db.close();
   });
 

@@ -68,7 +68,9 @@ const names = (text: string, name: string): boolean => {
       `${name} is no longer paired with this device.`, // the shell's own sentence (lib.rs plain_sync_error)
     ].some((shape) => text.includes(shape)) ||
     text === `Waiting on a change from ${device}` || // the whole sentence, so "Anna" never matches "Anna's phone"
-    text.startsWith(`${name} couldn't pass on `)
+    text.startsWith(`${name} couldn't pass on `) ||
+    text.startsWith(`${name} produced far more changes `) || // batch B: runaway origin
+    text.startsWith(`${name} has sent more data than this device accepts `) // batch B: allowance
   );
 };
 

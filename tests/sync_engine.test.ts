@@ -80,7 +80,7 @@ describe("DC-08 TR-1: two-device convergence", () => {
 
     // A makes two edits
     for (const v of ["one", "two"]) {
-      createLocalChange(dbA, "d-A", {
+      createLocalChange(dbA, "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce", {
         entity_id: "e-1",
         entity_type: "event",
         field_path: "title",
@@ -90,7 +90,7 @@ describe("DC-08 TR-1: two-device convergence", () => {
       });
     }
     // B makes one edit
-    createLocalChange(dbB, "d-B", {
+    createLocalChange(dbB, "d-aab563db8a091731e35d160e471c8cab37a708aa40c793370954ab2a009cc695", {
       entity_id: "e-2",
       entity_type: "event",
       field_path: "description",
@@ -100,8 +100,8 @@ describe("DC-08 TR-1: two-device convergence", () => {
     });
 
     const [tA, tB] = pairedTransports();
-    const engA = createSyncEngine({ db: dbA, selfDeviceId: "d-A" });
-    const engB = createSyncEngine({ db: dbB, selfDeviceId: "d-B" });
+    const engA = createSyncEngine({ db: dbA, selfDeviceId: "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce" });
+    const engB = createSyncEngine({ db: dbB, selfDeviceId: "d-aab563db8a091731e35d160e471c8cab37a708aa40c793370954ab2a009cc695" });
 
     await Promise.all([engA.runSession(tA), engB.runSession(tB)]);
 
@@ -116,8 +116,8 @@ describe("DC-08 TR-1: two-device convergence", () => {
     const appliedB = dbB
       .prepare("SELECT producer_device_id d, applied_through a FROM applied_upto")
       .all() as Array<{ d: string; a: number }>;
-    expect(appliedA).toContainEqual({ d: "d-B", a: 1 });
-    expect(appliedB).toContainEqual({ d: "d-A", a: 2 });
+    expect(appliedA).toContainEqual({ d: "d-aab563db8a091731e35d160e471c8cab37a708aa40c793370954ab2a009cc695", a: 1 });
+    expect(appliedB).toContainEqual({ d: "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce", a: 2 });
 
     dbA.close();
     dbB.close();

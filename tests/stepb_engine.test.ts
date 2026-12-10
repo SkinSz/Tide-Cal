@@ -661,7 +661,7 @@ describe("B22 (D.4/C.6) upgrade 12 -> 13: no note rows are created; future remin
 
     const db = openDatabase({ path }); // the migration under test
     try {
-      expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(14);
+      expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(15);
       expect((db.prepare("SELECT COUNT(*) n FROM reminder_first_seen").get() as { n: number }).n, "the migration inserts no notes").toBe(0);
       const delivered: ScheduledFire[] = [];
       const clock = { now: L(2027, 1, 25, 10, 0) };

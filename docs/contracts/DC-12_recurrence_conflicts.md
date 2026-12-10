@@ -9,6 +9,8 @@ Unblocks: occurrence-level conflict resolution flows; conflict-resolution UI
 Resolves: deferred decision #5 from Spec §30
 Amendment 2026-11-27 (owner-approved design A1): R1, R2, 4.2 (D7), new 4.3
         and 4.4; see the end of this file.
+Amendment 2026-12-06 (batch B, design r5.3, owner approved): R1 reads only valid
+        changes, no borrowing, stale-row removal, TR-9 to TR-11; see the end of this file.
 
 ==================================================
 1. PURPOSE AND SAFETY GOAL
@@ -159,16 +161,18 @@ occurrence after a change to the series (rule, base start, tz) leaves the
 series and becomes its own separate appointment.
 
   - A date O is separated iff a stored rule or base-start change R
-    excludes its date (evaluated with the rule and start valid in R's
-    causal past) and R is not causally before O; once separated it stays
-    separated.
+    excludes its date (evaluated with the rule and start in R's causal
+    past, reading only VALID changes, see the validity bullets below)
+    and R is not causally before O; once separated it stays separated
+    (the one exception is the one-time removal at the update, below).
   - The appointment has the id `evt-sep-` + the first 32 hex digits of
     SHA-256(`tide-sep-v1|<series_id>|<recurrence_id>`). It is created as
     a local consequence of the change that completes the condition, with
     no change record, identically on every device, from three layers:
     values inherited as of R's causal past; the date's own changes;
-    changes on the appointment's own id.
-  - Its reminders are copied.
+    changes on the appointment's own id. Inherited values and the
+    date's own changes come only from VALID changes.
+  - Its reminders are copied (from valid changes only).
   - A date whose only content is `cancelled` is dropped without an
     appointment.
   - `cancelled = true` on a date is a whole-appointment remove candidate
@@ -185,6 +189,82 @@ series and becomes its own separate appointment.
     owner decision 2026-11-29); the separate appointment simply appears.
   - Detection and conversion are pure functions of stored changes. This
     closes the orphan part of deferred item #12.
+  - (Amendment 2026-12-06, batch B) VALIDITY. A stored change is valid iff
+    it would pass the receive validation today (DC-01 3.5 f, definition).
+    Records that break DC-01 3.5 take no part in deciding which dates are
+    separated or what a separate appointment inherits, on any device,
+    whether or not that device stored them. This covers the series
+    creating record, rule changes, base-start changes, the date's own
+    changes, the values inherited from the base appointment and the
+    copied reminders. A whole-appointment record that is invalid is
+    invalid for all its projections (title, notes, time). Conflict
+    participants (DC-03) are NOT filtered by validity.
+  - NO BORROWING. A rule change whose valid causal past contains no valid
+    base-start decides nothing: it excludes no date and retires none. A
+    base-start change whose valid causal past contains no valid rule
+    decides nothing in the same way, with ONE exception (amendment
+    2026-12-07): for a date change o of the series, such a start change X
+    is judged with the rule change that is lowest by change id among the
+    maximal valid rule changes in the valid causal past of o (the rule the
+    date's own change had seen), when X itself or its valid causal past
+    holds a valid whole-appointment record of the base; for a base that is
+    itself a separate appointment (id "evt-sep-", which has no such
+    record) always. Without such a record, or when o has no valid rule in
+    its past, X decides nothing for o. The verdict depends only on X, o and
+    their valid causal pasts, so it is equal on holder and refuser and
+    never flips. (The case: one device makes an appointment repeat and
+    changes a date of it, while another device, which has not seen the
+    repeat, changes the appointment's time; X is that time change.)
+    A base that is itself a separate appointment counts only while its own
+    date is listed as an appointment; otherwise no date of its repeat is
+    separated (amendment 2026-12-07, check r6). No change of either kind may take a
+    start or a rule from outside its own causal past (no "lowest change
+    id over the whole stored set", no "first change of the stored set").
+    A verdict therefore depends only on the change, the date's own change
+    and the causal past of the change; it never flips when more changes
+    arrive, and the set of separated dates after any prefix of arrivals
+    is a subset of the set after every longer prefix (it only grows),
+    identical on every device and in every arrival and retry order, for
+    the same set of valid changes. (While the causal past of a stored
+    change has not fully arrived, a verdict can still change; the end
+    state is equal.) The early exits stay: no valid rule or
+    no valid base-start change at all means no separated date.
+  - INHERITED VALUES. A separate appointment's inherited values (title,
+    notes, time, all-day) come only from valid changes in the causal past
+    of its anchor (the change that completes the condition; the anchor's
+    own change counts as in its past). A field with no such value takes
+    the plain default: title "", notes "", length one hour, not all-day.
+  - STALE REMOVAL (the one-time exception). When the valid set shrinks
+    on a device (the first start after the update on a device that stored
+    an invalid record, or any later recomputation), every separate
+    appointment that is no longer listed (or listed as not an appointment)
+    and whose row exists is removed locally, without any change record,
+    depth first in the order of 4.2 (D7: children before parents): the
+    series whose base is the appointment (its occurrence overrides, then
+    the series row, recursively with its own stale appointments), the
+    reminders of the appointment (and their member rows), then the
+    appointment row. Then the date's override row in the parent series
+    is rebuilt from the date's own changes (cancelled, title, start_wall,
+    end_wall, tz_id; a real "cancelled" state stays cancelled; the values
+    nulled or cancelled when the date was separated are cleared). A row
+    that is hidden ONLY because its date was separated (cancelled, every
+    value cleared) is shown again when the date is not separated, stored
+    changes hold values for the date and no stored change cancels it
+    (amendment 2026-12-07). A date the user deleted as a separate
+    appointment can therefore show again in its series after such a
+    removal; the user deletes it again. A cancelled date whose cancel
+    leaves any value in its row, or that has no stored value change, is
+    never touched by this rule. Changes
+    on the removed appointment's id stay stored, produce no row while the
+    date is not separated, and apply again when it is separated again.
+    The step is idempotent: a second run removes nothing. No change
+    record is ever created. After it holder and refuser have equal rows.
+  - Q1a (moved dates follow a changed time or days; designed, not built
+    at this amendment) must adopt the same rules (validity, no borrowing,
+    the same filtered view for its marker logic and its pattern plan, and
+    this removal step, not a second one); a whole-appointment record and
+    a plain schedule record written by DC-01 3.5 f are not pattern
+    changes.
 
 --------------------------------------------------
 RULE R2 — RRULE change vs concurrent override edit; identity anchoring
@@ -446,6 +526,51 @@ TR-8  (Idempotence) Re-delivering any change covered by this contract k≥1
       times in any order leaves state unchanged beyond clock advancement
       (extends DC-03 TR-5 to recurrence structures).
 
+TR-9  (No borrowing, monotone; amendment 2026-12-06) The set V1 = {series
+      creating record R0, a date change O, a rule change R1 that excludes
+      the date, F1 = a valid base-start change concurrent with R1 and
+      without a rule change in its past} (design B test 52p), in which R1
+      has no valid base-start in its causal past: no date is separated.
+      Adding a concurrent valid start
+      change E' with a LOWER change id: still none. Adding S (a valid
+      base-start change that has R1 in its past): the date separates with
+      S as the anchor, identically in every arrival order. Over all
+      arrival orders and retry orders of a generated set (rule changes,
+      start changes, date changes, invalid records), the list after each
+      prefix is a subset of the list after every longer prefix, and the
+      final list equals the list of the valid set on a device that never
+      stored the invalid records.
+      (Amendment 2026-12-07, exception of R1 NO BORROWING.) With a base
+      that has a valid whole-appointment record: F1 (no rule in its past)
+      and a date change O that has seen a rule R1' whose expansion from
+      F1's start does not contain the date: the date separates,
+      identically on holder and refuser and in every arrival order,
+      anchored at the lowest such change id. Without a valid
+      whole-appointment record of the base in F1's past, or with O having
+      no valid rule in its past: none. For an "evt-sep-" base always.
+
+TR-10 (Holder equals refuser; amendment 2026-12-06) A device that stored an
+      over-limit record before the update (holder) and a device that
+      refused it (refuser) hold, after the shortened whole-appointment
+      record and the retries, identical separate appointments (id, title,
+      notes, schedule), series rows and event rows, in every order of the
+      sync links, also when the save that shortened the note also changed
+      the time. Before the shortened record exists no device lists a
+      separate appointment that depends on the invalid record.
+
+TR-11 (Stale removal; amendment 2026-12-06) On a holder whose separate
+      appointment is no longer listed after the update: the appointment,
+      its reminders and its own repeat (with overrides) are removed in D7
+      order, the date's override row is rebuilt from its own changes (a
+      real cancelled state stays cancelled, a title override is back),
+      own edits of the removed id produce no row and return with the date
+      when it is separated again, a second run removes nothing, and holder
+      and refuser tables are equal afterwards. (Amendment 2026-12-07) A
+      date whose row is cancelled with every value cleared and which has
+      value changes but no stored cancel is shown again (also when the
+      separate appointment was deleted before); a real cancel is never
+      undone by it.
+
 ==================================================
 7. OUT OF SCOPE
 ==================================================
@@ -482,3 +607,16 @@ notice was removed by owner decision 2026-11-29); R2 (one sentence);
 new 4.4 (restore as one transaction, refused when disputed).
 2.4, R2, R4, 5.1, 5.2, TR-1, TR-7 and section 7/8 were rewritten in place
 to match R1 as amended.
+
+AMENDMENT 2026-12-06 (batch B, design r5.3, owner approved): R1 reads only valid
+changes (DC-01 3.5 f) on every device, a rule or start change without a valid
+partner in its own causal past decides nothing (no borrowing), stale separate
+appointments are removed when the valid set shrinks, and TR-9 to TR-11 are
+added. Sentence "once separated it stays separated" now names its one
+exception.
+
+AMENDMENT 2026-12-07 (merge check r5, lead rulings 1 and 2): R1 NO BORROWING has
+the one exception for a start change judged with the rule its date's own change
+saw (TR-9, last paragraph); STALE REMOVAL shows a date again that is hidden only
+because it was once separated (TR-11, last sentence). Check r6: the repeat of a
+separate appointment that is not listed separates no date (TR-10).

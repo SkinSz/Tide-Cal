@@ -212,7 +212,9 @@ Worked example (Phone P, Desktop D, clocks mutually non-dominating):
                                   "invalid_member_id">,
             "received_at_hlc": ...,
             "sender_device_id": ...,
-            "raw_record": <the record verbatim>
+            "raw_record": <the record verbatim, except a record over
+                           the size limit (DC-08 C.9), which is stored
+                           as its stub (batch B, 2026-11-29)>
           }
         so it can be inspected and reported;
      c) SURFACED, not swallowed: quarantine events MUST be countable
@@ -222,6 +224,57 @@ Worked example (Phone P, Desktop D, clocks mutually non-dominating):
         UI;
      d) NON-BLOCKING for the rest of the session: other records from
         the same sender continue to apply normally.
+     e) FORWARDED when its origin and number are known (batch B,
+        2026-11-29, owner decision TD-118 (a)): a quarantined record
+        whose origin and number are known is the stored original of that
+        change and is forwarded on request (DC-08 D.2 C1); the device
+        that quarantined it does not apply it unless a retry succeeds
+        (f below: a record set aside for a limit is never applied).
+        The receiver of the forwarded original validates it again.
+     f) SUPERSEDED OR RETRIED, NEVER APPLIED LATER (AMENDMENT 2026-12-06,
+        batch B, design r5.3):
+        1. A record set aside because it breaks a limit of DC-01 3.5
+           (reason "invalid_change_record:field_too_long" or
+           "invalid_change_record:record_too_large") is never applied later, on any device
+           and in any order; revalidating it at a session start
+           still rejects it. A later creating form of the same entity
+           that covers it (DC-01 3.5 f) supersedes it: the set-aside
+           record stays stored (relayed as in e), is not applied, and
+           is not an input of anything derived (DC-12 R1).
+        2. A change that was set aside only because its target did not
+           exist (reason "depends_on_quarantined_change") MUST be
+           re-run at the latest at the first sync session start after
+           its target row exists on this device (a creating record of
+           its appointment or series has been stored, a whole-
+           appointment record included). Rows of one pass run in
+           quarantine order, so a row created by an earlier row of the
+           pass enables the later ones (chains). It is then applied
+           like any record (its conflict logic runs) and its quarantine entry is marked resolved.
+           (2a, AMENDMENT 2026-12-06, build round 3) Missing because
+           DELETED is not missing because refused: a change whose
+           target row does not exist, while the creating record of
+           that same item (appointment or series) is stored here, is
+           counted done; it is not set aside, whatever the clock of
+           the change covers. Only when the creating record of the
+           item is not stored (it was refused or has not arrived)
+           the change is held or set aside as above.
+           (Amendment 2026-12-07) A separate appointment ("evt-sep-"
+           id) has no creating record: it counts as created once its
+           date is listed as an appointment in stored history
+           (DC-12 R1). A change whose target is such an appointment
+           that is gone counts as deleted, not as refused.
+        3. A row with reason "invalid_change_record:*" that is still
+           invalid (rows under 1 included) need not be re-run at every session. A cheap
+           pre-check that skips a dependent row while its target row
+           does not exist NOW (a row-exists test) is allowed; a skip
+           of any other kind that can leave a dependent row waiting
+           after its target exists is not.
+        4. Consequence for users, stated plainly: until the creating
+           form arrives, a device that refused the original lacks the
+           appointment; the edits made meanwhile show in the Sync
+           errors list with the sentence "set aside too" and are
+           applied by themselves at the first session start after the
+           appointment exists.
 
      Quarantine is a durable diagnostic holding area; exact storage
      location/tables are deferred decision #10, retention policy is an

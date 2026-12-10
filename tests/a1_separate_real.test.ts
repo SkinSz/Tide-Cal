@@ -30,7 +30,7 @@ const TEN_THIRTY = L(2027, 1, 25, 10, 30);
 describe("schema 14 and the local notice table (DC-07 amendment E)", () => {
   test("[A1-sch] a new database is at schema 14 and holds the local-only notice table with its four columns", async () => {
     const t = await trio("sch");
-    expect(q<any>(t.a, "SELECT MAX(version) v FROM schema_version")[0].v).toBe(14);
+    expect(q<any>(t.a, "SELECT MAX(version) v FROM schema_version")[0].v).toBe(15);
     const cols = q<any>(t.a, "PRAGMA table_info(local_notices)").map((c) => `${c.name}:${c.type}`);
     expect(cols).toEqual(["notice_id:TEXT", "kind:TEXT", "created_at:INTEGER", "seen:INTEGER"]);
     expect(q(t.a, "SELECT * FROM local_notices"), "starts empty").toEqual([]);
@@ -45,7 +45,7 @@ describe("schema 14 and the local notice table (DC-07 amendment E)", () => {
     expect(db.prepare("SELECT version FROM schema_version").all(), "a faithful v13 file: one row, version 13").toEqual([{ version: 13 }]);
     db.close();
     await startAgain(t.a);
-    expect(q<any>(t.a, "SELECT MAX(version) v FROM schema_version")[0].v).toBe(14);
+    expect(q<any>(t.a, "SELECT MAX(version) v FROM schema_version")[0].v).toBe(15);
     expect(q(t.a, "SELECT * FROM local_notices")).toEqual([]);
     expect(stateOf(t.a)).toEqual(before);
   }, T);

@@ -8,6 +8,8 @@ Status: APPROVED by project owner (2026-08-27, v2 as committed).
         DC-08 signaling); O4 = minimal read-only Paired Devices list
         in this package, extended later. Thresholds (D6) ship as
         config with the §2.4 values as initial defaults.
+AMENDED 2026-11-29 (owner-approved design B): 2.1 (what counts as an invalid
+        record), new 2.6 (runaway origin), 5.2.
 Depends on: DC-05 (device identity, pairing); DC-08 (sync message
             protocol); DC-10 (revocation propagation); DC-13 (background
             sync scheduling: debounce_seconds 10, sweep_minutes 10);
@@ -72,6 +74,12 @@ sends invalid records.
     a small number of consecutive windows used to smooth spikes.
     Detection code must NOT assume a fixed sync frequency; it counts
     what actually arrives per window.
+  - AMENDED 2026-11-29 (batch B): a record over a DC-01 limit (DC-01
+    3.5: too large and replaced by a stub, a field over its limit) or
+    with a malformed device_id or clock key counts as an invalid record.
+    A record refused by a storage bound, by a refusal mark or by the
+    runaway rule (2.6, DC-08 Appendix F) does NOT count: it is dropped
+    before validation and never feeds this ladder.
 
 2.2 What counts as "invalid"
   - COUNTED: validation-rejections that reach applyBatch's quarantine
@@ -171,6 +179,26 @@ sends invalid records.
       punishable. Snapshot-derived floods are instead bounded by the
       snapshot's own dominance rules — an attacker cannot inject
       snapshots for a producer they do not control.
+
+  2.6 Runaway origin (AMENDMENT 2026-11-29, batch B, owner approved;
+      designed as "2.5" in design B, numbered 2.6 here because 2.5 is the
+      exemption above): An origin whose own records show more than
+      100,000 changes within 24 hours of its own clock is quarantined:
+      nothing more is accepted from it, durably. The span is taken
+      between the origin's number s and number s - 100,000 and counts
+      only when it is non-negative (a backward clock jump is never a
+      runaway). The number at which the rule first holds is stored;
+      every higher number is refused. It is not a ladder rung and is not
+      cleared by an unblock; a device recovers by Start fresh (new
+      identity). Exact rule, lookup, determinism and numbers: DC-08
+      Appendix F.6/F.7 (the 100,000 / 24 hours threshold is provisional,
+      confirmed after measurement, design B tests 55-56). The rule is
+      keyed to the ORIGIN of a record, never to the delivering peer, so
+      a relay that forwards an origin's burst is never penalised; the
+      own origin is never marked. It does not use the ladder's windows
+      or counters (2.1-2.4) and the ladder's in-memory, fail-open
+      principle (2.3) does not apply to it: the mark is a durable row
+      (DC-07 amendment G) that survives restart, compaction and unpair.
 
 ==================================================
 3. ACTION LADDER (graduated, REVERSIBLE)
@@ -296,7 +324,8 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     before validation).
 
 5.2 TD-005 (quarantine retention): a flood can fill quarantine up to
-    the retention cap; TD-005 pruning proceeds normally. Throttling
+    the retention cap (and, since batch B, never beyond the origin's
+    storage allowance, DC-08 Appendix F); TD-005 pruning proceeds normally. Throttling
     exists precisely to stop the flood from outpacing retention. The
     durable per-producer tally (2.3) is NOT part of quarantine
     storage and is not pruned with it (tiny, bounded: one row per
@@ -318,9 +347,11 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     decision can take effect after a batch lands. Detection runs
     inside the existing background cycle — no new timers or wakeups.
 
-5.6 DC-08 (protocol): untouched. This contract is entirely
-    receive-side behavior over existing messages. Any signaling
-    extension is out of scope (O3).
+5.6 DC-08 (protocol): the misbehaviour ladder is receive-side
+    behavior over existing messages; any ladder signaling extension
+    is out of scope (O3). Batch B adds DC-08 changes (C.11 record
+    limits, Appendix F numbers, O3b "storage_limit" and O3c
+    "runaway"); the runaway rule (2.6) is not a ladder rung.
 
 ==================================================
 6. EXPLICITLY DEFERRED (with trigger conditions)

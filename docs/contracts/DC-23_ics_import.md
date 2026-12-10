@@ -198,6 +198,18 @@ as update_event).
     surface. DC-23 does NOT guarantee one giant transaction covering the
     entire file — intentional (§1.1).
 
+5.3 Limits (AMENDMENT 2026-11-29, batch B, owner approved): every entity is
+    created through the domain core, which refuses a change that breaks a
+    DC-01 3.5 limit (notes 5,000 characters, title 500, calendar name 200,
+    repeat pattern 1,000, whole record 128 KiB (confirmed by the owner
+    2026-12-03 after measurement, design B test 25)). A limit refusal is reported
+    PER EVENT as that failed event's reason, with the sentence of the
+    domain core (for example "The notes are too long: 6,210 characters,
+    the most Tide can keep and share is 5,000. Shorten them and save
+    again. Nothing was saved."); the failed event is neither partially
+    created nor skipped silently, and the other events are imported
+    (§5.2). Text is never cut to fit.
+
 5.3 No file is ever modified by the importer. Read-only on the source.
 
 5.4 No expansion: a series imports as ONE base + rule + overrides.

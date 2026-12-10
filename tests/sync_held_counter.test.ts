@@ -21,7 +21,7 @@ import type { ChangeRecord } from "../src/sync/change_record.ts";
 import { answerOf } from "./session_helpers.ts";
 import { resolvedHint, humanReason } from "../frontend/sync_errors.ts";
 
-const SELF = "d-self", P = "d-editor", GHOST = "d-ghost";
+const SELF = "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588", P = "d-6969fa881a5b9db84c468ab66f2562d0ba340dbe720c58ed009be28b146b1970", GHOST = "d-d2d7e108f6112c51f0da06461845979b61c2ad61a683cbad51e545a7781993e1";
 let dir: string;
 let dbPath: string;
 let db: Database;
@@ -139,7 +139,7 @@ test("schema version 11: a v10 database gets held_changes on open (forward migra
   db.exec("DROP TABLE held_changes");
   db.prepare("UPDATE schema_version SET version = 10").run();
   restart();
-  expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(14);
+  expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(15);
   expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'held_changes'").get()).toBeTruthy();
   db.exec("DROP TABLE held_changes"); // stamped 11 but the table is missing
   restart();

@@ -78,6 +78,7 @@ export function buildTickSchedule(
   // authoritative INSTANT, tz_id-resolved) plus a TIME-ONLY start_wall
   // ("09:00:00"); all-day events carry start_date/end_date (midnight wall
   // convention, local by definition).
+  // Only events with an active reminder can produce a fire: the tick must not expand every appointment of a large calendar.
   const baseEvents = db
     .prepare(
       `SELECT e.event_id AS entity_id, e.title,
@@ -85,7 +86,8 @@ export function buildTickSchedule(
               COALESCE(e.start_wall, e.start_date || 'T00:00') AS start_wall,
               COALESCE(e.end_wall, e.end_date || 'T23:59')      AS end_wall,
               e.all_day, e.start_date, e.end_date
-       FROM events e${opts.eventId !== undefined ? " WHERE e.event_id = ?" : ""}`,
+       FROM events e
+       WHERE EXISTS (SELECT 1 FROM reminders r WHERE r.entity_id = e.event_id AND (r.enabled IS NULL OR r.enabled = 1))${opts.eventId !== undefined ? " AND e.event_id = ?" : ""}`,
     )
     .all(...(opts.eventId !== undefined ? [opts.eventId] : [])) as Array<EventRow & { start_date: string | null; end_date: string | null }>;
   const seriesRows = db

@@ -31,7 +31,15 @@ import { SYNC_IDLE_TIMEOUT_MS } from "../sync/sync_engine.ts";
 
 const KEY_FILE = "device_identity.key";
 export const SYNC_DEFAULT_PORT = 47471;
-const MAX_FRAME = 4 * 1024 * 1024;
+/**
+ * DC-08 C.3 (batch B): after authentication one frame is at most 65,535 bytes (a Noise message). A frame header that
+ * announces more closes the connection at the header, before anything of it is buffered.
+ */
+const MAX_FRAME = 65_535;
+/** DC-05 B.17: bounds on the sockets of one listener. Counts, never timers. */
+export const MAX_UNAUTHENTICATED = 16;
+export const MAX_FINISHED_WAITING = 32;
+export const MAX_LISTENER_CONNECTIONS = MAX_UNAUTHENTICATED + 16 + MAX_FINISHED_WAITING;
 /**
  * TD-068: size limit for the frames read BEFORE the peer is authenticated
  * (the Noise_XX handshake messages: the responder reads 2, the initiator 1).
@@ -74,28 +82,30 @@ function socketFraming(
   sock: Socket,
   preAuthFrames: number,
 ): FramedByteTransport & { stopIntake(): void } {
-  let buffer = Buffer.alloc(0);
-  const queue: Buffer[] = [];
+  // DC-08 C.3.1: PULL-BASED. `buffer` holds raw bytes; a frame is cut out inside receive(). The socket is paused while
+  // a complete frame waits (the session is not reading) and resumed when no complete frame is buffered, so what a peer
+  // can make this side hold is one 64 KiB chunk plus one partial frame, whatever it sends.
+  let buffer: Buffer = Buffer.alloc(0);
   let notify: (() => void) | null = null;
   let closed = false;
-
-  const wake = (): void => {
-    if (notify && (queue.length > 0 || closed)) {
-      const n = notify;
-      notify = null;
-      n();
-    }
-  };
+  let paused = false;
   // TD-018 (pkg9 review F1/F2): distinguish ERROR from CLEAN CLOSE. `closed`
   // alone resolves receive() as null (FIN = clean EOF). When the carrier
   // FAILED (RST / socket exception / oversized frame — 'error' event or
-  // over-MAX_FRAME), receive() REJECTS with FramingError instead. The Noise
+  // an over-limit frame header), receive() REJECTS with FramingError instead. The Noise
   // feed loop catches that rejection and pushes its sentinel frame, making
   // the session end LOUD (SessionError) rather than masquerading as a clean
   // converged close (DC-05 §6.3). The failure state lives on the framing
   // OBJECT itself — never on the raw socket (pkg9 F1: accessor on `sock`
   // was unreachable dead code).
   let failed = false;
+  const wake = (): void => {
+    if (notify) {
+      const n = notify;
+      notify = null;
+      n();
+    }
+  };
   const fail = (err?: boolean): void => {
     closed = true;
     if (err) failed = true;
@@ -103,24 +113,31 @@ function socketFraming(
   };
 
   let framesIn = 0;
-  // After a session has ended (or a peer was refused) nothing more may be
-  // queued or buffered: further bytes are read and dropped (TD-068).
+  // After a session has ended (or a peer was refused) nothing more may be buffered: further bytes are read and
+  // dropped (TD-068, discard mode). FIN / error detection does not depend on it.
   let intakeStopped = false;
+  const limitNow = (): number => (framesIn < preAuthFrames ? PRE_AUTH_MAX_FRAME : MAX_FRAME);
+  /** The header check is eager: an announced frame over the limit is refused before its body is waited for. */
+  const headerOk = (): boolean => {
+    if (buffer.length < 4) return true;
+    if (buffer.readUInt32BE(0) <= limitNow()) return true;
+    failed = true; // protocol-level framing violation: carrier failure
+    // A reset, not a FIN: the peer is misbehaving, and a dialer that keeps its own half open must still see the end.
+    try {
+      sock.resetAndDestroy();
+    } catch {
+      sock.destroy();
+    }
+    return false;
+  };
+  const hasFrame = (): boolean => buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0);
   sock.on("data", (chunk: Buffer) => {
     if (intakeStopped) return;
-    buffer = Buffer.concat([buffer, chunk]);
-    while (buffer.length >= 4 && !closed) {
-      const len = buffer.readUInt32BE(0);
-      const limit = framesIn < preAuthFrames ? PRE_AUTH_MAX_FRAME : MAX_FRAME;
-      if (len > limit) {
-        failed = true; // protocol-level framing violation: carrier failure
-        sock.destroy();
-        return;
-      }
-      if (buffer.length < 4 + len) break;
-      queue.push(Buffer.from(buffer.subarray(4, 4 + len)));
-      framesIn++;
-      buffer = Buffer.from(buffer.subarray(4 + len));
+    buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+    if (!headerOk()) return;
+    if (hasFrame() && !paused) {
+      paused = true;
+      sock.pause();
     }
     wake();
   });
@@ -132,11 +149,27 @@ function socketFraming(
     failed
       ? new FramingError("sync carrier failed (RST/socket error/oversize frame)")
       : new CarrierClosedError("sync connection already closed");
+  const cut = (): Uint8Array | null => {
+    if (!hasFrame()) return null;
+    const len = buffer.readUInt32BE(0);
+    const frame = new Uint8Array(buffer.subarray(4, 4 + len)); // ONE copy out of the receive buffer
+    buffer = buffer.subarray(4 + len);
+    framesIn++;
+    if (!headerOk()) return frame;
+    if (paused && !hasFrame() && !intakeStopped) {
+      paused = false;
+      sock.resume();
+    }
+    return frame;
+  };
   return {
     stopIntake(): void {
       intakeStopped = true;
-      queue.length = 0;
       buffer = Buffer.alloc(0);
+      if (paused || sock.isPaused()) {
+        paused = false;
+        sock.resume();
+      }
     },
     /**
      * Resolves when the frame has been handed to the kernel (the write
@@ -161,18 +194,18 @@ function socketFraming(
       }
     },
     async receive(): Promise<Uint8Array | null> {
-      if (queue.length > 0) return new Uint8Array(queue.shift()!);
-      // TD-018 (pkg9 F1/F2): a FAILED carrier REJECTS (FramingError) — the
-      // Noise feed loop converts this into the loud SessionError sentinel.
-      // A cleanly-closed carrier still resolves null (FIN = clean EOF).
-      if (closed && failed) throw new FramingError("sync carrier failed (RST/socket error/oversize frame)");
-      if (closed) return null;
-      await new Promise<void>((resolve) => {
-        notify = resolve;
-      });
-      if (queue.length > 0) return new Uint8Array(queue.shift()!);
-      if (failed) throw new FramingError("sync carrier failed (RST/socket error/oversize frame)");
-      return null; // closed while waiting (clean)
+      for (;;) {
+        const f = cut();
+        if (f !== null) return f;
+        // TD-018 (pkg9 F1/F2): a FAILED carrier REJECTS (FramingError) — the
+        // Noise feed loop converts this into the loud SessionError sentinel.
+        // A cleanly-closed carrier still resolves null (FIN = clean EOF).
+        if (closed && failed) throw new FramingError("sync carrier failed (RST/socket error/oversize frame)");
+        if (closed) return null;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+      }
     },
   };
 }
@@ -246,13 +279,20 @@ function closers(
   sock: Socket,
   raw: RawSessionHandle,
   stopIntake: () => void,
+  onFinished?: () => void,
 ): Pick<InboundSession, "done" | "finish" | "destroy" | "reset" | "refuse"> {
   let finishing: Promise<void> | undefined;
   const finish = (): Promise<void> => {
-    finishing ??= drainQueued(raw, SYNC_IDLE_TIMEOUT_MS).then(() => {
-      sock.end();
-      stopIntake(); // the session is over: drop whatever the peer still sends
-    });
+    if (finishing === undefined) {
+      // DC-08 C.3.1: from the START of the end handling nothing the peer sends is used any more (the engine finished;
+      // later frames are duplicates). Reading and dropping it keeps a peer that is still draining its own queue from
+      // stalling on a full receive window.
+      stopIntake();
+      finishing = drainQueued(raw, SYNC_IDLE_TIMEOUT_MS).then(() => {
+        sock.end();
+        onFinished?.(); // finished-and-waiting: our FIN left; bounded per listener (DC-05 B.17)
+      });
+    }
     return finishing;
   };
   return {
@@ -340,7 +380,30 @@ export function serveSync(
   port: number,
   onSession: (s: InboundSession) => void,
 ): Promise<{ actualPort: number; close(): void }> {
+  // DC-05 B.17: every accepted socket is in ONE counted state. UNAUTHENTICATED (handshake not finished): at most 16, a
+  // 17th destroys the OLDEST (no timer: without TD-060's timeout 16 idle strangers would lock legitimate peers out).
+  // ACTIVE: bounded by the session cap of the sync manager. FINISHED-AND-WAITING (our drain completed and our FIN left):
+  // at most 32, a 33rd destroys the oldest, and only after its drain, so no message of ours is cut.
+  const unauthenticated = new Set<Socket>();
+  const finishedWaiting = new Set<Socket>();
+  // `reset`: an unauthenticated stranger has been sent nothing, so a reset loses nothing and the peer sees the end at
+  // once even when it keeps its own half open. A finished-and-waiting socket already sent its FIN and its last data:
+  // it is closed plainly so that nothing in flight to the peer is discarded.
+  const evictOldest = (set: Set<Socket>, max: number, reset: boolean): void => {
+    while (set.size > max) {
+      const oldest = set.values().next().value as Socket;
+      set.delete(oldest);
+      if (reset) oldest.resetAndDestroy();
+      else oldest.destroy();
+    }
+  };
   const server: Server = createServer((sock) => {
+    unauthenticated.add(sock);
+    evictOldest(unauthenticated, MAX_UNAUTHENTICATED, true);
+    sock.once("close", () => {
+      unauthenticated.delete(sock);
+      finishedWaiting.delete(sock);
+    });
     void (async () => {
       try {
         const inner = socketFraming(sock, HANDSHAKE_FRAMES_RESPONDER);
@@ -349,6 +412,7 @@ export function serveSync(
           inner,
           identitySeed,
         );
+        unauthenticated.delete(sock); // authenticated: now an ACTIVE session
         onSession({
           raw,
           transport: new NoiseSessionTransport(
@@ -363,7 +427,11 @@ export function serveSync(
             raw,
           ),
           json: makeJsonChannel(raw),
-          ...closers(sock, raw, inner.stopIntake),
+          ...closers(sock, raw, inner.stopIntake, () => {
+            if (sock.destroyed) return;
+            finishedWaiting.add(sock);
+            evictOldest(finishedWaiting, MAX_FINISHED_WAITING, false);
+          }),
         });
       } catch (err) {
         if (err instanceof IncompatibleVersionError && !sock.destroyed) {
@@ -385,6 +453,7 @@ export function serveSync(
     })();
   });
 
+  server.maxConnections = MAX_LISTENER_CONNECTIONS; // a descriptor backstop: 16 + 16 + 32
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, () => {

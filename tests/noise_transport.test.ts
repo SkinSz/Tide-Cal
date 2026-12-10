@@ -45,7 +45,7 @@ function batchWith(note: string): SyncMessage {
     changes: [
       {
         change_id: `c-${note}`,
-        device_id: "d-A",
+        device_id: "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce",
         local_seq: 1,
         entity_id: "e-1",
         entity_type: "event",
@@ -53,7 +53,7 @@ function batchWith(note: string): SyncMessage {
         operation: "set",
         payload: { value: note },
         hlc_timestamp: 1724580000000,
-        causality_clock: { "d-A": 1 },
+        causality_clock: { "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce": 1 },
         schema_version: 1,
       },
     ],
@@ -150,8 +150,8 @@ describe("DC-05 §6: Noise encrypted transport", () => {
     const [a, b] = await makeLocalDuplexPair();
 
     const outbound: SyncMessage[] = [
-      hello({ "d-A": 3 }),
-      { v: 1, type: "CHANGES_REQUEST", request_id: 1, ranges: [{ device_id: "d-A", lo: 1, hi: 9 }] },
+      hello({ "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce": 3 }),
+      { v: 1, type: "CHANGES_REQUEST", request_id: 1, ranges: [{ device_id: "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce", lo: 1, hi: 9 }] },
       {
         v: 1,
         type: "CHANGES_BATCH",
@@ -159,7 +159,7 @@ describe("DC-05 §6: Noise encrypted transport", () => {
         changes: [
           {
             change_id: "c-1",
-            device_id: "d-A",
+            device_id: "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce",
             local_seq: 1,
             entity_id: "e-1",
             entity_type: "event",
@@ -167,12 +167,12 @@ describe("DC-05 §6: Noise encrypted transport", () => {
             operation: "set",
             payload: { value: "hello world" },
             hlc_timestamp: 1724580000000,
-            causality_clock: { "d-A": 1 },
+            causality_clock: { "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce": 1 },
             schema_version: 1,
           },
         ],
       },
-      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-A": 2 }, complete: true },
+      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce": 2 }, complete: true },
     ];
 
     for (const msg of outbound) {
@@ -183,7 +183,7 @@ describe("DC-05 §6: Noise encrypted transport", () => {
     }
 
     // And in the other direction.
-    const back = hello({ "d-B": 7 });
+    const back = hello({ "d-aab563db8a091731e35d160e471c8cab37a708aa40c793370954ab2a009cc695": 7 });
     await b.send(back);
     expect(await a.receive()).toEqual(back);
 
@@ -413,7 +413,7 @@ describe("DC-05 §6: Noise encrypted transport", () => {
       const dbA = openDatabase({ path: join(dir, "a.db") });
       const dbB = openDatabase({ path: join(dir, "b.db") });
 
-      createLocalChange(dbA, "d-A", {
+      createLocalChange(dbA, "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce", {
         entity_id: "e-1",
         entity_type: "event",
         field_path: "title",
@@ -421,7 +421,7 @@ describe("DC-05 §6: Noise encrypted transport", () => {
         payload: { value: "over noise" },
         hlc_now: () => Date.now(),
       });
-      createLocalChange(dbB, "d-B", {
+      createLocalChange(dbB, "d-aab563db8a091731e35d160e471c8cab37a708aa40c793370954ab2a009cc695", {
         entity_id: "e-2",
         entity_type: "event",
         field_path: "description",
@@ -430,8 +430,8 @@ describe("DC-05 §6: Noise encrypted transport", () => {
         hlc_now: () => Date.now(),
       });
 
-      const engA = createSyncEngine({ db: dbA, selfDeviceId: "d-A" });
-      const engB = createSyncEngine({ db: dbB, selfDeviceId: "d-B" });
+      const engA = createSyncEngine({ db: dbA, selfDeviceId: "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce" });
+      const engB = createSyncEngine({ db: dbB, selfDeviceId: "d-aab563db8a091731e35d160e471c8cab37a708aa40c793370954ab2a009cc695" });
 
       // Both sessions MUST run concurrently: every engine blocks awaiting its
       // peer's HELLO before returning, so awaiting them sequentially would
@@ -494,7 +494,7 @@ describe("DC-05 §6: Noise encrypted transport", () => {
 
     const msgs: SyncMessage[] = [
       hello({ i: 1 }),
-      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-A": 42 }, complete: true },
+      { v: 1, type: "CHANGES_ACK", applied_upto: { "d-59117c2b489e9c3d4538d3aa65d01008b73bc39b4c1f4231b2353e714c6b06ce": 42 }, complete: true },
       hello({ i: 3 }),
     ];
     for (const m of msgs) await tA.send(m);

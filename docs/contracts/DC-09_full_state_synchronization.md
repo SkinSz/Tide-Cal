@@ -644,3 +644,14 @@ bring back entities the copy removed (proven on the A1 branch: five snapshot tes
 failed). Before snapshots may be switched on, the rebuild must be split into a
 records-only pass (safe after a copy, hooked at the one commit point of a snapshot
 apply) and a row pass that skips the entities the copy owns.
+
+==================================================
+AMENDMENT 2026-11-29 (owner-approved design B): LIMITS (DORMANT)
+==================================================
+
+Note: when snapshots return, a full-state copy must respect the record
+limits and storage bounds of DC-01 3.5 and DC-08 Appendix F (field limits,
+the id format, MAX_RECORD_BYTES with stubs, per-origin allowance and
+global ceiling, refusal and runaway marks). Batch B applies the limits to
+change records only; snapshot paths are not limited (dormant while snapshots
+are off, TD-131).

@@ -72,6 +72,11 @@ algorithms, or identity rotation mechanics (see §11).
        is generated when the device is started fresh (DC-27 §4.16);
        restoring a device from a backup is not supported in v1, and
        the supported recovery is Start fresh.
+       Amendment 2026-11-29 (batch B, owner-approved): the format is
+       part of the contract. device_id, and every key of a change
+       record's causality_clock, must match ^d-[0-9a-f]{64}$ (DC-01
+       3.5). A record whose device_id or clock key does not have this
+       format is invalid.
 
 2.3  Key storage policy
 
@@ -245,9 +250,12 @@ Pattern choice within Noise: XX vs KK.
     performed entirely inside the established library. The QR announces
     the Ed25519 identity key; the X25519 static key is bound to it by
     this deterministic conversion and verified accordingly (§6.3).
-  - Prologue (AMENDED 2026-11-15, owner-approved, DC-08 Appendix C.8):
+  - Prologue (AMENDED 2026-11-15, owner-approved, DC-08 Appendix C.8;
+    tag bumped from "tide-sync/3" to "tide-sync/4" 2026-11-29, batch B,
+    because the frame limit, the record limits and the relay rule change
+    the wire behaviour; builds with the old tag fail the handshake):
     every handshake (sync sessions AND the pairing ceremony) uses the
-    Noise prologue "tide-sync/3" (UTF-8, 11 bytes). It names the protocol
+    Noise prologue "tide-sync/4" (UTF-8, 11 bytes). It names the protocol
     generation: builds with a different prologue fail the handshake
     before any application message, on both sides. Earlier builds used
     an empty prologue and cannot connect to or pair with this one. A
@@ -262,9 +270,11 @@ Pattern choice within Noise: XX vs KK.
     bytes) is refused at its length header and the connection is closed
     without buffering it. The limit covers the first two frames a
     responder reads and the first frame an initiator reads; after the
-    handshake the ordinary frame limit applies. A session that ended or
-    was refused stops taking data; a refused session's socket is closed
-    once the refusal has been sent.
+    handshake the frame limit is 65,535 bytes (one Noise frame; DC-08
+    C.3); a larger announced frame closes the connection at its header.
+    A session that ended or was refused stops taking data (all further
+    input is read and discarded, DC-08 C.3.1); a refused session's
+    socket is closed once the refusal has been sent.
 
 ==================================================
 5. PAIRING CEREMONY (QR)
@@ -448,7 +458,10 @@ Explicitly NOT covered (v1):
       access may extract the key. Documented, accepted for platforms
       lacking OS keystores.
   N4  Denial of service (jamming mDNS, connection flooding): availability
-      attacks are out of scope for v1.
+      attacks are out of scope for v1. Amendment 2026-11-29 (batch B):
+      memory and descriptor bounds on a listener are in scope as plain
+      counts (B.17); handshake CPU is not rate limited; per-device
+      sub-caps are not provided.
   N5  Quantum adversaries: Ed25519/X25519 classical security only.
 
 ==================================================
@@ -1199,10 +1212,27 @@ B.15 OUT OF SCOPE
      - The safety-number comparison UI (deferred, B.8).
      - QR rendering and camera scanning.
      - How users move the code between two desktops.
-     - Denial of service beyond P6-P8 (§8 N4).
+     - Denial of service beyond P6-P8 and the counts of B.17 (§8 N4).
      - Name rules (DC-28) and key custody (DC-25).
      - Sync sessions between paired devices (unchanged).
      - The cipher suite (§4) and Noise PSK patterns (R1).
+
+B.17 CONNECTION BOUNDS (AMENDMENT 2026-11-29, batch B, owner
+     approved; designed as "B.7" in design B, numbered B.17 here because
+     B.7 is the ceremony payload validation)
+
+     A listener counts three kinds of connection: unauthenticated (at
+     most 16; a 17th closes the oldest), active sessions past the trust
+     gate (at most 16 inbound; a 17th is ended with a connection reset,
+     which the dialer reports as an interrupted session and never counts
+     as a refusal, B.1b), and finished-and-waiting (at most 32; a 33rd
+     closes the oldest, only after its last message was sent; a peer
+     still writing then reports that session as failed). The listener
+     holds at most 64 connections. These are counts, not timeouts; the
+     handshake-stall timeout stays TD-060. The pairing offer listener
+     shares the same states. Outbound sessions are not counted. A paused
+     device (DC-09 / A2 "HELLO then close") and an unpaired host hold no
+     active slot.
 
 B.16 BINDING DECISIONS
 

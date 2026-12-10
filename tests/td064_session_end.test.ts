@@ -45,6 +45,19 @@ function addEvents(d: Device, n: number, desc: (i: number) => string): void {
     d.core.createEvent({ title: `E${i}`, description: desc(i), startMs: t0 + i * 3_600_000, endMs: t0 + i * 3_600_000 + 1_800_000, allDay: false });
   }
 }
+
+/**
+ * DC-01 3.5 / DC-08 C.9 (batch B): the ordinary write path now refuses text over its limit, so a giant record is PLANTED:
+ * the stored change of the newest event gets `pad` extra characters in its payload value (as a peer would hold it).
+ * `field` "description" plants an over-limit note itself; "pad" plants an in-limit record that is only large.
+ */
+function plantBig(d: Device, field: "description" | "pad", chars: number, fill: string): void {
+  const row = d.db.prepare("SELECT change_id, payload FROM changes WHERE entity_type = 'event' ORDER BY rowid DESC LIMIT 1").get() as { change_id: string; payload: string };
+  const p = JSON.parse(row.payload) as { value: Record<string, unknown> };
+  p.value[field] = fill.repeat(chars);
+  d.db.prepare("UPDATE changes SET payload = ? WHERE change_id = ?").run(JSON.stringify(p), row.change_id);
+}
+
 const desc = (i: number): string => `Agenda #${i}: ` + "Quartalsplanung mit dem Team Nord — Budget, Roadmap. ".repeat(18);
 
 /** Record how a session closes (done / finish / reset / destroy). */
@@ -343,7 +356,8 @@ describe("Appendix C.6: every failure through runEngineSession resets", () => {
     const dialerDev = dev("DIAL");
     trust(listenerDev, dialerDev);
     trust(dialerDev, listenerDev);
-    addEvents(dialerDev, 1, () => "Ä".repeat(4_200_000)); // 8,400,000 B: over the 8 MiB cap
+    addEvents(dialerDev, 1, () => "x"); // was: a 4,200,000-character note through the write path; now planted below
+    plantBig(dialerDev, "description", 4_200_000, "Ä"); // 8,400,000 B: over the 8 MiB cap
     const lc: string[] = [];
     const dc: string[] = [];
     const l = await listenWithManager(listenerDev, lc);

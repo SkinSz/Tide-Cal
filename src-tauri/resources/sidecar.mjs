@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.1.1",
-    commit: "f281c2ec8f726ece7cb479f25c06ef9ca3bf20e9",
+    commit: "adaa1ea8c8f7e23ba3c05e42b58daed6df7d9234",
     dirty: !0,
-    label: "f281c2ec8f72-dirty"
+    label: "adaa1ea8c8f7-dirty"
   };
 }
 
@@ -19,7 +19,58 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
 
 // src/persistence/schema.ts
-var DDL = `
+var BLOB = (c) => `length(CAST(${c} AS BLOB))`, changesBytes = (r) => `${BLOB(r + ".payload")} + ${BLOB(r + ".causality_clock")} + ${BLOB(r + ".change_id")} + ${BLOB(r + ".entity_id")} + ${BLOB(r + ".field_path")} + 64`, pendingBytes = (r) => `${BLOB(r + ".record_payload")} + 64`, quarantineBytes = (r) => `${BLOB(r + ".raw_record")} + 64`;
+function counterTriggers() {
+  let add2 = (origin, bytes) => `INSERT INTO producer_bytes (origin, bytes) VALUES (${origin}, ${bytes}) ON CONFLICT(origin) DO UPDATE SET bytes = bytes + excluded.bytes;
+     INSERT INTO producer_bytes (origin, bytes) VALUES ('*all', ${bytes}) ON CONFLICT(origin) DO UPDATE SET bytes = bytes + excluded.bytes;`, sub = (origin, bytes) => `UPDATE producer_bytes SET bytes = bytes - (${bytes}) WHERE origin = ${origin};
+     UPDATE producer_bytes SET bytes = bytes - (${bytes}) WHERE origin = '*all';`, t = (name, ev, table, when, body) => `CREATE TRIGGER IF NOT EXISTS ${name} AFTER ${ev} ON ${table} ${when} BEGIN ${body} END;`;
+  return [
+    t("trg_bytes_changes_ins", "INSERT", "changes", "", add2("NEW.device_id", changesBytes("NEW"))),
+    t("trg_bytes_changes_del", "DELETE", "changes", "", sub("OLD.device_id", changesBytes("OLD"))),
+    t("trg_bytes_pending_ins", "INSERT", "pending_changes", "", add2("NEW.device_id", pendingBytes("NEW"))),
+    t("trg_bytes_pending_del", "DELETE", "pending_changes", "", sub("OLD.device_id", pendingBytes("OLD"))),
+    t("trg_bytes_quarantine_ins", "INSERT", "quarantine", "WHEN NEW.charged_to IS NOT NULL", add2("NEW.charged_to", quarantineBytes("NEW"))),
+    t("trg_bytes_quarantine_del", "DELETE", "quarantine", "WHEN OLD.charged_to IS NOT NULL", sub("OLD.charged_to", quarantineBytes("OLD")))
+  ].join(`
+`);
+}
+var STORAGE_V15_SQL = `
+CREATE TABLE IF NOT EXISTS producer_bytes (
+    origin TEXT PRIMARY KEY,
+    bytes  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS producer_refusals (
+    origin   TEXT PRIMARY KEY,
+    kind     TEXT NOT NULL,
+    since_ms INTEGER NOT NULL,
+    refused  INTEGER NOT NULL DEFAULT 0,
+    trip_seq INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_origin ON quarantine(origin_device_id, origin_seq);
+-- Apply cost must not grow with the size of the history (batch B, design 6.8): the series of a base event
+-- (conflict_state.seriesOfBase) and the separate-appointment index (Hist.sepIndex) read these instead of scanning changes.
+CREATE INDEX IF NOT EXISTS idx_changes_series_base ON changes (json_extract(payload, '$.base_event_id'))
+  WHERE entity_type = 'series' AND field_path = 'recurrence_rule';
+CREATE INDEX IF NOT EXISTS idx_changes_type_entity ON changes (entity_type, entity_id, field_path);
+${counterTriggers()}`, RECOUNT_PRODUCER_BYTES_SQL = `
+DELETE FROM producer_bytes;
+INSERT INTO producer_bytes (origin, bytes)
+  SELECT k, SUM(n) FROM (
+    SELECT device_id AS k, ${changesBytes("changes")} AS n FROM changes
+    UNION ALL SELECT device_id, ${pendingBytes("pending_changes")} FROM pending_changes
+    UNION ALL SELECT charged_to, ${quarantineBytes("quarantine")} FROM quarantine WHERE charged_to IS NOT NULL
+  ) GROUP BY k;
+INSERT INTO producer_bytes (origin, bytes) SELECT '*all', COALESCE(SUM(bytes), 0) FROM producer_bytes;`, HEX64 = "[0-9a-f]".repeat(64), BACKFILL_QUARANTINE_ORIGIN_SQL = `
+UPDATE quarantine SET
+  origin_device_id = CASE WHEN json_valid(raw_record) THEN (CASE WHEN json_type(raw_record, '$.device_id') = 'text'
+      AND json_extract(raw_record, '$.device_id') GLOB 'd-${HEX64}'
+      AND json_type(raw_record, '$.local_seq') = 'integer' AND json_extract(raw_record, '$.local_seq') > 0
+      THEN json_extract(raw_record, '$.device_id') END) END,
+  origin_seq = CASE WHEN json_valid(raw_record) THEN (CASE WHEN json_type(raw_record, '$.device_id') = 'text'
+      AND json_extract(raw_record, '$.device_id') GLOB 'd-${HEX64}'
+      AND json_type(raw_record, '$.local_seq') = 'integer' AND json_extract(raw_record, '$.local_seq') > 0
+      THEN json_extract(raw_record, '$.local_seq') END) END;
+UPDATE quarantine SET charged_to = COALESCE(origin_device_id, 'unattributed:legacy') WHERE charged_to IS NULL;`, DDL = `
 CREATE TABLE calendars (
     calendar_id   TEXT PRIMARY KEY,
     title         TEXT NOT NULL,
@@ -255,7 +306,12 @@ CREATE TABLE quarantine (
     -- TD-005 lifecycle: NULL = still active. Rows are NEVER deleted;
     -- resolution is archival, written only when the record applies.
     resolved_at_hlc   INTEGER,
-    resolved_reason   TEXT
+    resolved_reason   TEXT,
+    -- DC-07 amendment G.4 (v15): the origin of the record when it has a usable identity, and who its bytes are
+    -- charged to (the origin, else "unattributed:<delivering peer>").
+    origin_device_id  TEXT,
+    origin_seq        INTEGER,
+    charged_to        TEXT
 );
 
 -- TD-001: producer seqs that were quarantined and are thereby resolved for
@@ -357,6 +413,8 @@ CREATE TABLE schema_version (
     applied_at_hlc INTEGER NOT NULL
 );
 
+${STORAGE_V15_SQL}
+
 CREATE INDEX idx_changes_device_seq ON changes(device_id, local_seq);
 CREATE INDEX idx_changes_entity ON changes(entity_id, field_path);
 CREATE INDEX idx_etomb_producer_seq ON entities_tombstones(producer_device_id, seq);
@@ -370,17 +428,17 @@ CREATE INDEX idx_overrides_series ON occurrence_overrides(series_id);
 // src/domain/device_names.ts
 var EDGE_ZS = /^\p{Zs}+|\p{Zs}+$/gu, RUN_ZS = /\p{Zs}+/gu, CC = /\p{Cc}/u, ZL_ZP = /[\p{Zl}\p{Zp}]/u, CO = /\p{Co}/u, CS = /\p{Cs}/u, CF_EXCEPT_ZWJ = /(?![‌‍])\p{Cf}/u;
 function utf8Length(s) {
-  let n = 0;
+  let n2 = 0;
   for (let ch of s) {
     let cp = ch.codePointAt(0);
-    n += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    n2 += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
   }
-  return n;
+  return n2;
 }
 function codePointLength(s) {
-  let n = 0;
-  for (let _ of s) n++;
-  return n;
+  let n2 = 0;
+  for (let _ of s) n2++;
+  return n2;
 }
 function validateName(input) {
   if (typeof input != "string") return { ok: !1, rule: "not_string" };
@@ -506,7 +564,7 @@ function wallToMs(wall) {
   ).getTime() : NaN;
 }
 function isoDate(d) {
-  let p = (n) => String(n).padStart(2, "0");
+  let p = (n2) => String(n2).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 function filterDelivered(schedule, delivered) {
@@ -552,8 +610,8 @@ function parseRule(rule) {
   }
   return { freq, interval, byDay, count, until };
 }
-function pad(n, width) {
-  return String(n).padStart(width, "0");
+function pad(n2, width) {
+  return String(n2).padStart(width, "0");
 }
 function formatId(d) {
   return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1, 2)}${pad(d.getUTCDate(), 2)}T${pad(d.getUTCHours(), 2)}${pad(d.getUTCMinutes(), 2)}${pad(d.getUTCSeconds(), 2)}`;
@@ -606,7 +664,7 @@ function expandOccurrences(series, windowStartId, windowEndId, stats) {
       FR: 4,
       SA: 5,
       SU: 6
-    }, offsets = days.map((n) => nameToOffset[n]).filter((o) => o !== void 0).sort((a, b) => a - b);
+    }, offsets = days.map((n2) => nameToOffset[n2]).filter((o) => o !== void 0).sort((a, b) => a - b);
     for (let w = 0; ; w += rule.interval) {
       let weekStart = new Date((4 + (baseWeek + w) * 7) * 864e5 + baseTOD);
       if (rule.until !== null && dateOnlyId(weekStart) > rule.until || weekStart.getTime() - base.getTime() > hardCap * 864e5 || pastWindow(weekStart)) break;
@@ -676,8 +734,8 @@ function expandOccurrences(series, windowStartId, windowEndId, stats) {
 }
 
 // src/domain/wall_time.ts
-function pad2(n) {
-  return String(n).padStart(2, "0");
+function pad2(n2) {
+  return String(n2).padStart(2, "0");
 }
 function msFromWallId(id) {
   let digits = id.replace(/\D/g, ""), y = +digits.slice(0, 4), mo = +digits.slice(4, 6), dd = +digits.slice(6, 8), hh = +digits.slice(8, 10) || 0, mi = +digits.slice(10, 12) || 0, ss = +digits.slice(12, 14) || 0;
@@ -709,7 +767,8 @@ function buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs, opts 
               COALESCE(e.start_wall, e.start_date || 'T00:00') AS start_wall,
               COALESCE(e.end_wall, e.end_date || 'T23:59')      AS end_wall,
               e.all_day, e.start_date, e.end_date
-       FROM events e${opts.eventId !== void 0 ? " WHERE e.event_id = ?" : ""}`
+       FROM events e
+       WHERE EXISTS (SELECT 1 FROM reminders r WHERE r.entity_id = e.event_id AND (r.enabled IS NULL OR r.enabled = 1))${opts.eventId !== void 0 ? " AND e.event_id = ?" : ""}`
   ).all(...opts.eventId !== void 0 ? [opts.eventId] : []), seriesRows = db.prepare("SELECT s.series_id, s.base_event_id, s.recurrence_rule FROM series s").all(), seriesByBase = new Map(seriesRows.map((s) => [s.base_event_id, s])), overridesFor = db.prepare(
     `SELECT recurrence_id, cancelled, title, start_wall, end_wall
      FROM occurrence_overrides WHERE series_id = ?`
@@ -877,14 +936,14 @@ var ed25519_CURVE = Object.freeze({
 }, err = (message = "") => {
   let e = new Error(message);
   throw captureTrace(e, err), e;
-}, isBig = (n) => typeof n == "bigint", isStr = (s) => typeof s == "string", isBytes = (a) => a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1, abytes = (value, length, title = "") => {
+}, isBig = (n2) => typeof n2 == "bigint", isStr = (s) => typeof s == "string", isBytes = (a) => a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1, abytes = (value, length, title = "") => {
   let bytes = isBytes(value), len = value?.length, needsLen = length !== void 0;
   if (!bytes || needsLen && len !== length) {
     let prefix = title && `"${title}" `, ofLen = needsLen ? ` of length ${length}` : "", got = bytes ? `length=${len}` : `type=${typeof value}`, msg = prefix + "expected Uint8Array" + ofLen + ", got " + got;
     throw bytes ? new RangeError(msg) : new TypeError(msg);
   }
   return value;
-}, u8n = (len) => new Uint8Array(len), u8fr = (buf) => Uint8Array.from(buf), padh = (n, pad4) => n.toString(16).padStart(pad4, "0"), bytesToHex = (b) => Array.from(abytes(b)).map((e) => padh(e, 2)).join(""), C = { _0: 48, _9: 57, A: 65, F: 70, a: 97, f: 102 }, _ch = (ch) => {
+}, u8n = (len) => new Uint8Array(len), u8fr = (buf) => Uint8Array.from(buf), padh = (n2, pad4) => n2.toString(16).padStart(pad4, "0"), bytesToHex = (b) => Array.from(abytes(b)).map((e) => padh(e, 2)).join(""), C = { _0: 48, _9: 57, A: 65, F: 70, a: 97, f: 102 }, _ch = (ch) => {
   if (ch >= C._0 && ch <= C._9)
     return ch - C._0;
   if (ch >= C.A && ch <= C.F)
@@ -915,11 +974,11 @@ var ed25519_CURVE = Object.freeze({
     r.set(a, pad4), pad4 += a.length;
   }), r;
 };
-var big = BigInt, assertRange = (n, min, max, msg = "bad number: out of range") => {
-  if (!isBig(n))
+var big = BigInt, assertRange = (n2, min, max, msg = "bad number: out of range") => {
+  if (!isBig(n2))
     throw new TypeError(msg);
-  if (min <= n && n < max)
-    return n;
+  if (min <= n2 && n2 < max)
+    return n2;
   throw new RangeError(msg);
 }, M = (a, b = P) => {
   let r = a % b;
@@ -932,8 +991,8 @@ var big = BigInt, assertRange = (n, min, max, msg = "bad number: out of range") 
   (num === 0n || md <= 0n) && err("no inverse n=" + num + " mod=" + md);
   let a = M(num, md), b = md, x = 0n, y = 1n, u = 1n, v = 0n;
   for (; a !== 0n; ) {
-    let q = b / a, r = b % a, m = x - u * q, n = y - v * q;
-    b = a, a = r, x = u, y = v, u = m, v = n;
+    let q = b / a, r = b % a, m = x - u * q, n2 = y - v * q;
+    b = a, a = r, x = u, y = v, u = m, v = n2;
   }
   return b === 1n ? M(x, md) : err("no inverse");
 }, callHash = (name) => {
@@ -1023,16 +1082,16 @@ var apoint = (p) => p instanceof Point ? p : err("Point expected"), B256 = 2n **
    * @param n - scalar by which point is multiplied
    * @param safe - safe mode guards against timing attacks; unsafe mode is faster
    */
-  multiply(n, safe = !0) {
-    if (!safe && n === 0n || (assertRange(n, 1n, N), !safe && this.is0()))
+  multiply(n2, safe = !0) {
+    if (!safe && n2 === 0n || (assertRange(n2, 1n, N), !safe && this.is0()))
       return I;
-    if (n === 1n)
+    if (n2 === 1n)
       return this;
     if (this.equals(G))
-      return wNAF(n).p;
+      return wNAF(n2).p;
     let p = I, f = G;
-    for (let d = this; n > 0n; d = d.double(), n >>= 1n)
-      n & 1n ? p = p.add(d) : safe && (f = f.add(d));
+    for (let d = this; n2 > 0n; d = d.double(), n2 >>= 1n)
+      n2 & 1n ? p = p.add(d) : safe && (f = f.add(d));
     return p;
   }
   multiplyUnsafe(scalar) {
@@ -1127,23 +1186,23 @@ var W = 8, scalarBits = 256, pwindows = Math.ceil(scalarBits / W) + 1, pwindowSi
   }
   return points;
 }, Gpows, ctneg = (cnd, p) => {
-  let n = p.negate();
-  return cnd ? n : p;
-}, wNAF = (n) => {
+  let n2 = p.negate();
+  return cnd ? n2 : p;
+}, wNAF = (n2) => {
   let comp = Gpows || (Gpows = precompute()), p = I, f = G, pow_2_w = 2 ** W, maxNum = pow_2_w, mask = big(pow_2_w - 1), shiftBy = big(W);
   for (let w = 0; w < pwindows; w++) {
-    let wbits = Number(n & mask);
-    n >>= shiftBy, wbits > pwindowSize && (wbits -= maxNum, n += 1n);
+    let wbits = Number(n2 & mask);
+    n2 >>= shiftBy, wbits > pwindowSize && (wbits -= maxNum, n2 += 1n);
     let off = w * pwindowSize, offF = off, offP = off + Math.abs(wbits) - 1, isEven = w % 2 !== 0, isNeg = wbits < 0;
     wbits === 0 ? f = f.add(ctneg(isEven, comp[offF])) : p = p.add(ctneg(isNeg, comp[offP]));
   }
-  return n !== 0n && err("invalid wnaf"), { p, f };
+  return n2 !== 0n && err("invalid wnaf"), { p, f };
 };
 
 // node_modules/@noble/hashes/_u64.js
 var U32_MASK64 = BigInt(4294967295), _32n = /* @__PURE__ */ BigInt(32);
-function fromBig(n, le = !1) {
-  return le ? { h: Number(n & U32_MASK64), l: Number(n >> _32n & U32_MASK64) } : { h: Number(n >> _32n & U32_MASK64) | 0, l: Number(n & U32_MASK64) | 0 };
+function fromBig(n2, le = !1) {
+  return le ? { h: Number(n2 & U32_MASK64), l: Number(n2 >> _32n & U32_MASK64) } : { h: Number(n2 >> _32n & U32_MASK64) | 0, l: Number(n2 & U32_MASK64) | 0 };
 }
 function split(lst, le = !1) {
   let len = lst.length, Ah = new Uint32Array(len), Al = new Uint32Array(len);
@@ -1153,9 +1212,9 @@ function split(lst, le = !1) {
   }
   return [Ah, Al];
 }
-var fromNumH = (n) => n / 2 ** 32 | 0, fromNumL = (n) => n >>> 0;
-function setU64FromNum(view, byteOffset, n, isLE) {
-  let h2 = fromNumH(n), l = fromNumL(n);
+var fromNumH = (n2) => n2 / 2 ** 32 | 0, fromNumL = (n2) => n2 >>> 0;
+function setU64FromNum(view, byteOffset, n2, isLE) {
+  let h2 = fromNumH(n2), l = fromNumL(n2);
   view.setUint32(byteOffset, isLE ? l : h2, isLE), view.setUint32(byteOffset + 4, isLE ? h2 : l, isLE);
 }
 var shrSH = (h2, _l, s) => h2 >>> s, shrSL = (h2, l, s) => h2 << 32 - s | l >>> s, rotrSH = (h2, l, s) => h2 >>> s | l << 32 - s, rotrSL = (h2, l, s) => h2 << 32 - s | l >>> s, rotrBH = (h2, l, s) => h2 << 64 - s | l >>> s - 32, rotrBL = (h2, l, s) => h2 >>> s - 32 | l << 64 - s;
@@ -1170,12 +1229,12 @@ function isBytes2(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1;
 }
 var atitle = (title) => title ? `"${title}" ` : "";
-function anumber(n, title = "") {
-  if (typeof n != "number")
-    throw new TypeError(atitle(title) + "expected number, got " + typeof n);
-  if (!Number.isSafeInteger(n) || n < 0)
-    throw new RangeError(atitle(title) + "expected integer >= 0, got " + n);
-  return n;
+function anumber(n2, title = "") {
+  if (typeof n2 != "number")
+    throw new TypeError(atitle(title) + "expected number, got " + typeof n2);
+  if (!Number.isSafeInteger(n2) || n2 < 0)
+    throw new RangeError(atitle(title) + "expected integer >= 0, got " + n2);
+  return n2;
 }
 function abytes2(value, length, title = "") {
   if (isBytes2(value) && (length === void 0 || value.length === length))
@@ -1573,7 +1632,7 @@ var K512 = split([
   "0x597f299cfc657e2a",
   "0x5fcb6fab3ad6faec",
   "0x6c44198c4a475817"
-].map((n) => BigInt(n))), SHA512_Kh = K512[0], SHA512_Kl = K512[1], SHA512_W_H = /* @__PURE__ */ new Uint32Array(80), SHA512_W_L = /* @__PURE__ */ new Uint32Array(80), SHA2_64B = class extends HashMD {
+].map((n2) => BigInt(n2))), SHA512_Kh = K512[0], SHA512_Kl = K512[1], SHA512_W_H = /* @__PURE__ */ new Uint32Array(80), SHA512_W_L = /* @__PURE__ */ new Uint32Array(80), SHA2_64B = class extends HashMD {
   // We cannot use array here since array allows indexing by variable
   // which means optimizer/compiler cannot use registers.
   // h -- high 32 bits, l -- low 32 bits
@@ -1648,7 +1707,7 @@ var sha512 = /* @__PURE__ */ createHasher(
 
 // src/security/identity.ts
 function concat(...arrs) {
-  let total = arrs.reduce((n, a) => n + a.length, 0), out = new Uint8Array(total), off = 0;
+  let total = arrs.reduce((n2, a) => n2 + a.length, 0), out = new Uint8Array(total), off = 0;
   for (let a of arrs)
     out.set(a, off), off += a.length;
   return out;
@@ -2025,6 +2084,173 @@ function listRemovedDevices(db, selfDeviceId) {
   }));
 }
 
+// src/sync/record_limits.ts
+var LIMITS = {
+  recordBytes: 131072,
+  title: 500,
+  notes: 5e3,
+  occurrenceTitle: 500,
+  calendarTitle: 200,
+  color: 64,
+  recurrenceRule: 1e3,
+  idField: 128,
+  fieldPath: 256,
+  tzId: 64,
+  wallString: 32,
+  nesting: 8,
+  originBytes: 301989888,
+  globalBytes: 2415919104,
+  unattributedBytes: 1048576,
+  haywireCount: 1e5,
+  haywireWindowMs: 864e5
+}, ID_RE = /^d-[0-9a-f]{64}$/;
+function isDeviceId(s) {
+  return typeof s == "string" && ID_RE.test(s);
+}
+function recordBytes(record) {
+  let n2 = jsonBytes(record);
+  return n2 >= 0 ? n2 : Buffer.byteLength(JSON.stringify(record), "utf8");
+}
+function jsonBytes(v) {
+  if (v === null) return 4;
+  switch (typeof v) {
+    case "boolean":
+      return v ? 4 : 5;
+    case "number":
+      return Number.isFinite(v) ? String(v).length : 4;
+    case "string":
+      return stringBytes(v);
+    case "object": {
+      if (typeof v.toJSON == "function") return -1;
+      let total = 2;
+      if (Array.isArray(v)) {
+        for (let i = 0; i < v.length; i++) {
+          let n2 = jsonBytes(v[i]);
+          if (n2 < 0) return -1;
+          total += n2 + (i > 0 ? 1 : 0);
+        }
+        return total;
+      }
+      let first = !0;
+      for (let k of Object.keys(v)) {
+        let val = v[k];
+        if (val === void 0 || typeof val == "function" || typeof val == "symbol") return -1;
+        let n2 = jsonBytes(val);
+        if (n2 < 0) return -1;
+        total += stringBytes(k) + 1 + n2 + (first ? 0 : 1), first = !1;
+      }
+      return total;
+    }
+    default:
+      return -1;
+  }
+}
+function stringBytes(s) {
+  let n2 = 2;
+  for (let i = 0; i < s.length; i++) {
+    let c = s.charCodeAt(i);
+    if (c === 34 || c === 92 || c === 8 || c === 12 || c === 10 || c === 13 || c === 9) n2 += 2;
+    else if (c < 32) n2 += 6;
+    else if (c < 128) n2 += 1;
+    else if (c < 2048) n2 += 2;
+    else if (c >= 55296 && c <= 56319) {
+      let d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      d >= 56320 && d <= 57343 ? (n2 += 4, i++) : n2 += 6;
+    } else c >= 56320 && c <= 57343 ? n2 += 6 : n2 += 3;
+  }
+  return n2;
+}
+function usableOrigin(raw) {
+  if (typeof raw != "object" || raw === null || Array.isArray(raw)) return null;
+  let r = raw;
+  return !isDeviceId(r.device_id) || typeof r.local_seq != "number" || !Number.isInteger(r.local_seq) || r.local_seq <= 0 ? null : { origin: r.device_id, seq: r.local_seq };
+}
+var isObj = (v) => typeof v == "object" && v !== null && !Array.isArray(v);
+function depthOf(v, cap) {
+  let max = 0, stack = [[v, 1]];
+  for (; stack.length > 0; ) {
+    let [cur, d] = stack.pop();
+    if (!(typeof cur != "object" || cur === null)) {
+      if (d > max && (max = d), max > cap) return max;
+      for (let c of Array.isArray(cur) ? cur : Object.values(cur)) stack.push([c, d + 1]);
+    }
+  }
+  return max;
+}
+function fieldViolation(rec) {
+  let L2 = LIMITS, over = (field, s, limit) => typeof s == "string" && s.length > limit ? { kind: "field_too_long", field, limit, actual: s.length } : null, v = over("entity_id", rec.entity_id, L2.idField) ?? over("field_path", rec.field_path, L2.fieldPath);
+  if (v !== null) return v;
+  let payload = isObj(rec.payload) ? rec.payload : {}, value = payload.value, path = typeof rec.field_path == "string" ? rec.field_path : "", type = rec.entity_type, eventFields2 = (o) => over("title", o.title, L2.title) ?? over("description", o.description, L2.notes) ?? over("tz_id", o.tz_id, L2.tzId) ?? over("start_wall", o.start_wall, L2.wallString) ?? over("end_wall", o.end_wall, L2.wallString) ?? over("start_date", o.start_date, L2.wallString) ?? over("end_date", o.end_date, L2.wallString);
+  if (type === "event")
+    path === "title" ? v = over("title", value, L2.title) : path === "description" ? v = over("description", value, L2.notes) : isObj(value) && (v = eventFields2(value));
+  else if (type === "calendar")
+    path === "title" ? v = over("calendar_title", value, L2.calendarTitle) : path === "color" && (v = over("color", value, L2.color));
+  else if (type === "series")
+    path === "recurrence_rule" && (v = over("recurrence_rule", value, L2.recurrenceRule));
+  else if (type === "occurrence_override") {
+    let m = /^overrides\.([^.]+)\.([a-z_]+)$/.exec(path);
+    if (m !== null && (v = over("recurrence_id", m[1], L2.idField), v === null)) {
+      let f = m[2];
+      v = f === "title" ? over("title", value, L2.occurrenceTitle) : f === "tz_id" ? over("tz_id", value, L2.tzId) : f === "start_wall" || f === "end_wall" ? over(f, value, L2.wallString) : null;
+    }
+  } else if (type === "reminder") {
+    let m = /^reminders\.(.+)$/.exec(path);
+    m !== null && (v = over("member_id", m[1], L2.idField)), v = v ?? over("member_id", payload.member_id, L2.idField);
+  }
+  return v !== null ? v : null;
+}
+var MEASURE_DEPTH = 64;
+function measuredBytes(record) {
+  return depthOf(record, MEASURE_DEPTH) > MEASURE_DEPTH ? 1 / 0 : recordBytes(record);
+}
+function depthViolation(record) {
+  let cap = LIMITS.nesting + 1, whole = depthOf(record, cap);
+  if (whole <= cap) return null;
+  let payload = isObj(record) ? depthOf(record.payload, LIMITS.nesting) : 0;
+  return payload > LIMITS.nesting ? { kind: "field_too_long", field: "payload", limit: LIMITS.nesting, actual: payload } : { kind: "field_too_long", field: "record", limit: cap, actual: whole };
+}
+function checkRecordLimits(record, opts = {}) {
+  let deep = depthViolation(record);
+  if (deep !== null) return deep;
+  let size = recordBytes(record);
+  if (size > LIMITS.recordBytes) return { kind: "record_too_large", field: "record", limit: LIMITS.recordBytes, actual: size };
+  if (!isObj(record)) return null;
+  if (opts.ids === !1) return fieldViolation(record);
+  if (!isDeviceId(record.device_id)) return { kind: "bad_id", field: "device_id", limit: 66, actual: String(record.device_id).length };
+  let clock = record.causality_clock;
+  if (isObj(clock)) {
+    for (let k of Object.keys(clock)) if (!isDeviceId(k)) return { kind: "bad_id", field: "causality_clock", limit: 66, actual: k.length };
+  }
+  return fieldViolation(record);
+}
+var n = (x) => x.toLocaleString("en-US"), RecordLimitError = class extends Error {
+  constructor(message, violation, entityId, untyped) {
+    super(message);
+    this.violation = violation;
+    this.entityId = entityId;
+    this.untyped = untyped;
+    this.name = "RecordLimitError";
+  }
+  violation;
+  entityId;
+  untyped;
+};
+function limitError(v, entityId, clockEntries) {
+  let generic = "This change is too big to keep and share. Shorten the text and save again.", untypedGeneric = (t) => `Tide could not finish this: a change to "${t}" is too big to keep and share. Shorten the text first, then try again.`;
+  if (clockEntries !== null) {
+    let m = `Tide cannot save changes right now: this device's list of other devices has grown to an unusual size (${n(clockEntries)} entries; a normal group has fewer than 20). This points to a damaged or hostile paired device. Nothing was saved. Your calendar stays readable.`;
+    return new RecordLimitError(m, v, entityId, () => m);
+  }
+  if (v.kind === "record_too_large") return new RecordLimitError(generic, v, entityId, untypedGeneric);
+  let untyped = (word) => (t) => `Tide could not finish this: the ${word} of "${t}" is longer than the limit (${n(v.actual)} characters, the most is ${n(v.limit)}). Shorten the ${word} first, then try again.`;
+  return v.field === "title" ? new RecordLimitError(`The title is too long: ${n(v.actual)} characters, the most is ${n(v.limit)}.`, v, entityId, untyped("title")) : v.field === "calendar_title" ? new RecordLimitError(`The calendar name is too long: ${n(v.actual)} characters, the most is ${n(v.limit)}.`, v, entityId, untyped("name")) : v.field === "description" ? new RecordLimitError(
+    `The notes are too long: ${n(v.actual)} characters, the most Tide can keep and share is ${n(v.limit)}. Shorten them and save again. Nothing was saved.`,
+    v,
+    entityId,
+    untyped("notes")
+  ) : v.field === "recurrence_rule" ? new RecordLimitError("The repeat pattern is too long to keep and share.", v, entityId, untyped("repeat pattern")) : new RecordLimitError(generic, v, entityId, untypedGeneric);
+}
+
 // src/sync/change_record.ts
 function changeId(deviceId, localSeq) {
   return `${deviceId}:${localSeq}`;
@@ -2054,6 +2280,8 @@ function validateChangeRecord(r) {
   if (typeof r != "object" || r === null)
     throw new ChangeRecordError("missing_field", "record is not an object");
   let rec = r;
+  if (rec.tide_stub === "too_large")
+    throw typeof rec.size != "number" || !Number.isInteger(rec.size) || rec.size < 0 ? new ChangeRecordError("missing_field", "stub size must be a non-negative integer") : rec.device_id !== void 0 && !isDeviceId(rec.device_id) ? new ChangeRecordError("bad_id", "bad_id: stub device_id has the wrong format") : rec.local_seq !== void 0 && (typeof rec.local_seq != "number" || !Number.isInteger(rec.local_seq) || rec.local_seq <= 0) ? new ChangeRecordError("bad_seq", "stub local_seq must be a positive integer") : rec.change_id !== void 0 && (typeof rec.device_id != "string" || rec.change_id !== changeId(rec.device_id, rec.local_seq)) ? new ChangeRecordError("id_mismatch", "stub change_id does not match its device and number") : new ChangeRecordError("record_too_large", `record_too_large: ${rec.size} bytes`);
   for (let key2 of [
     "change_id",
     "device_id",
@@ -2091,11 +2319,26 @@ function validateChangeRecord(r) {
   let expected = changeId(rec.device_id, rec.local_seq);
   if (rec.change_id !== expected)
     throw new ChangeRecordError("id_mismatch", `change_id ${rec.change_id} != ${expected}`);
+  let violation = checkRecordLimits(rec);
+  if (violation !== null)
+    throw new ChangeRecordError(
+      violation.kind,
+      `${violation.kind}: ${violation.field} ${violation.actual} (limit ${violation.limit})`
+    );
   return Object.freeze({ ...rec });
 }
 
 // src/persistence/conflict_state.ts
 import { randomUUID } from "node:crypto";
+
+// src/persistence/prepared.ts
+var prepared = /* @__PURE__ */ new WeakMap();
+function prep(db, sql) {
+  let m = prepared.get(db);
+  m === void 0 && prepared.set(db, m = /* @__PURE__ */ new Map());
+  let st = m.get(sql);
+  return st === void 0 && m.set(sql, st = db.prepare(sql)), st;
+}
 
 // src/persistence/separation.ts
 import { createHash } from "node:crypto";
@@ -2103,8 +2346,8 @@ function sepIdFor(seriesId, rid) {
   return "evt-sep-" + createHash("sha256").update(`tide-sep-v1|${seriesId}|${rid}`).digest("hex").slice(0, 32);
 }
 var memberIdFor = (sepId, baseMember) => "rem-sep-" + createHash("sha256").update(`${sepId}|${baseMember}`).digest("hex").slice(0, 32), byId = (a, b) => a.change_id < b.change_id ? -1 : a.change_id > b.change_id ? 1 : 0, maximal = (xs) => xs.filter((x) => !xs.some((y) => covers(y, x))).sort(byId);
-function pad3(n, w = 2) {
-  return String(n).padStart(w, "0");
+function pad3(n2, w = 2) {
+  return String(n2).padStart(w, "0");
 }
 function wallStr(ms) {
   let d = new Date(ms);
@@ -2126,15 +2369,25 @@ function separatedDates(h2, sid) {
   memo === void 0 && planMemo.set(h2, memo = /* @__PURE__ */ new Map());
   let hit = memo.get(sid);
   if (hit !== void 0) return hit;
-  let out = compute(h2, sid);
-  return memo.set(sid, out), out;
+  let chain = [];
+  for (let s = sid; s !== void 0 && !memo.has(s); s = parentSeries(h2, s))
+    memo.set(s, []), chain.push(s);
+  for (let s of chain.reverse()) memo.set(s, compute(h2, s));
+  return memo.get(sid);
+}
+function parentSeries(h2, sid) {
+  let c = creatingChange(h2, sid, !0), base = c === null ? "" : c.payload.base_event_id;
+  return base.startsWith("evt-sep-") ? h2.sepIndex(sepIdFor).get(base)?.seriesId : void 0;
 }
 function compute(h2, sid) {
-  let creating = creatingChange(h2, sid);
+  if (!h2.changes(sid).some((c) => c.entity_type === "occurrence_override" && c.operation === "set")) return [];
+  let creating = creatingChange(h2, sid, !0);
   if (creating === null) return [];
-  let baseId = creating.payload.base_event_id, sc = h2.changes(sid), ovs = sc.filter((c) => c.entity_type === "occurrence_override" && c.operation === "set");
+  let baseId = creating.payload.base_event_id;
+  if (baseId.startsWith("evt-sep-") && sepInfoOf(h2, baseId) === null) return [];
+  let sc = h2.validChanges(sid), ovs = sc.filter((c) => c.entity_type === "occurrence_override" && c.operation === "set");
   if (ovs.length === 0) return [];
-  let ruleChanges = sc.filter((c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && c.operation === "set" && ruleOf(c) !== null), startChanges = h2.changes(baseId).filter((c) => c.entity_type === "event" && c.operation === "set" && (c.field_path === "schedule" || c.field_path === "event") && startOf(c) !== null);
+  let ruleChanges = sc.filter((c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && c.operation === "set" && ruleOf(c) !== null), startChanges = h2.validChanges(baseId).filter((c) => c.entity_type === "event" && c.operation === "set" && (c.field_path === "schedule" || c.field_path === "event") && startOf(c) !== null);
   if (ruleChanges.length === 0 || startChanges.length === 0) return [];
   let RS = [...ruleChanges, ...startChanges], expMemo = /* @__PURE__ */ new Map(), expansion = (rule, startMs) => {
     let key2 = `${rule}|${startMs}`, s = expMemo.get(key2);
@@ -2146,10 +2399,17 @@ function compute(h2, sid) {
   }, expOf = /* @__PURE__ */ new Map(), expansionAt = (R) => {
     let e = expOf.get(R.change_id);
     if (e === void 0) {
-      let isRule = R.entity_type === "series", pastRules = isRule ? [R] : maximal(ruleChanges.filter((y) => covers(R, y))), pastStarts = isRule ? maximal(startChanges.filter((y) => covers(R, y))) : [R], rule = ruleOf(pastRules[0] ?? ruleChanges[0]), start = startOf(pastStarts[0] ?? [...startChanges].sort(byId)[0]);
-      e = expansion(rule, start), expOf.set(R.change_id, e);
+      let isRule = R.entity_type === "series", pastRules = isRule ? [R] : maximal(ruleChanges.filter((y) => covers(R, y))), pastStarts = isRule ? maximal(startChanges.filter((y) => covers(R, y))) : [R];
+      e = pastRules[0] === void 0 || pastStarts[0] === void 0 ? null : expansion(ruleOf(pastRules[0]), startOf(pastStarts[0])), expOf.set(R.change_id, e);
     }
     return e;
+  }, wholeOf = /* @__PURE__ */ new Map(), holdsWhole = (R) => {
+    let w = wholeOf.get(R.change_id);
+    return w === void 0 && (w = baseId.startsWith("evt-sep-") || h2.validChanges(baseId).some((y) => y.entity_type === "event" && y.field_path === "event" && y.operation === "set" && (y.change_id === R.change_id || covers(R, y))), wholeOf.set(R.change_id, w)), w;
+  }, ruleSeenBy = (R, o) => {
+    if (R.entity_type === "series" || !holdsWhole(R)) return null;
+    let r = maximal(ruleChanges.filter((y) => covers(o, y)))[0];
+    return r === void 0 ? null : expansion(ruleOf(r), startOf(R));
   }, rids = /* @__PURE__ */ new Set();
   for (let o of ovs) {
     let m = /^overrides\.([^.]+)\./.exec(o.field_path);
@@ -2157,7 +2417,13 @@ function compute(h2, sid) {
   }
   let out = [];
   for (let rid of [...rids].sort()) {
-    let mine = ovs.filter((o) => o.field_path.startsWith(`overrides.${rid}.`)), ex = RS.filter((R) => !expansionAt(R).has(rid) && mine.some((o) => !covers(o, R))).sort(byId);
+    let mine = ovs.filter((o) => o.field_path.startsWith(`overrides.${rid}.`)), ex = RS.filter(
+      (R) => mine.some((o) => {
+        if (covers(o, R)) return !1;
+        let e = expansionAt(R) ?? ruleSeenBy(R, o);
+        return e !== null && !e.has(rid);
+      })
+    ).sort(byId);
     if (ex.length === 0) continue;
     let perField = /* @__PURE__ */ new Map();
     for (let o of mine) {
@@ -2181,7 +2447,7 @@ function baseAt(h2, info) {
   if (hit !== void 0) return hit;
   let pick = (field) => {
     let cs = candidatesOf(h2, info.baseId, field).filter(
-      (x) => !x.entityRemove && (x.c.change_id === info.anchor.change_id || covers(info.anchor, x.c))
+      (x) => !x.entityRemove && h2.valid(x.c) && (x.c.change_id === info.anchor.change_id || covers(info.anchor, x.c))
     );
     return cs.filter((x) => !cs.some((y) => y !== x && covers(y.c, x.c))).sort((a, b2) => byId(a.c, b2.c))[0];
   }, sched = pick("schedule")?.value, b = {
@@ -2221,7 +2487,7 @@ function sepDefaults(h2, info) {
   let b = baseAt(h2, info), fields = /* @__PURE__ */ new Map();
   fields.set("title", mkDefault(info.anchor, b.title)), fields.set("description", mkDefault(info.anchor, b.description)), fields.set("schedule", mkDefault(info.anchor, scheduleFrom(info, b, void 0, void 0)));
   let members = /* @__PURE__ */ new Map(), perMember = /* @__PURE__ */ new Map();
-  for (let c of h2.changes(info.baseId))
+  for (let c of h2.validChanges(info.baseId))
     c.entity_type !== "reminder" || !c.field_path.startsWith("reminders.") || (c.change_id === info.anchor.change_id || covers(info.anchor, c)) && perMember.set(c.field_path, [...perMember.get(c.field_path) ?? [], c]);
   for (let [field, cs] of perMember) {
     let top = maximal(cs)[0];
@@ -2233,7 +2499,7 @@ function sepDefaults(h2, info) {
   return defaultsMemo.set(info.anchor, d), d;
 }
 function sepCandidates(h2, info, field) {
-  let b = baseAt(h2, info), sc = h2.changes(info.seriesId), prefix = `overrides.${info.rid}.`, mine = sc.filter((o) => o.entity_type === "occurrence_override" && o.operation === "set" && o.field_path.startsWith(prefix)), out = [];
+  let b = baseAt(h2, info), sc = h2.validChanges(info.seriesId), prefix = `overrides.${info.rid}.`, mine = sc.filter((o) => o.entity_type === "occurrence_override" && o.operation === "set" && o.field_path.startsWith(prefix)), out = [];
   if (field === "title")
     for (let o of mine) {
       let v = o.payload.value;
@@ -2273,11 +2539,7 @@ function forceOverrideRow(cx, info) {
 }
 function reconcileSeparation(cx, _sid, list) {
   for (let info of list)
-    if (cx.mutate !== void 0 && forceOverrideRow(cx, info), info.appointment) {
-      reconcileEvent(cx, info.sepId);
-      let own = seriesOfBase(cx.db, info.sepId);
-      own !== null && reconcileSeries(cx, own);
-    }
+    cx.mutate !== void 0 && forceOverrideRow(cx, info), info.appointment && reconcileEventGroup(cx, info.sepId);
 }
 
 // src/persistence/conflict_state.ts
@@ -2288,16 +2550,40 @@ function registerSelfDevice(db, deviceId) {
 function selfDeviceOf(db) {
   return selfByDb.get(db) ?? "";
 }
-var Hist = class {
+var sepIndexByDb = /* @__PURE__ */ new WeakMap(), Hist = class {
   constructor(db) {
     this.db = db;
   }
   db;
   byEntity = /* @__PURE__ */ new Map();
   sepIndexCache = null;
+  validMemo = /* @__PURE__ */ new Map();
+  fitsMemo = /* @__PURE__ */ new Map();
+  /** DC-12 R1: the stored change would pass today's receive validation (structure, then DC-01 3.5 limits). */
+  valid(c) {
+    let v = this.validMemo.get(c.change_id);
+    if (v === void 0) {
+      try {
+        validateChangeRecord(c), v = !0;
+      } catch {
+        v = !1;
+      }
+      this.validMemo.set(c.change_id, v);
+    }
+    return v;
+  }
+  /** DC-01 3.5 f: the stored change passes the size and field limits (the repair test; an id-format breach cannot be repaired by a new record). */
+  fits(c) {
+    let v = this.fitsMemo.get(c.change_id);
+    return v === void 0 && this.fitsMemo.set(c.change_id, v = checkRecordLimits(c, { ids: !1 }) === null), v;
+  }
+  validChanges(entityId) {
+    return this.changes(entityId).filter((c) => this.valid(c));
+  }
   changes(entityId) {
     let v = this.byEntity.get(entityId);
-    return v === void 0 && (v = this.db.prepare(
+    return v === void 0 && (v = prep(
+      this.db,
       `SELECT change_id, device_id, local_seq, entity_id, entity_type, field_path, operation, payload,
                   hlc_timestamp, causality_clock, schema_version FROM changes WHERE entity_id = ? ORDER BY rowid`
     ).all(entityId).map(parseRow), this.byEntity.set(entityId, v)), v;
@@ -2305,12 +2591,18 @@ var Hist = class {
   /** separate-appointment id -> (series, recurrence id), from the stored date changes. */
   sepIndex(hash) {
     if (this.sepIndexCache === null) {
-      let m = /* @__PURE__ */ new Map(), rows = this.db.prepare("SELECT DISTINCT entity_id, field_path FROM changes WHERE entity_type = 'occurrence_override'").all();
+      let kept = sepIndexByDb.get(this.db);
+      kept !== void 0 && prep(this.db, "SELECT change_id || '|' || hlc_timestamp AS c FROM changes WHERE rowid = ?").get(kept.rowid)?.c !== kept.changeId && (kept = void 0);
+      let m = kept?.map ?? /* @__PURE__ */ new Map(), rows = prep(
+        this.db,
+        "SELECT DISTINCT entity_id, field_path FROM changes NOT INDEXED WHERE rowid > ? AND entity_type = 'occurrence_override'"
+      ).all(kept?.rowid ?? 0);
       for (let r of rows) {
         let mm = /^overrides\.([^.]+)\./.exec(r.field_path);
         mm && m.set(hash(r.entity_id, mm[1]), { seriesId: r.entity_id, rid: mm[1] });
       }
-      this.sepIndexCache = m;
+      let last = prep(this.db, "SELECT rowid AS r, change_id || '|' || hlc_timestamp AS c FROM changes ORDER BY rowid DESC LIMIT 1 OFFSET 1").get();
+      last !== void 0 && sepIndexByDb.set(this.db, { rowid: last.r, changeId: last.c, map: m }), this.sepIndexCache = m;
     }
     return this.sepIndexCache;
   }
@@ -2410,7 +2702,10 @@ function stateOf(h2, id, field) {
   return { id, field, etype, cands, M: M2, open };
 }
 function refreshRecord(db, st, closedBy) {
-  let existing = db.prepare("SELECT conflict_id FROM conflicts WHERE entity_id = ? AND field_path = ? AND status = 'unresolved'").get(st.id, st.field);
+  let existing = prep(
+    db,
+    "SELECT conflict_id FROM conflicts WHERE entity_id = ? AND field_path = ? AND status = 'unresolved'"
+  ).get(st.id, st.field);
   if (!st.open) {
     existing !== void 0 && db.prepare(
       "UPDATE conflicts SET status = 'obsolete', resolved_value = ?, resolved_at_hlc = ? WHERE conflict_id = ?"
@@ -2453,24 +2748,30 @@ function write(cx, rec) {
 function rowKey(db, st) {
   let { id, field, etype } = st;
   if (etype === "calendar") {
-    let r = db.prepare("SELECT title, color FROM calendars WHERE calendar_id = ?").get(id);
+    let r = prep(db, "SELECT title, color FROM calendars WHERE calendar_id = ?").get(id);
     return r ? cj(field === "color" ? r.color : r.title) : null;
   }
   if (field === "title" || field === "description" || field === "schedule") {
-    let r = db.prepare("SELECT title, description, all_day, utc_start_ms, utc_end_ms FROM events WHERE event_id = ?").get(id);
+    let r = prep(
+      db,
+      "SELECT title, description, all_day, utc_start_ms, utc_end_ms FROM events WHERE event_id = ?"
+    ).get(id);
     return r ? cj(field === "title" ? r.title : field === "description" ? r.description : { startMs: r.utc_start_ms, endMs: r.utc_end_ms, allDay: r.all_day === 1 }) : null;
   }
   if (field.startsWith("reminders.")) {
-    let r = db.prepare("SELECT entity_id, minutes_before, enabled, at_time FROM reminders WHERE member_id = ?").get(field.slice(10));
+    let r = prep(
+      db,
+      "SELECT entity_id, minutes_before, enabled, at_time FROM reminders WHERE member_id = ?"
+    ).get(field.slice(10));
     return !r || r.entity_id !== id ? null : cj({ minutes_before: r.minutes_before, enabled: r.enabled !== 0, at_time: r.at_time ?? null });
   }
   if (field === "recurrence_rule") {
-    let r = db.prepare("SELECT recurrence_rule FROM series WHERE series_id = ?").get(id);
+    let r = prep(db, "SELECT recurrence_rule FROM series WHERE series_id = ?").get(id);
     return r ? cj(r.recurrence_rule) : null;
   }
   let m = /^overrides\.([^.]+)\.([a-z_]+)$/.exec(field);
   if (m) {
-    let r = db.prepare("SELECT * FROM occurrence_overrides WHERE series_id = ? AND recurrence_id = ?").get(id, m[1]);
+    let r = prep(db, "SELECT * FROM occurrence_overrides WHERE series_id = ? AND recurrence_id = ?").get(id, m[1]);
     if (!r) return null;
     let col = r[m[2]];
     return m[2] === "cancelled" ? cj(col === 1) : col == null ? null : cj(col);
@@ -2513,17 +2814,42 @@ function ensureFieldRow(cx, st, o) {
   }
   cur !== t.key && write(cx, synth(st, t));
 }
-var rowExists = (db, table, col, id) => db.prepare(`SELECT 1 FROM ${table} WHERE ${col} = ?`).get(id) !== void 0, noSeries = /* @__PURE__ */ new WeakMap();
+var rowExists = (db, table, col, id) => prep(db, `SELECT 1 FROM ${table} WHERE ${col} = ?`).get(id) !== void 0, noSeries = /* @__PURE__ */ new WeakMap();
 function seriesOfBase(db, eventId) {
   let neg = noSeries.get(db);
   if (neg === void 0 && noSeries.set(db, neg = /* @__PURE__ */ new Set()), neg.has(eventId)) return null;
-  let row = db.prepare("SELECT series_id FROM series WHERE base_event_id = ?").get(eventId);
+  let row = prep(db, "SELECT series_id FROM series WHERE base_event_id = ?").get(eventId);
   if (row !== void 0) return row.series_id;
-  let r = db.prepare("SELECT entity_id FROM changes WHERE entity_type = 'series' AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') = ? LIMIT 1").get(eventId);
+  let r = prep(
+    db,
+    "SELECT entity_id FROM changes WHERE entity_type = 'series' AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') = ? LIMIT 1"
+  ).get(eventId);
   return r === void 0 && neg.add(eventId), r?.entity_id ?? null;
 }
-function creatingChange(h2, seriesId) {
-  return h2.changes(seriesId).find((c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && typeof c.payload.base_event_id == "string") ?? null;
+function creatingChange(h2, seriesId, validOnly = !1) {
+  return h2.changes(seriesId).find((c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && typeof c.payload.base_event_id == "string" && (!validOnly || h2.valid(c))) ?? null;
+}
+function repairPendingIn(h2, id, isTarget, isCover) {
+  let all = h2.changes(id), bad = all.filter((c) => c.operation === "set" && isTarget(c) && !h2.fits(c));
+  if (bad.length === 0) return !1;
+  let covering = all.filter((c) => isCover(c) && h2.fits(c));
+  return bad.some((b) => !covering.some((s) => covers(s, b)));
+}
+function eventRepairPending(h2, eventId) {
+  return repairPendingIn(
+    h2,
+    eventId,
+    (c) => c.entity_type === "event" && ["title", "description", "schedule", "event"].includes(c.field_path),
+    (c) => c.entity_type === "event" && c.field_path === "event" && c.operation === "set"
+  );
+}
+function ruleRepairPending(h2, sid) {
+  return repairPendingIn(
+    h2,
+    sid,
+    (c) => c.entity_type === "series" && c.field_path === "recurrence_rule",
+    (c) => c.entity_type === "series" && c.field_path === "recurrence_rule" && c.operation === "set" && typeof c.payload.base_event_id == "string"
+  );
 }
 function eventFieldList(h2, id, sep) {
   let set = /* @__PURE__ */ new Set(), hasSet = !1;
@@ -2555,13 +2881,37 @@ function liveRemoves(cx, id, sep) {
 function sepUncancelled(cx, sep, cancel) {
   return cx.h.changes(sep.seriesId).some((o) => o.field_path === `overrides.${sep.rid}.cancelled` && o.payload.value === !1 && covers(o, cancel));
 }
-function reconcileEvent(cx, id) {
+function dropSeparateRows(db, id) {
+  for (let r of db.prepare("SELECT series_id FROM series WHERE base_event_id = ?").all(id)) {
+    for (let f of db.prepare("SELECT DISTINCT field_path FROM changes WHERE entity_id = ? AND entity_type = 'occurrence_override'").all(r.series_id)) {
+      let rid = /^overrides\.([^.]+)\./.exec(f.field_path)?.[1], child = rid === void 0 ? null : sepIdFor(r.series_id, rid);
+      child !== null && rowExists(db, "events", "event_id", child) && dropSeparateRows(db, child);
+    }
+    db.prepare("DELETE FROM occurrence_overrides WHERE series_id = ?").run(r.series_id), db.prepare("DELETE FROM series WHERE series_id = ?").run(r.series_id);
+  }
+  db.prepare("DELETE FROM reminders WHERE entity_id = ?").run(id), db.prepare("DELETE FROM events WHERE event_id = ?").run(id);
+}
+function resetOverrideRow(db, sid, rid) {
+  db.prepare(
+    "UPDATE occurrence_overrides SET cancelled = 0, title = NULL, start_wall = NULL, end_wall = NULL, tz_id = NULL, utc_start_ms = NULL, utc_end_ms = NULL WHERE series_id = ? AND recurrence_id = ?"
+  ).run(sid, rid);
+}
+function reconcileEvent(cx, id, viaSeries = !1) {
   let { db, h: h2 } = cx, sep = sepInfoOf(h2, id), fields = eventFieldList(h2, id, sep), states = /* @__PURE__ */ new Map();
   for (let f of fields) {
     let st = stateOf(h2, id, f);
     states.set(f, st), refreshRecord(db, st);
   }
   if (cx.mutate === void 0) return;
+  if (sep === null && id.startsWith("evt-sep-")) {
+    if (rowExists(db, "events", "event_id", id)) {
+      dropSeparateRows(db, id);
+      let e = h2.sepIndex(sepIdFor).get(id);
+      e !== void 0 && !separatedDates(h2, e.seriesId).some((s) => s.rid === e.rid) && (resetOverrideRow(db, e.seriesId, e.rid), viaSeries || reconcileSeries(cx, e.seriesId));
+    } else
+      for (let st of states.values()) ensureFieldRow(cx, st, { restoring: !1, entityExists: !0, self: cx.self, onlyIncoming: !0 });
+    return;
+  }
   let live = liveRemoves(cx, id, sep), heldBy = (r) => {
     for (let st of states.values()) if (st.open && st.M.some((m) => m.c.change_id === r.change_id)) return !0;
     if (sep === null) return ruleConcurrent(cx, id, r);
@@ -2623,6 +2973,18 @@ function reconcileSeries(cx, sid) {
   refreshRecord(db, ruleSt);
   for (let st of ovStates) refreshRecord(db, st);
   if (cx.mutate !== void 0) {
+    let listed = new Set(sepList.filter((s) => s.appointment).map((s) => s.rid));
+    for (let f of ovFields) {
+      let rid = /^overrides\.([^.]+)\./.exec(f)?.[1];
+      rid !== void 0 && !listed.has(rid) && rowExists(db, "events", "event_id", sepIdFor(sid, rid)) && reconcileEvent(cx, sepIdFor(sid, rid), !0);
+    }
+    for (let f of ovFields) {
+      let rid = /^overrides\.([^.]+)\./.exec(f)?.[1];
+      rid === void 0 || sepRids.has(rid) || ovFields.has(`overrides.${rid}.cancelled`) || !f.startsWith(`overrides.${rid}.`) || f.endsWith(".cancelled") || prep(
+        db,
+        "SELECT 1 FROM occurrence_overrides WHERE series_id = ? AND recurrence_id = ? AND cancelled = 1 AND title IS NULL AND start_wall IS NULL AND end_wall IS NULL AND tz_id IS NULL AND utc_start_ms IS NULL AND utc_end_ms IS NULL"
+      ).get(sid, rid) !== void 0 && resetOverrideRow(db, sid, rid);
+    }
     let live = all.filter((r) => r.field_path === "*" && r.operation === "remove" && !all.some((y) => covers(y, r))), baseKept = creating !== null && rowExists(db, "events", "event_id", creating.payload.base_event_id), removed = live.filter(
       (r) => r.device_id === cx.self || !(ruleSt.open && ruleSt.M.some((m) => m.c.change_id === r.change_id) || baseKept)
     ), exists = rowExists(db, "series", "series_id", sid), restoring = !1;
@@ -2780,6 +3142,129 @@ function planRestore(h2, eventId, ov) {
   return plan;
 }
 
+// src/persistence/storage_bounds.ts
+var GLOBAL_ORIGIN = "*global", ALL = "*all";
+function markOf(db, origin) {
+  return prep(db, "SELECT kind, trip_seq FROM producer_refusals WHERE origin = ?").get(origin);
+}
+function counterOf(db, origin) {
+  return prep(db, "SELECT bytes FROM producer_bytes WHERE origin = ?").get(origin)?.bytes ?? 0;
+}
+function foreignTotal(db, self2) {
+  return counterOf(db, ALL) - counterOf(db, self2);
+}
+function setBudgetMark(db, origin) {
+  db.prepare("INSERT OR IGNORE INTO producer_refusals (origin, kind, since_ms, refused, trip_seq) VALUES (?, 'budget', ?, 0, NULL)").run(origin, Date.now());
+}
+function countRefused(db, origin, n2) {
+  n2 > 0 && db.prepare("UPDATE producer_refusals SET refused = refused + ? WHERE origin = ?").run(n2, origin);
+}
+function refusedByMark(db, origin, seq) {
+  let m = markOf(db, origin);
+  return m !== void 0 && (m.kind === "budget" || m.trip_seq !== null && seq > m.trip_seq) ? !0 : markOf(db, GLOBAL_ORIGIN) !== void 0;
+}
+function isExcludedFromPull(db, origin) {
+  let m = markOf(db, origin);
+  return m !== void 0 ? m.kind === "haywire" ? "runaway" : "storage_limit" : markOf(db, GLOBAL_ORIGIN) !== void 0 ? "storage_limit" : void 0;
+}
+function clearBudgetMarks(db, self2) {
+  let marks = db.prepare("SELECT origin FROM producer_refusals WHERE kind = 'budget'").all();
+  for (let { origin } of marks) {
+    let used = origin === GLOBAL_ORIGIN ? foreignTotal(db, self2) : counterOf(db, origin), limit = origin === GLOBAL_ORIGIN ? LIMITS.globalBytes : LIMITS.originBytes;
+    used <= 0.9 * limit && db.prepare("DELETE FROM producer_refusals WHERE origin = ?").run(origin);
+  }
+}
+function hlcNear(db, origin, n2) {
+  let lo = Math.max(1, n2 - 16);
+  if (n2 < lo) return;
+  let found = /* @__PURE__ */ new Map();
+  for (let r of prep(db, "SELECT local_seq AS s, hlc_timestamp AS h FROM changes WHERE device_id = ? AND local_seq BETWEEN ? AND ?").all(origin, lo, n2))
+    found.set(r.s, r.h);
+  for (let r of db.prepare(
+    `SELECT origin_seq AS s, json_extract(raw_record, '$.hlc_timestamp') AS h FROM quarantine
+       WHERE origin_device_id = ? AND origin_seq BETWEEN ? AND ?
+         AND json_valid(raw_record) AND json_type(raw_record, '$.hlc_timestamp') IN ('integer', 'real')`
+  ).all(origin, lo, n2))
+    found.has(r.s) || found.set(r.s, r.h);
+  for (let k = n2; k >= lo; k--) {
+    let h2 = found.get(k);
+    if (h2 !== void 0) return h2;
+  }
+}
+var skippedLogged = 0;
+function evaluateRunaway(db, origin, seq, hlc, self2) {
+  let C2 = LIMITS.haywireCount;
+  if (origin === self2 || seq <= C2) return null;
+  let existing = markOf(db, origin);
+  if (existing?.kind === "haywire" && existing.trip_seq !== null && existing.trip_seq <= seq) return null;
+  let h2 = hlc ?? hlcNear(db, origin, seq), h0 = hlcNear(db, origin, seq - C2);
+  if (h2 === void 0 || h0 === void 0) return null;
+  let d = h2 - h0;
+  return d < 0 ? (skippedLogged++, (skippedLogged <= 5 || skippedLogged % 1e3 === 0) && console.error(`[tide] runaway check skipped: clock went backwards (origin ${origin.slice(2, 10)}, ${skippedLogged} so far)`), null) : d >= LIMITS.haywireWindowMs ? null : (db.prepare(
+    `INSERT INTO producer_refusals (origin, kind, since_ms, refused, trip_seq) VALUES (?, 'haywire', ?, 0, ?)
+     ON CONFLICT(origin) DO UPDATE SET
+       trip_seq = CASE WHEN kind = 'haywire' AND trip_seq IS NOT NULL THEN MIN(trip_seq, excluded.trip_seq) ELSE excluded.trip_seq END,
+       kind = 'haywire'`
+  ).run(origin, Date.now(), seq), db.prepare("DELETE FROM pending_changes WHERE device_id = ? AND local_seq > ?").run(origin, seq), console.error(`[tide] runaway: origin ${origin.slice(2, 10)} produced more than ${C2} changes within its window; nothing above number ${seq} is accepted`), seq);
+}
+function auditRunaway(db, self2) {
+  let C2 = LIMITS.haywireCount, origins = db.prepare("SELECT device_id AS d FROM changes GROUP BY device_id HAVING COUNT(*) > ?").all(C2);
+  for (let { d } of origins) {
+    if (d === self2) continue;
+    let hl = /* @__PURE__ */ new Map();
+    for (let r of db.prepare("SELECT local_seq AS s, hlc_timestamp AS h FROM changes WHERE device_id = ? ORDER BY local_seq").iterate(d)) hl.set(r.s, r.h);
+    let near = (n2) => {
+      for (let k = n2; k >= Math.max(1, n2 - 16); k--) {
+        let v = hl.get(k);
+        if (v !== void 0) return v;
+      }
+    }, trip = null, backward = 0;
+    for (let [s, h2] of hl) {
+      if (s <= C2) continue;
+      let h0 = near(s - C2);
+      if (h0 === void 0) continue;
+      let span = h2 - h0;
+      span < 0 ? backward++ : span < LIMITS.haywireWindowMs && trip === null && (trip = s);
+    }
+    let short = d.slice(2, 10);
+    console.error(trip === null ? `[tide] audit: runaway would not trip (origin ${short})` : `[tide] audit: runaway would trip at number ${trip} (origin ${short})`), backward > 0 && console.error(`[tide] audit: backward clock spans ${backward} (origin ${short})`);
+  }
+}
+var CLOCK_KEYS_WARNING = 500;
+function runStartupAudit(db, self2) {
+  try {
+    let over = 0, L2 = LIMITS, v = (path) => `length(json_extract(payload, '${path}'))`, candidates = db.prepare(
+      `SELECT * FROM changes WHERE length(payload) + length(causality_clock) > @rec
+           OR length(entity_id) > @id OR length(field_path) > @fp
+           OR ${v("$.value.title")} > @title OR ${v("$.value.description")} > @notes
+           OR ${v("$.value.tz_id")} > @tz OR ${v("$.value.start_wall")} > @wall OR ${v("$.value.end_wall")} > @wall
+           OR ${v("$.value.start_date")} > @wall OR ${v("$.value.end_date")} > @wall
+           OR (entity_type = 'event' AND field_path IN ('title', 'description') AND ${v("$.value")} > @title)
+           OR (entity_type = 'calendar' AND (${v("$.value")} > @cal))
+           OR (entity_type = 'series' AND ${v("$.value")} > @rule)
+           OR (entity_type = 'occurrence_override' AND ${v("$.value")} > @wall)`
+    ).iterate({ rec: L2.recordBytes - 1e3, id: L2.idField, fp: L2.fieldPath, title: Math.min(L2.title, L2.occurrenceTitle), notes: L2.notes, tz: L2.tzId, wall: L2.wallString, cal: Math.min(L2.calendarTitle, L2.color), rule: L2.recurrenceRule });
+    for (let r of candidates)
+      try {
+        let rec = { ...r, payload: JSON.parse(r.payload), causality_clock: JSON.parse(r.causality_clock) };
+        checkRecordLimits(rec, { ids: !1 }) !== null && over++;
+      } catch {
+        over++;
+      }
+    let badIds = db.prepare("SELECT DISTINCT device_id AS d FROM changes").all().filter((x) => !isDeviceId(x.d)).length;
+    console.error(`[tide] audit: ${over} stored records over a limit, ${badIds} origins without the standard id format`);
+    let keys = db.prepare("SELECT COUNT(*) AS n FROM device_clock").get().n;
+    keys > CLOCK_KEYS_WARNING && console.error(
+      `[tide] WARNING: this device's list of other devices holds ${keys} entries; a normal group has fewer than 20; saving will fail near 1,100; see TD-134`
+    );
+    for (let m of db.prepare("SELECT origin, kind, trip_seq FROM producer_refusals").all())
+      console.error(`[tide] audit: ${m.kind} mark on ${m.origin === GLOBAL_ORIGIN ? "all other devices" : `origin ${m.origin.slice(2, 10)}`}${m.trip_seq !== null ? ` at number ${m.trip_seq}` : ""}`);
+    auditRunaway(db, self2);
+  } catch (err2) {
+    console.error("[tide] audit failed:", err2 instanceof Error ? err2.message : String(err2));
+  }
+}
+
 // src/sync/knowledge_state.ts
 function emptyKnowledge() {
   return { appliedUpto: {}, pending: /* @__PURE__ */ new Map() };
@@ -2795,6 +3280,10 @@ function nextExpected(k, deviceId) {
   for (; skipped.has(s); ) s += 1;
   return s;
 }
+function isDuplicate(k, deviceId, localSeq) {
+  return localSeq <= appliedThrough(k, deviceId) || skippedOf(k, deviceId).has(localSeq) || // TD-001
+  k.pending.get(deviceId)?.has(localSeq) === !0;
+}
 function classifyArrival(k, deviceId, localSeq) {
   let through = appliedThrough(k, deviceId);
   return skippedOf(k, deviceId).has(localSeq) || localSeq <= through ? "duplicate" : localSeq === nextExpected(k, deviceId) ? "apply" : k.pending.get(deviceId)?.has(localSeq) === !0 ? "duplicate" : "buffer";
@@ -2805,8 +3294,12 @@ function advanceApplied(k, deviceId, localSeq) {
   let next = localSeq, skipped = skippedOf(k, deviceId);
   drained.push({ device_id: deviceId, local_seq: localSeq });
   let pend = k.pending.get(deviceId);
-  for (; pend?.has(next + 1) && !skipped.has(next + 1); )
-    next += 1, pend.delete(next), drained.push({ device_id: deviceId, local_seq: next });
+  for (pend?.delete(localSeq); ; ) {
+    let n2 = next + 1;
+    for (; skipped.has(n2); ) n2 += 1;
+    if (!pend?.has(n2)) break;
+    next = n2, pend.delete(next), drained.push({ device_id: deviceId, local_seq: next });
+  }
   if (pend && pend.size === 0 && k.pending.delete(deviceId), k.appliedUpto[deviceId] = next, k.skipped?.has(deviceId)) {
     let set = k.skipped.get(deviceId);
     for (let s of [...set])
@@ -2821,9 +3314,9 @@ function neededRanges(k, advertised, selfDeviceId) {
     if (selfDeviceId !== void 0 && d === selfDeviceId) continue;
     let have = appliedThrough(k, d);
     if (advSeq <= have) continue;
-    let havePending = k.pending.get(d) ?? /* @__PURE__ */ new Set(), haveSkipped = skippedOf(k, d), lo = have + 1;
+    let havePending = k.pending.get(d) ?? /* @__PURE__ */ new Set(), haveSkipped = skippedOf(k, d), nx = nextExpected(k, d), lo = have + 1;
     for (let s = have + 1; s <= advSeq + 1; s++)
-      (s === advSeq + 1 || havePending.has(s) || haveSkipped.has(s)) && (lo < s && need.push({ device_id: d, lo, hi: s - 1 }), lo = s + 1);
+      (s === advSeq + 1 || havePending.has(s) && s !== nx || haveSkipped.has(s)) && (lo < s && need.push({ device_id: d, lo, hi: s - 1 }), lo = s + 1);
   }
   return need;
 }
@@ -2844,14 +3337,14 @@ function initializeSchema(db) {
     db.transaction(() => {
       db.exec(DDL), db.prepare(
         "INSERT INTO schema_version (version, applied_at_hlc) VALUES (?, ?)"
-      ).run(14, Date.now());
+      ).run(15, Date.now());
     })();
   else {
-    if (row.version > 14)
+    if (row.version > 15)
       throw new Error(
-        `database schema_version ${row.version} newer than supported ${14}`
+        `database schema_version ${row.version} newer than supported ${15}`
       );
-    row.version === 14 ? (db.transaction(() => ensureReminderColumnsV7(db))(), db.transaction(() => ensureRevocationSchemaV9(db))(), db.transaction(() => ensurePeerNamesSchemaV10(db))(), db.transaction(() => ensureHeldChangesSchema(db))(), db.transaction(() => ensureLocalOnlyTablesV12(db))(), db.transaction(() => ensureReminderTimeSchemaV13(db))(), db.transaction(() => ensureLocalNoticesV14(db))()) : row.version < 14 && db.transaction(() => {
+    row.version === 15 ? (db.transaction(() => ensureReminderColumnsV7(db))(), db.transaction(() => ensureRevocationSchemaV9(db))(), db.transaction(() => ensurePeerNamesSchemaV10(db))(), db.transaction(() => ensureHeldChangesSchema(db))(), db.transaction(() => ensureLocalOnlyTablesV12(db))(), db.transaction(() => ensureReminderTimeSchemaV13(db))(), db.transaction(() => ensureLocalNoticesV14(db))(), db.transaction(() => ensureStorageSchemaV15(db))()) : row.version < 15 && db.transaction(() => {
       if (row.version < 2 && db.exec(`CREATE TABLE IF NOT EXISTS skipped_seqs (
           producer_device_id TEXT NOT NULL,
           local_seq          INTEGER NOT NULL CHECK (local_seq > 0),
@@ -2891,9 +3384,17 @@ function initializeSchema(db) {
               -- start_date (legacy shell-store rows carry utc_* = 0 and their
               -- truth lives in the date columns themselves).
               AND strftime('%Y-%m-%d', (utc_end_ms - 1) / 1000, 'unixepoch', 'localtime') >= start_date;
-          `), ensureReminderColumnsV7(db), row.version <= 9 && ensureRevocationSchemaV9(db), row.version < 10 && ensurePeerNamesSchemaV10(db), row.version < 11 && ensureHeldChangesSchema(db), row.version < 12 && ensureLocalOnlyTablesV12(db), row.version <= 13 && ensureReminderTimeSchemaV13(db), row.version < 14 && ensureLocalNoticesV14(db), db.prepare("UPDATE schema_version SET version = ?").run(14);
+          `), ensureReminderColumnsV7(db), row.version <= 9 && ensureRevocationSchemaV9(db), row.version < 10 && ensurePeerNamesSchemaV10(db), row.version < 11 && ensureHeldChangesSchema(db), row.version < 12 && ensureLocalOnlyTablesV12(db), row.version <= 13 && ensureReminderTimeSchemaV13(db), row.version < 14 && ensureLocalNoticesV14(db), row.version < 15 && ensureStorageSchemaV15(db), db.prepare("UPDATE schema_version SET version = ?").run(15);
     })();
   }
+}
+function ensureStorageSchemaV15(db) {
+  let has = (t) => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t) !== void 0;
+  if (!has("changes") || !has("pending_changes") || !has("quarantine")) return;
+  let hasBytes = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='producer_bytes'").get() !== void 0, cols = db.prepare("PRAGMA table_info(quarantine)").all().map((c) => c.name), added = !1;
+  for (let [name, type] of [["origin_device_id", "TEXT"], ["origin_seq", "INTEGER"], ["charged_to", "TEXT"]])
+    cols.includes(name) || (db.exec(`ALTER TABLE quarantine ADD COLUMN ${name} ${type}`), added = !0);
+  db.exec(STORAGE_V15_SQL), added && db.exec(BACKFILL_QUARANTINE_ORIGIN_SQL), (added || !hasBytes) && db.exec(RECOUNT_PRODUCER_BYTES_SQL);
 }
 function ensureLocalNoticesV14(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS local_notices (
@@ -3076,7 +3577,13 @@ function createLocalChange(db, selfDeviceId, input, mutate) {
       hlc_timestamp: input.hlc_now(),
       causality_clock: clock,
       schema_version: 1
-    }, mutate !== void 0 && applyWithFirstSeen(db, record, () => mutate(db, record)), insertChange.run(serializeChange(record)), recordEntityVersion(db, record), upsertClock.run({ d: selfDeviceId, s: nextSeq }), recordsAfterLocal(db, record);
+    };
+    let broken = checkRecordLimits(record, { ids: !1 });
+    if (broken !== null) {
+      let bare = { ...record, causality_clock: { [selfDeviceId]: nextSeq } }, clockCaused = broken.kind === "record_too_large" && checkRecordLimits(bare, { ids: !1 }) === null;
+      throw limitError(broken, record.entity_id, clockCaused ? Object.keys(clock).length : null);
+    }
+    mutate !== void 0 && applyWithFirstSeen(db, record, () => mutate(db, record)), insertChange.run(serializeChange(record)), recordEntityVersion(db, record), upsertClock.run({ d: selfDeviceId, s: nextSeq }), recordsAfterLocal(db, record);
   })();
   try {
     hooks?.afterCommit?.(record.local_seq, !db.inTransaction);
@@ -3141,46 +3648,57 @@ function prerequisiteState(db, record, opts = {}) {
     "SELECT 1 FROM skipped_seqs WHERE producer_device_id = ? AND local_seq = ?"
   ), missingOrigin = null, need = /* @__PURE__ */ new Map();
   for (let [origin, seq] of Object.entries(record.causality_clock)) {
-    let n = origin === record.device_id ? record.local_seq - 1 : seq, cutoff = cutoffs.get(origin);
-    cutoff !== void 0 && (n = Math.min(n, cutoff)), n > 0 && need.set(origin, n);
+    let n2 = origin === record.device_id ? record.local_seq - 1 : seq, cutoff = cutoffs.get(origin);
+    cutoff !== void 0 && (n2 = Math.min(n2, cutoff)), n2 > 0 && need.set(origin, n2);
   }
   !need.has(record.device_id) && record.local_seq > 1 && need.set(record.device_id, record.local_seq - 1);
-  for (let [origin, n] of need) {
+  for (let [origin, n2] of need) {
     let covered = Math.max(
       appliedRow.get(origin)?.v ?? 0,
       heldRow.get(origin).v ?? 0
     );
-    for (; covered < n && skippedRow.get(origin, covered + 1) !== void 0; ) covered++;
-    covered < n && missingOrigin === null && (missingOrigin = origin);
+    for (; covered < n2 && skippedRow.get(origin, covered + 1) !== void 0; ) covered++;
+    covered < n2 && missingOrigin === null && (missingOrigin = origin);
   }
   let rejected = !1;
   if (missingOrigin === null) {
-    for (let [origin, n] of need)
-      if (!(opts.rejectionIgnoresOwnOrigin && origin === record.device_id) && hasUnappliedRejectedSeq(db, origin, n)) {
+    for (let [origin, n2] of need)
+      if (!(opts.rejectionIgnoresOwnOrigin && origin === record.device_id) && hasUnappliedRejectedSeq(db, origin, n2)) {
         rejected = !0;
         break;
       }
   }
   return { missingOrigin, rejectedPrerequisite: rejected };
 }
+function targetWasDeleted(db, record) {
+  let type = record.entity_type, id = record.entity_id, creating = "";
+  if (type === "reminder" || type === "event") {
+    if (type === "event" && record.field_path === "event") return !1;
+    type = "event", creating = "AND field_path = 'event' AND operation = 'set'";
+  } else if (type === "occurrence_override")
+    type = "series", creating = "AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') IS NOT NULL";
+  else if (type === "series") {
+    let base = record.payload.base_event_id;
+    typeof base == "string" ? (type = "event", id = base, creating = "AND field_path = 'event' AND operation = 'set'") : creating = "AND field_path = 'recurrence_rule' AND json_extract(payload, '$.base_event_id') IS NOT NULL";
+  } else
+    return !1;
+  return type === "event" && id.startsWith("evt-sep-") && sepInfoOf(new Hist(db), id) !== null ? !0 : db.prepare(`SELECT 1 FROM changes WHERE entity_type = ? AND entity_id = ? ${creating} AND change_id != ? LIMIT 1`).get(type, id, record.change_id) !== void 0;
+}
 function hasUnappliedRejectedSeq(db, origin, upTo) {
-  if (db.prepare("SELECT 1 FROM skipped_seqs WHERE producer_device_id = ? AND local_seq <= ? LIMIT 1").get(origin, upTo) !== void 0)
-    return !0;
-  let rows = db.prepare(
-    `SELECT raw_record FROM quarantine
-       WHERE quarantine_reason NOT IN (?, ?)
-         AND CASE WHEN json_valid(raw_record)
-                  THEN json_extract(raw_record, '$.device_id') END = ?`
-  ).all(DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, origin);
-  for (let r of rows)
-    try {
-      let raw = JSON.parse(r.raw_record);
-      if (typeof raw.local_seq != "number" || raw.local_seq > upTo) continue;
-      let cid = typeof raw.change_id == "string" ? raw.change_id : `${origin}:${raw.local_seq}`;
-      if (db.prepare("SELECT 1 FROM changes WHERE change_id = ?").get(cid) === void 0) return !0;
-    } catch {
-    }
-  return !1;
+  return db.prepare("SELECT 1 FROM skipped_seqs WHERE producer_device_id = ? AND local_seq <= ? LIMIT 1").get(origin, upTo) !== void 0 || db.prepare(
+    `SELECT 1 FROM quarantine q
+         WHERE q.origin_device_id = ? AND q.origin_seq <= ? AND q.quarantine_reason NOT IN (?, ?)
+           AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.device_id = q.origin_device_id AND c.local_seq = q.origin_seq)
+         LIMIT 1`
+  ).get(origin, upTo, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON) !== void 0 ? !0 : isDeviceId(origin) ? !1 : db.prepare(
+    `SELECT 1 FROM quarantine
+         WHERE origin_device_id IS NULL AND json_valid(raw_record) AND json_extract(raw_record, '$.device_id') = ?
+           AND quarantine_reason NOT IN (?, ?)
+           AND json_type(raw_record, '$.local_seq') IN ('integer', 'real') AND json_extract(raw_record, '$.local_seq') <= ?
+           AND NOT EXISTS (SELECT 1 FROM changes WHERE change_id = CASE WHEN json_type(raw_record, '$.change_id') = 'text'
+                 THEN json_extract(raw_record, '$.change_id') ELSE ? || ':' || json_extract(raw_record, '$.local_seq') END)
+         LIMIT 1`
+  ).get(origin, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, upTo, origin) !== void 0;
 }
 function missingPrerequisiteOrigin(db, record) {
   return prerequisiteState(db, record).missingOrigin;
@@ -3194,15 +3712,25 @@ function resolveWaitingNotice(db, origin, seq, why) {
   ).run(Date.now(), why, WAITING_ON_CHANGE_REASON, origin, seq);
 }
 function recordWaitingNotice(db, record, missingOrigin) {
-  db.prepare(
+  if (db.prepare(
     `SELECT 1 FROM quarantine
        WHERE quarantine_reason = ? AND resolved_at_hlc IS NULL
          AND json_extract(raw_record, '$.device_id') = ?
          AND json_extract(raw_record, '$.local_seq') = ? LIMIT 1`
-  ).get(WAITING_ON_CHANGE_REASON, record.device_id, record.local_seq) === void 0 && db.prepare(
-    `INSERT INTO quarantine (quarantine_reason, received_at_hlc, sender_device_id, raw_record)
-     VALUES (?, ?, ?, ?)`
-  ).run(WAITING_ON_CHANGE_REASON, Date.now(), missingOrigin, JSON.stringify(record));
+  ).get(WAITING_ON_CHANGE_REASON, record.device_id, record.local_seq) !== void 0) return;
+  let usable2 = usableOrigin(record);
+  db.prepare(
+    `INSERT INTO quarantine (quarantine_reason, received_at_hlc, sender_device_id, raw_record, origin_device_id, origin_seq, charged_to)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    WAITING_ON_CHANGE_REASON,
+    Date.now(),
+    missingOrigin,
+    JSON.stringify(record),
+    usable2?.origin ?? null,
+    usable2?.seq ?? null,
+    usable2?.origin ?? `unattributed:${missingOrigin}`
+  );
 }
 function canonicalJson(v) {
   if (v === null || typeof v != "object") return JSON.stringify(v);
@@ -3269,7 +3797,7 @@ function reapplyQuarantinedInPlace(db, record, mutate) {
           @field_path, @operation, @payload, @hlc_timestamp, @causality_clock,
           @schema_version)`).run(serializeChange(record)), recordEntityVersion(db, record), applyWithFirstSeen(db, record, () => postStore(db, record, mutate)) === "target_absent") {
         let pre = prerequisiteState(db, record);
-        if (pre.missingOrigin !== null || pre.rejectedPrerequisite) throw new Blocked();
+        if (pre.missingOrigin !== null || pre.rejectedPrerequisite && !targetWasDeleted(db, record)) throw new Blocked();
       }
       db.prepare("DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq = ?").run(
         record.device_id,
@@ -3287,23 +3815,24 @@ function reapplyQuarantinedInPlace(db, record, mutate) {
     throw e;
   }
 }
-function applyRemoteChangeDetailed(db, incoming, knowledge, mutate) {
-  let insertPending = db.prepare(`
+function applyRemoteChangeDetailed(db, incoming, knowledge, mutate, guard) {
+  let insertPending = prep(db, `
     INSERT INTO pending_changes (device_id, local_seq, record_payload, received_at_hlc)
-    VALUES (?, ?, ?, ?)`), insertChange = db.prepare(`
+    VALUES (?, ?, ?, ?)`), insertChange = prep(db, `
     INSERT INTO changes (change_id, device_id, local_seq, entity_id,
       entity_type, field_path, operation, payload, hlc_timestamp,
       causality_clock, schema_version)
     VALUES (@change_id, @device_id, @local_seq, @entity_id, @entity_type,
       @field_path, @operation, @payload, @hlc_timestamp, @causality_clock,
-      @schema_version)`), setAppliedUpto = db.prepare(`
+      @schema_version)`), setAppliedUpto = prep(db, `
     INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)
     ON CONFLICT(producer_device_id) DO UPDATE SET
-      applied_through = MAX(applied_through, excluded.applied_through)`), deletePending = db.prepare(
+      applied_through = MAX(applied_through, excluded.applied_through)`), deletePending = prep(
+    db,
     "DELETE FROM pending_changes WHERE device_id = ? AND local_seq = ?"
   ), loadAllPending = db.prepare(
     "SELECT device_id, local_seq, record_payload FROM pending_changes WHERE device_id = ?"
-  ), upsertClockStmt = db.prepare(`
+  ), upsertClockStmt = prep(db, `
     INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, ?)
     ON CONFLICT(peer_device_id) DO UPDATE SET
       max_seq = MAX(max_seq, excluded.max_seq)`);
@@ -3333,7 +3862,7 @@ function applyRemoteChangeDetailed(db, incoming, knowledge, mutate) {
         dbKnowledge,
         incoming.device_id,
         incoming.local_seq
-      ), lastApplied = null, quarantinedIncoming = !1, targetGone = !1, appliedAny = !1;
+      ), lastApplied = null, quarantinedIncoming = !1, targetGone = !1, appliedAny = !1, tripped = !1;
       for (let step of drained) {
         let record;
         if (step.device_id === incoming.device_id && step.local_seq === incoming.local_seq)
@@ -3351,7 +3880,7 @@ function applyRemoteChangeDetailed(db, incoming, knowledge, mutate) {
             if (insertChange.run(serializeChange(record)), recordEntityVersion(db, record), applyWithFirstSeen(db, record, () => postStore(db, record, mutate)) === "target_absent") {
               let pre = prerequisiteState(db, record);
               if (pre.missingOrigin !== null) throw new NotApplicableYet();
-              if (pre.rejectedPrerequisite)
+              if (pre.rejectedPrerequisite && !targetWasDeleted(db, record))
                 throw new QuarantineRequest(DEPENDS_ON_QUARANTINED_REASON);
               step === drained[0] && (targetGone = !0);
             }
@@ -3359,22 +3888,29 @@ function applyRemoteChangeDetailed(db, incoming, knowledge, mutate) {
           })();
         } catch (e) {
           if (e instanceof QuarantineRequest) {
-            resolveWaitingNotice(db, record.device_id, record.local_seq, "quarantined"), quarantineRecord(db, {
+            if (resolveWaitingNotice(db, record.device_id, record.local_seq, "quarantined"), quarantineRecord(db, {
               reason: e.reason,
               senderDeviceId: record.device_id,
               rawRecord: record
-            }), markSeqSkipped(db, record.device_id, record.local_seq), deletePending.run(step.device_id, step.local_seq), step === drained[0] && (quarantinedIncoming = !0), lastApplied = step.local_seq;
+            }), markSeqSkipped(db, record.device_id, record.local_seq), deletePending.run(step.device_id, step.local_seq), step === drained[0] && (quarantinedIncoming = !0), lastApplied = step.local_seq, guard !== void 0 && evaluateRunaway(db, record.device_id, record.local_seq, record.hlc_timestamp, guard.self) !== null) {
+              tripped = !0;
+              break;
+            }
             continue;
           }
           if (!(e instanceof NotApplicableYet)) throw e;
           deletePending.run(step.device_id, step.local_seq);
           break;
         }
-        lastApplied = step.local_seq, appliedAny = !0;
+        if (lastApplied = step.local_seq, appliedAny = !0, guard !== void 0 && evaluateRunaway(db, record.device_id, record.local_seq, record.hlc_timestamp, guard.self) !== null) {
+          tripped = !0;
+          break;
+        }
       }
-      return lastApplied === null ? (dbKnowledge = loadKnowledgeFromDb(db), "not_applicable") : (lastApplied !== drained[drained.length - 1].local_seq && (dbKnowledge = loadKnowledgeFromDb(db)), setAppliedUpto.run(incoming.device_id, lastApplied), db.prepare(
+      return lastApplied === null ? (dbKnowledge = loadKnowledgeFromDb(db), "not_applicable") : (setAppliedUpto.run(incoming.device_id, lastApplied), prep(
+        db,
         "DELETE FROM skipped_seqs WHERE producer_device_id = ? AND local_seq <= ?"
-      ).run(incoming.device_id, lastApplied), !appliedAny || (mergeClocks2(incoming.causality_clock), quarantinedIncoming) ? "quarantined" : targetGone ? "target_gone" : "applied");
+      ).run(incoming.device_id, lastApplied), (tripped || lastApplied !== drained[drained.length - 1].local_seq) && (dbKnowledge = loadKnowledgeFromDb(db)), !appliedAny || (mergeClocks2(incoming.causality_clock), quarantinedIncoming) ? "quarantined" : targetGone ? "target_gone" : "applied");
     })();
     return knowledge.appliedUpto = dbKnowledge.appliedUpto, knowledge.pending = dbKnowledge.pending, knowledge.skipped = dbKnowledge.skipped, outcome;
   } catch (err2) {
@@ -3410,29 +3946,28 @@ function isUniqueViolation(err2) {
   return (err2 instanceof Error ? err2.message : String(err2)).includes("UNIQUE constraint failed");
 }
 function quarantineRecord(db, opts) {
-  let raw = opts.rawRecord;
-  if (raw !== null && typeof raw == "object" && !Array.isArray(raw)) {
-    let deviceId = raw.device_id, seq = raw.local_seq;
-    if (typeof deviceId == "string" && deviceId.length > 0 && typeof seq == "number" && Number.isInteger(seq) && seq > 0) {
-      let sameKindOnly = opts.reason === DUPLICATE_DIFFERENT_CONTENT_REASON;
-      if (db.prepare(
-        `SELECT 1 FROM quarantine
-           WHERE json_extract(raw_record, '$.device_id') = ?
-             AND json_extract(raw_record, '$.local_seq') = ?
-             AND quarantine_reason != ?
-             AND (? = 0 OR quarantine_reason = ?)
-           LIMIT 1`
-      ).get(deviceId, seq, WAITING_ON_CHANGE_REASON, sameKindOnly ? 1 : 0, DUPLICATE_DIFFERENT_CONTENT_REASON) !== void 0) return;
-    }
+  let usable2 = usableOrigin(opts.rawRecord);
+  if (usable2 !== null) {
+    let sameKindOnly = opts.reason === DUPLICATE_DIFFERENT_CONTENT_REASON;
+    if (db.prepare(
+      `SELECT 1 FROM quarantine
+         WHERE origin_device_id = ? AND origin_seq = ?
+           AND quarantine_reason != ?
+           AND (? = 0 OR quarantine_reason = ?)
+         LIMIT 1`
+    ).get(usable2.origin, usable2.seq, WAITING_ON_CHANGE_REASON, sameKindOnly ? 1 : 0, DUPLICATE_DIFFERENT_CONTENT_REASON) !== void 0) return;
   }
-  db.prepare(`
+  prep(db, `
     INSERT INTO quarantine
-      (quarantine_reason, received_at_hlc, sender_device_id, raw_record)
-    VALUES (?, ?, ?, ?)`).run(
+      (quarantine_reason, received_at_hlc, sender_device_id, raw_record, origin_device_id, origin_seq, charged_to)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
     opts.reason,
     Date.now(),
     opts.senderDeviceId,
-    JSON.stringify(opts.rawRecord)
+    JSON.stringify(opts.rawRecord),
+    usable2?.origin ?? null,
+    usable2?.seq ?? null,
+    usable2?.origin ?? `unattributed:${opts.deliveredBy ?? opts.senderDeviceId}`
   );
 }
 function countQuarantined(db, reason) {
@@ -3469,8 +4004,12 @@ function reconcileQuarantineResolutions(db) {
   let rows = db.prepare(
     // A duplicate-with-different-content warning is about a record whose
     // change_id IS in `changes` (the stored copy); it must not auto-resolve.
-    "SELECT quarantine_id, raw_record FROM quarantine WHERE resolved_at_hlc IS NULL AND quarantine_reason != ?"
-  ).all(DUPLICATE_DIFFERENT_CONTENT_REASON), exists = db.prepare("SELECT 1 FROM changes WHERE change_id = ?"), marked = 0;
+    "SELECT quarantine_id, raw_record FROM quarantine WHERE resolved_at_hlc IS NULL AND quarantine_reason != ? AND origin_device_id IS NULL"
+  ).all(DUPLICATE_DIFFERENT_CONTENT_REASON), exists = db.prepare("SELECT 1 FROM changes WHERE change_id = ?"), marked = 0, known = db.prepare(
+    `SELECT q.quarantine_id FROM quarantine q JOIN changes c ON c.change_id = q.origin_device_id || ':' || q.origin_seq
+       WHERE q.resolved_at_hlc IS NULL AND q.quarantine_reason != ?`
+  ).all(DUPLICATE_DIFFERENT_CONTENT_REASON), withOrigin = db.prepare("SELECT count(*) AS n FROM quarantine WHERE resolved_at_hlc IS NULL AND quarantine_reason != ? AND origin_device_id IS NOT NULL").get(DUPLICATE_DIFFERENT_CONTENT_REASON).n;
+  for (let k of known) markQuarantineResolved(db, k.quarantine_id, "revalidated_on_restart") && marked++;
   for (let row of rows) {
     let deviceId, localSeq;
     try {
@@ -3483,7 +4022,32 @@ function reconcileQuarantineResolutions(db) {
     let changeIdStr = `${deviceId}:${localSeq}`;
     exists.get(changeIdStr) && markQuarantineResolved(db, row.quarantine_id, "revalidated_on_restart") && marked++;
   }
-  return { examined: rows.length, marked };
+  return { examined: rows.length + withOrigin, marked };
+}
+function closeReplacedQuarantine(db) {
+  let rows = db.prepare(
+    `SELECT quarantine_id, origin_device_id AS o, origin_seq AS n, raw_record FROM quarantine
+       WHERE resolved_at_hlc IS NULL AND substr(quarantine_reason, 1, 22) = 'invalid_change_record:'
+         AND origin_device_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM changes c WHERE c.entity_id = json_extract(quarantine.raw_record, '$.entity_id') AND c.field_path IN ('event', 'recurrence_rule'))`
+  ).all();
+  if (rows.length === 0) return 0;
+  let h2 = new Hist(db), closed = 0;
+  for (let r of rows) {
+    let raw;
+    try {
+      raw = JSON.parse(r.raw_record);
+    } catch {
+      continue;
+    }
+    if (typeof raw.entity_id != "string") continue;
+    let event = raw.entity_type === "event" && ["title", "description", "schedule", "event"].includes(raw.field_path), rule = raw.entity_type === "series" && raw.field_path === "recurrence_rule";
+    if (!event && !rule) continue;
+    h2.changes(raw.entity_id).some(
+      (c) => c.operation === "set" && (c.causality_clock[r.o] ?? 0) >= r.n && h2.valid(c) && (event ? c.entity_type === "event" && c.field_path === "event" : c.entity_type === "series" && c.field_path === "recurrence_rule" && typeof c.payload.base_event_id == "string")
+    ) && markQuarantineResolved(db, r.quarantine_id, "replaced_by_newer_version") && closed++;
+  }
+  return closed;
 }
 function listQuarantineStats(db) {
   let row = db.prepare(
@@ -3513,6 +4077,9 @@ function pruneResolvedQuarantine(db, cap = QUARANTINE_RESOLVED_RETENTION_CAP) {
            AND NOT (COALESCE(resolved_reason, '') = 'retried_by_user'
                     AND quarantine_reason NOT IN (?, ?)
                     AND NOT EXISTS (SELECT 1 FROM changes c
+                                    WHERE c.change_id = json_extract(raw_record, '$.change_id')))
+           AND NOT ((quarantine_reason = ? OR substr(quarantine_reason, 1, 22) = 'invalid_change_record:')
+                    AND NOT EXISTS (SELECT 1 FROM changes c
                                     WHERE c.change_id = json_extract(raw_record, '$.change_id')))`;
     pruned = db.prepare(
       `DELETE FROM quarantine
@@ -3521,7 +4088,7 @@ function pruneResolvedQuarantine(db, cap = QUARANTINE_RESOLVED_RETENTION_CAP) {
              SELECT quarantine_id FROM quarantine
              WHERE ${prunable}
              ORDER BY quarantine_id DESC LIMIT ?)`
-    ).run(DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, cap).changes, pruned > 0 && db.prepare(
+    ).run(DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, DEPENDS_ON_QUARANTINED_REASON, DUPLICATE_DIFFERENT_CONTENT_REASON, WAITING_ON_CHANGE_REASON, DEPENDS_ON_QUARANTINED_REASON, cap).changes, pruned > 0 && db.prepare(
       `INSERT INTO quarantine_prune_stats (id, total_pruned) VALUES (1, ?)
          ON CONFLICT(id) DO UPDATE SET
            total_pruned = total_pruned + excluded.total_pruned`
@@ -4304,11 +4871,11 @@ var PeerRevokedCutoff = class extends Error {
   }
   suspicion;
 }, helloClockAnomalyCount = 0;
-var HELD_SESSIONS_BEFORE_NOTICE = 3;
+var HELD_SESSIONS_BEFORE_NOTICE = 3, yieldToEventLoop = () => new Promise((r) => setImmediate(r));
 function createSyncEngine(deps) {
   registerSelfDevice(deps.db, deps.selfDeviceId);
   let knowledge = deps.knowledge ?? loadKnowledgeFromDb2(deps.db);
-  revalidateQuarantine(deps.db, deps.mutateEntity, knowledge), reconcileQuarantineResolutions(deps.db), pruneResolvedQuarantine(deps.db);
+  revalidateQuarantine(deps.db, deps.mutateEntity, knowledge), reconcileQuarantineResolutions(deps.db), closeReplacedQuarantine(deps.db), pruneResolvedQuarantine(deps.db);
   let holder = { knowledge }, maxBatch = deps.maxBatchRecords ?? 256, idleTimeoutMs = deps.idleTimeoutMs ?? SYNC_IDLE_TIMEOUT_MS, triggers = deps.triggers ?? new TriggerStateTracker(), sessionDedup = new OfferDedup(), misbehavior = deps.misbehavior ?? new PeerMisbehaviorTracker(DEFAULT_MISBEHAVIOR_CONFIG, monotonicWallClock);
   misbehavior.onHardBlock = (p) => hardBlockProducer(deps.db, p);
   let isHardBlocked = makeHardBlockCheck(deps.db);
@@ -4425,7 +4992,7 @@ function createSyncEngine(deps) {
     }
   }
   async function runSessionInner(transport, stats) {
-    sessionDedup = new OfferDedup(), gapRounds = 0, stashed.length = 0, peerAckSeen = !1, snapshotStreamDeclined = !1, seedSelfAppliedFrontier(), gcZombiePending();
+    sessionDedup = new OfferDedup(), gapRounds = 0, stashed.length = 0, peerAckSeen = !1, snapshotStreamDeclined = !1, seedSelfAppliedFrontier(), gcZombiePending(), clearBudgetMarks(deps.db, deps.selfDeviceId);
     let hello = {
       v: 1,
       type: "HELLO",
@@ -4442,7 +5009,9 @@ function createSyncEngine(deps) {
     triggers.resetStreak(peerKey), noteHelloClockAnomaly(peerHello.device_clock, peerKey, stats), await pushRevocationQueue(transport, stats);
     let target = pullTarget(peerHello.servable_upto), neededTotal = missingNumbers(target), unservable = 0, interrupted, missingBefore = neededTotal;
     for (; ; ) {
-      let ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId));
+      let ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId)).filter(
+        (r) => r.device_id === deps.selfDeviceId || isExcludedFromPull(deps.db, r.device_id) === void 0
+      );
       if (ranges.length === 0) break;
       let requestId = stats.requestsSent + 1;
       await transport.send({ v: 1, type: "CHANGES_REQUEST", request_id: requestId, ranges }), stats.sent++, stats.requestsSent++;
@@ -4476,8 +5045,18 @@ function createSyncEngine(deps) {
       }
       return stats;
     }
-    if (deps.snapshots === !0 && unservable === 0 && hasKnowledgeGap(peerHello.device_clock, target) && recordGapRounds(peerKey), unservable > 0)
+    deps.snapshots === !0 && unservable === 0 && hasKnowledgeGap(peerHello.device_clock, target) && recordGapRounds(peerKey);
+    let limited = limitedByStorage(peerHello.servable_upto);
+    if (unservable > 0)
       recordGapRounds(peerKey), stats.outcome = { state: "incomplete", needed: neededTotal, received, reason: "not_servable", unservable };
+    else if (limited !== void 0)
+      stats.outcome = {
+        state: "incomplete",
+        needed: neededTotal,
+        received,
+        reason: limited.reason,
+        ...limited.overall ? { overall: !0 } : { limited_origin: limited.origin }
+      };
     else if (missingAtEnd > 0) {
       let heldRecord = sessionHeld.values().next().value;
       stats.outcome = {
@@ -4550,7 +5129,7 @@ function createSyncEngine(deps) {
       case "CHANGES_REQUEST":
         return await answerRequest(transport, msg, stats, !0), !1;
       case "CHANGES_BATCH":
-        return applyBatch(msg.changes, stats), !1;
+        return applyBatch(msg.changes, stats), await yieldToEventLoop(), !1;
       case "FULL_STATE_OFFER":
         return await handleIncomingOffer(msg, () => nextMessage2(transport), transport, stats), !1;
       case "FULL_STATE_SNAPSHOT":
@@ -4571,7 +5150,7 @@ function createSyncEngine(deps) {
     for (let poll = 0; poll < DRAIN_POST_ACK_POLLS; poll++) {
       let msg = await receiveWithTimeout(() => nextMessage2(transport), 5);
       if (msg === null) return;
-      msg.type === "CHANGES_REQUEST" ? await answerRequest(transport, msg, stats, !0) : msg.type === "CHANGES_BATCH" ? applyBatch(msg.changes, stats) : msg.type === "CHANGES_ACK" ? noteAck(msg, stats) : msg.type === "HELLO" ? advancePeerKnowledge(msg.device_clock) : msg.type === "REVOCATION_RECORDS" ? await handleRevocationRecords(msg, transport, stats) : msg.type === "REVOCATIONS_ACK" ? handleRevocationsAck(msg) : msg.type === "FULL_STATE_SNAPSHOT" ? applyIncomingSnapshot(msg, stats) : msg.type;
+      msg.type === "CHANGES_REQUEST" ? await answerRequest(transport, msg, stats, !0) : msg.type === "CHANGES_BATCH" ? (applyBatch(msg.changes, stats), await yieldToEventLoop()) : msg.type === "CHANGES_ACK" ? noteAck(msg, stats) : msg.type === "HELLO" ? advancePeerKnowledge(msg.device_clock) : msg.type === "REVOCATION_RECORDS" ? await handleRevocationRecords(msg, transport, stats) : msg.type === "REVOCATIONS_ACK" ? handleRevocationsAck(msg) : msg.type === "FULL_STATE_SNAPSHOT" ? applyIncomingSnapshot(msg, stats) : msg.type;
     }
   }
   let peerAckSeen = !1, stashed = [], snapshotStreamDeclined = !1, snapshotStream;
@@ -4598,7 +5177,7 @@ function createSyncEngine(deps) {
       if (msg.type === "CHANGES_BATCH" && msg.v === 1) {
         if (msg.request_id !== requestId || !Array.isArray(msg.changes))
           throw new Error("protocol violation: CHANGES_BATCH does not belong to the open request");
-        batchRecords += msg.changes.length, applyBatch(msg.changes, stats);
+        batchRecords += msg.changes.length, applyBatch(msg.changes, stats), await yieldToEventLoop();
       } else if (msg.type === "CHANGES_END" && msg.v === 1) {
         if (msg.request_id !== requestId)
           throw new Error("protocol violation: CHANGES_END does not belong to the open request");
@@ -4626,20 +5205,33 @@ function createSyncEngine(deps) {
   }
   function computeServableUpto() {
     let out = {}, rows = deps.db.prepare(
-      `SELECT device_id AS d, MIN(local_seq) AS mn, MAX(local_seq) AS mx, COUNT(*) AS n
-         FROM changes GROUP BY device_id`
-    ).all(), firstRunEnd = deps.db.prepare(
-      `SELECT MIN(c.local_seq) AS e FROM changes c
-       WHERE c.device_id = ?
-         AND NOT EXISTS (SELECT 1 FROM changes n WHERE n.device_id = c.device_id AND n.local_seq = c.local_seq + 1)`
+      `SELECT d, MIN(s) AS mn, MAX(s) AS mx, COUNT(*) AS n FROM (
+           SELECT device_id AS d, local_seq AS s FROM changes
+           UNION
+           SELECT origin_device_id, origin_seq FROM quarantine
+            WHERE origin_device_id IS NOT NULL AND origin_device_id != ?
+              AND (quarantine_reason LIKE 'invalid_change_record:%' OR quarantine_reason = ?)
+         ) GROUP BY d`
+    ).all(deps.selfDeviceId, DEPENDS_ON_QUARANTINED_REASON), appliedAt = deps.db.prepare("SELECT 1 FROM changes WHERE device_id = ? AND local_seq = ?"), seqsOf = deps.db.prepare(
+      `SELECT s FROM (
+         SELECT local_seq AS s FROM changes WHERE device_id = @d
+         UNION
+         SELECT origin_seq FROM quarantine WHERE origin_device_id = @d AND @d != @self
+           AND (quarantine_reason LIKE 'invalid_change_record:%' OR quarantine_reason = @dq)
+       ) ORDER BY s`
     );
     for (let r of rows) {
+      if (r.mn > 1 && appliedAt.get(r.d, r.mn) === void 0) continue;
       if (r.n === r.mx - r.mn + 1) {
         out[r.d] = r.mx;
         continue;
       }
-      let e = firstRunEnd.get(r.d).e;
-      e !== null && (out[r.d] = e);
+      let end = r.mn;
+      for (let row of seqsOf.iterate({ d: r.d, self: deps.selfDeviceId, dq: DEPENDS_ON_QUARANTINED_REASON })) {
+        if (row.s > end + 1) break;
+        end = row.s;
+      }
+      out[r.d] = end;
     }
     return out;
   }
@@ -4649,8 +5241,8 @@ function createSyncEngine(deps) {
   }
   let gapRounds = 0;
   function hasKnowledgeGap(peerClock, target) {
-    for (let [d, n] of Object.entries(peerClock))
-      if (d !== deps.selfDeviceId && n > Math.max(target[d] ?? 0, appliedThrough(holder.knowledge, d)))
+    for (let [d, n2] of Object.entries(peerClock))
+      if (d !== deps.selfDeviceId && n2 > Math.max(target[d] ?? 0, appliedThrough(holder.knowledge, d)))
         return !0;
     return !1;
   }
@@ -4658,8 +5250,8 @@ function createSyncEngine(deps) {
     if (deps.onRestoreSuspected === void 0) return;
     let entry = (v) => {
       if (typeof v != "object" || v === null) return 0;
-      let n = v[deps.selfDeviceId];
-      return typeof n == "number" && Number.isFinite(n) ? n : 0;
+      let n2 = v[deps.selfDeviceId];
+      return typeof n2 == "number" && Number.isFinite(n2) ? n2 : 0;
     }, peerClaim = Math.max(entry(peerHello.device_clock), entry(peerHello.servable_upto));
     if (peerClaim === 0) return;
     let ownMax = deps.db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?").get(deps.selfDeviceId).m;
@@ -4670,15 +5262,27 @@ function createSyncEngine(deps) {
   function assertServableUpto(v) {
     if (typeof v != "object" || v === null || Array.isArray(v))
       throw new Error("protocol violation: HELLO without servable_upto");
-    for (let n of Object.values(v))
-      if (typeof n != "number" || !Number.isInteger(n) || n < 0)
+    for (let n2 of Object.values(v))
+      if (typeof n2 != "number" || !Number.isInteger(n2) || n2 < 0)
         throw new Error("protocol violation: HELLO servable_upto is malformed");
+  }
+  function limitedByStorage(servable) {
+    let found;
+    for (let [d, n2] of Object.entries(servable)) {
+      if (d === deps.selfDeviceId) continue;
+      let why = isExcludedFromPull(deps.db, d);
+      if (why === void 0 || missingNumbers({ [d]: n2 }) === 0) continue;
+      let overall = why === "storage_limit" && markOf(deps.db, d) === void 0;
+      (found === void 0 || why === "runaway" && found.reason !== "runaway") && (found = { reason: why, origin: d, overall });
+    }
+    return found;
   }
   function pullTarget(servable) {
     let cutoffs = currentCutoffs(), out = {};
-    for (let [d, n] of Object.entries(servable)) {
+    for (let [d, n2] of Object.entries(servable)) {
+      if (d !== deps.selfDeviceId && isExcludedFromPull(deps.db, d) !== void 0) continue;
       let c = cutoffs.get(d);
-      out[d] = c === void 0 ? n : Math.min(n, c);
+      out[d] = c === void 0 ? n2 : Math.min(n2, c);
     }
     return out;
   }
@@ -4688,9 +5292,9 @@ function createSyncEngine(deps) {
       if (d === deps.selfDeviceId) continue;
       let have = appliedThrough(holder.knowledge, d);
       if (t <= have) continue;
-      let n = t - have, skipped = holder.knowledge.skipped?.get(d);
-      if (skipped !== void 0) for (let q of skipped) q > have && q <= t && n--;
-      total += n;
+      let n2 = t - have, skipped = holder.knowledge.skipped?.get(d);
+      if (skipped !== void 0) for (let q of skipped) q > have && q <= t && n2--;
+      total += n2;
     }
     return total;
   }
@@ -4914,9 +5518,29 @@ function createSyncEngine(deps) {
     if (deps.peerDeviceId !== void 0 && cutoffs.has(deps.peerDeviceId))
       throw new PeerRevokedCutoff();
   }
+  function storageRefusal(usable2, charge) {
+    let db = deps.db;
+    if (usable2 !== null)
+      return refusedByMark(db, usable2.origin, usable2.seq) ? usable2.origin : counterOf(db, usable2.origin) + charge > LIMITS.originBytes ? (setBudgetMark(db, usable2.origin), usable2.origin) : foreignTotal(db, deps.selfDeviceId) + charge > LIMITS.globalBytes ? (setBudgetMark(db, GLOBAL_ORIGIN), GLOBAL_ORIGIN) : null;
+    let bucket = `unattributed:${deps.peerDeviceId ?? "unknown"}`;
+    return markOf(db, GLOBAL_ORIGIN) !== void 0 || counterOf(db, bucket) + charge > LIMITS.unattributedBytes ? bucket : null;
+  }
+  function makeStub(raw, size, usable2) {
+    if (usable2 === null) return { tide_stub: "too_large", size };
+    let stub = { tide_stub: "too_large", size, device_id: usable2.origin, local_seq: usable2.seq };
+    return raw.change_id === `${usable2.origin}:${usable2.seq}` && (stub.change_id = `${usable2.origin}:${usable2.seq}`), stub;
+  }
   function applyBatch(changes, stats) {
     let cutoffs = currentCutoffs();
     assertPeerNotRevoked(cutoffs);
+    let refusedPerOrigin = /* @__PURE__ */ new Map();
+    try {
+      applyBatchRecords(changes, stats, cutoffs, refusedPerOrigin);
+    } finally {
+      for (let [origin, n2] of refusedPerOrigin) countRefused(deps.db, origin, n2);
+    }
+  }
+  function applyBatchRecords(changes, stats, cutoffs, refusedPerOrigin) {
     for (let raw of changes) {
       let rawDevice = raw?.device_id, producer = typeof rawDevice == "string" && rawDevice.length > 0 ? rawDevice : deps.peerDeviceId ?? "unknown";
       if (isHardBlocked(producer)) continue;
@@ -4932,28 +5556,40 @@ function createSyncEngine(deps) {
         misbehavior.recordDropped(producer), stats.receivedDroppedIntake++;
         continue;
       }
-      let rawProducer = raw?.device_id, rawSeq = raw?.local_seq;
+      let usable2 = usableOrigin(raw), measured = measuredBytes(raw), size = Number.isFinite(measured) ? measured : LIMITS.recordBytes + 1;
+      if ((usable2 === null || usable2.origin !== deps.selfDeviceId) && !(usable2 !== null && isDuplicate(holder.knowledge, usable2.origin, usable2.seq))) {
+        let charge = size > LIMITS.recordBytes ? 300 : size, refusedAt = storageRefusal(usable2, charge);
+        if (refusedAt !== null) {
+          stats.refusedStorage = (stats.refusedStorage ?? 0) + 1, refusedPerOrigin.set(refusedAt, (refusedPerOrigin.get(refusedAt) ?? 0) + 1);
+          continue;
+        }
+      }
+      let item = size > LIMITS.recordBytes ? makeStub(raw, Number.isFinite(measured) ? size : 0, usable2) : raw, rawProducer = raw?.device_id, rawSeq = raw?.local_seq;
       if (typeof rawProducer == "string" && rawProducer.length > 0 && typeof rawSeq == "number" && Number.isInteger(rawSeq) && rawSeq > 0 && isSeqSkipped(deps.db, rawProducer, rawSeq)) {
         let cc = raw.causality_clock;
-        typeof cc == "object" && cc !== null && !Array.isArray(cc) && Object.values(cc).every(
-          (v) => typeof v == "number" && Number.isInteger(v) && v >= 0
+        item === raw && checkRecordLimits(raw) === null && typeof cc == "object" && cc !== null && !Array.isArray(cc) && Object.entries(cc).every(
+          ([k, v]) => isDeviceId(k) && typeof v == "number" && Number.isInteger(v) && v >= 0
         ) && mergeDeviceClock(deps.db, cc), stats.receivedDuplicate++, misbehavior.recordOk(producer);
         continue;
       }
       let record;
       try {
-        record = validateChangeRecord(raw);
+        record = validateChangeRecord(item);
       } catch (e) {
         quarantineRecord(deps.db, {
           reason: INVALID_RECORD_REASON_PREFIX + (e instanceof Error ? e.message.slice(0, 120) : String(e).slice(0, 120)),
           senderDeviceId: deps.selfDeviceId,
-          rawRecord: raw
+          rawRecord: item,
+          deliveredBy: deps.peerDeviceId ?? "unknown"
         });
-        let skippedProducer = raw?.device_id, seq = raw?.local_seq;
-        if (typeof skippedProducer == "string" && skippedProducer.length > 0 && typeof seq == "number" && Number.isInteger(seq) && seq > 0) {
+        let resolved = usableOrigin(item);
+        if (resolved !== null) {
+          let skippedProducer = resolved.origin, seq = resolved.seq;
           markSeqSkipped(deps.db, skippedProducer, seq), holder.knowledge.skipped || (holder.knowledge.skipped = /* @__PURE__ */ new Map());
           let set = holder.knowledge.skipped.get(skippedProducer);
           set || (set = /* @__PURE__ */ new Set(), holder.knowledge.skipped.set(skippedProducer, set)), set.add(seq);
+          let h2 = item.hlc_timestamp;
+          evaluateRunaway(deps.db, skippedProducer, seq, typeof h2 == "number" && Number.isFinite(h2) ? h2 : void 0, deps.selfDeviceId);
         }
         stats.receivedQuarantined++, misbehavior.recordInvalid(producer), appendInvalidTally(deps.db, producer);
         continue;
@@ -4962,7 +5598,8 @@ function createSyncEngine(deps) {
         deps.db,
         record,
         holder.knowledge,
-        deps.mutateEntity
+        deps.mutateEntity,
+        { self: deps.selfDeviceId }
       );
       (outcome === "applied" || outcome === "target_gone" || outcome === "quarantined") && sessionHeld.delete(heldKey(record)), outcome === "applied" ? stats.receivedApplied++ : outcome === "buffered" ? stats.receivedBuffered++ : outcome === "quarantined" ? (stats.receivedQuarantined++, console.warn(
         `[tide][sync] change ${record.device_id}#${record.local_seq} (${record.entity_type} ${record.entity_id}) quarantined: a change it depends on was quarantined here`
@@ -4983,7 +5620,7 @@ function createSyncEngine(deps) {
       for (let record of [...sessionHeld.values()]) {
         let cutoff = cutoffs.get(record.device_id);
         if (cutoff !== void 0 && record.local_seq > cutoff) continue;
-        let outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity);
+        let outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity, { self: deps.selfDeviceId });
         outcome !== "not_applicable" && (sessionHeld.delete(heldKey(record)), progress = !0, outcome === "applied" ? stats.receivedApplied++ : outcome === "buffered" ? stats.receivedBuffered++ : outcome === "quarantined" ? stats.receivedQuarantined++ : outcome === "target_gone" ? stats.receivedTargetGone = (stats.receivedTargetGone ?? 0) + 1 : stats.receivedDuplicate++);
       }
       if (!progress) break;
@@ -4991,6 +5628,19 @@ function createSyncEngine(deps) {
     sessionHeld.size > 0 && (appliedAtLastHold = stats.receivedApplied);
   }
   function fetchRange(r) {
+    let applied = fetchApplied(r);
+    if (r.device_id === deps.selfDeviceId) return applied;
+    let have = new Set(applied.map((x) => x.local_seq)), extra = [], rowsQ = deps.db.prepare(
+      `SELECT origin_seq AS s, raw_record FROM quarantine
+         WHERE origin_device_id = ? AND origin_seq >= ? AND origin_seq <= ?
+           AND (quarantine_reason LIKE 'invalid_change_record:%' OR quarantine_reason = ?)
+         ORDER BY origin_seq, quarantine_id`
+    ).all(r.device_id, r.lo, r.hi, DEPENDS_ON_QUARANTINED_REASON);
+    for (let q of rowsQ)
+      have.has(q.s) || (have.add(q.s), extra.push(JSON.parse(q.raw_record)));
+    return extra.length === 0 ? applied : [...applied, ...extra].sort((a, b) => a.local_seq - b.local_seq);
+  }
+  function fetchApplied(r) {
     return deps.db.prepare(
       `SELECT change_id, device_id, local_seq, entity_id, entity_type,
                 field_path, operation, payload, hlc_timestamp, causality_clock,
@@ -5047,6 +5697,24 @@ function loadKnowledgeFromDb2(db) {
   }
   return k;
 }
+var knownInvalid = /* @__PURE__ */ new WeakMap(), isKnownInvalid = (db, id) => knownInvalid.get(db)?.has(id) === !0;
+function rememberInvalid(db, id) {
+  let set = knownInvalid.get(db);
+  set === void 0 && knownInvalid.set(db, set = /* @__PURE__ */ new Set()), set.add(id);
+}
+function markStillInvalidQuarantine(db) {
+  let rows = db.prepare(
+    `SELECT quarantine_id, raw_record FROM quarantine
+       WHERE resolved_at_hlc IS NULL AND substr(quarantine_reason, 1, ?) = ?`
+  ).all(INVALID_RECORD_REASON_PREFIX.length, INVALID_RECORD_REASON_PREFIX);
+  for (let r of rows)
+    try {
+      validateChangeRecord(JSON.parse(r.raw_record));
+    } catch {
+      rememberInvalid(db, r.quarantine_id);
+    }
+  return rows.length;
+}
 function revalidateOneQuarantineRaw(db, rawRecord, mutate, knowledge, reason) {
   let record;
   try {
@@ -5095,7 +5763,7 @@ function retryQuarantineRecord(db, quarantineId, mutate) {
 var INVALID_RECORD_REASON_PREFIX = "invalid_change_record:";
 function revalidateQuarantine(db, mutate, knowledge) {
   let rows = db.prepare(
-    `SELECT raw_record, quarantine_reason FROM quarantine
+    `SELECT quarantine_id, quarantine_reason FROM quarantine
        WHERE resolved_at_hlc IS NULL
          AND (quarantine_reason = ? OR substr(quarantine_reason, 1, ?) = ?)
        ORDER BY quarantine_id`
@@ -5103,21 +5771,25 @@ function revalidateQuarantine(db, mutate, knowledge) {
     DEPENDS_ON_QUARANTINED_REASON,
     INVALID_RECORD_REASON_PREFIX.length,
     INVALID_RECORD_REASON_PREFIX
-  ), result = {
+  ), rawOf = db.prepare("SELECT raw_record FROM quarantine WHERE quarantine_id = ?"), result = {
     examined: 0,
     revalidated: 0,
     stillInvalid: 0
   };
   for (let row of rows) {
+    if (isKnownInvalid(db, row.quarantine_id)) {
+      result.stillInvalid++;
+      continue;
+    }
     result.examined++;
     let res = revalidateOneQuarantineRaw(
       db,
-      row.raw_record,
+      rawOf.get(row.quarantine_id).raw_record,
       mutate,
       knowledge,
       row.quarantine_reason
     );
-    res.outcome === "applied" ? result.revalidated++ : (res.outcome === "invalid" || res.outcome === "failed") && result.stillInvalid++;
+    res.outcome === "applied" ? result.revalidated++ : (res.outcome === "invalid" || res.outcome === "failed") && (res.outcome === "invalid" && rememberInvalid(db, row.quarantine_id), result.stillInvalid++);
   }
   return result;
 }
@@ -5164,15 +5836,16 @@ function applyReminderChange(db, record) {
 var NoNetChange = class extends Error {
 };
 function snapshot(db, eventId) {
-  let rows = eventId === void 0 ? db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders").all() : db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE entity_id = ?").all(eventId);
+  let rows = eventId === void 0 ? db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders").all() : prep(db, "SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE entity_id = ?").all(eventId);
   return new Map(
     rows.map((r) => [r.member_id, `${r.entity_id}|${r.minutes_before}|${r.enabled}|${r.updated_hlc}|${r.at_time}`])
   );
 }
 function replayReminderHistory(db, opts = {}) {
-  let res = { examined: 0, applied: 0, skippedStale: 0, eventGone: 0, inConflict: 0, unresolved: 0 }, rows = (opts.eventId === void 0 ? db.prepare("SELECT * FROM changes WHERE entity_type = 'reminder' ORDER BY rowid") : db.prepare("SELECT * FROM changes WHERE entity_type = 'reminder' AND entity_id = ? ORDER BY rowid")).all(...opts.eventId === void 0 ? [] : [opts.eventId]);
+  let res = { examined: 0, applied: 0, skippedStale: 0, eventGone: 0, inConflict: 0, unresolved: 0 }, rows = (opts.eventId === void 0 ? prep(db, "SELECT * FROM changes WHERE entity_type = 'reminder' ORDER BY rowid") : prep(db, "SELECT * FROM changes WHERE entity_type = 'reminder' AND entity_id = ? ORDER BY rowid")).all(...opts.eventId === void 0 ? [] : [opts.eventId]);
   if (rows.length === 0) return res;
-  let conflicted = db.prepare(
+  let conflicted = prep(
+    db,
     "SELECT 1 FROM conflicts WHERE entity_id = ? AND field_path = ? AND status = 'unresolved' LIMIT 1"
   ), unresolved = [];
   try {
@@ -5192,7 +5865,7 @@ function replayReminderHistory(db, opts = {}) {
           }
           if (applyReminderChangeDetailed(db, rec) === "target_absent") {
             let pre = prerequisiteState(db, rec);
-            pre.missingOrigin !== null || pre.rejectedPrerequisite ? (res.unresolved++, unresolved.push(rec.change_id)) : res.eventGone++;
+            pre.missingOrigin !== null || pre.rejectedPrerequisite && !targetWasDeleted(db, rec) ? (res.unresolved++, unresolved.push(rec.change_id)) : res.eventGone++;
           }
         }
       }
@@ -5215,7 +5888,7 @@ function existingText(db, eventId, col) {
   return row ? col === "title" ? row.title : row.description : "";
 }
 function eventRowExists(db, eventId) {
-  return !!db.prepare("SELECT 1 FROM events WHERE event_id = ?").get(eventId);
+  return !!prep(db, "SELECT 1 FROM events WHERE event_id = ?").get(eventId);
 }
 var ABSENT = "target_absent", overrideFieldSet = null, isOverrideField = (f) => (overrideFieldSet ??= new Set(OVERRIDE_FIELDS)).has(f);
 function seriesRowExists(db, seriesId) {
@@ -5386,22 +6059,26 @@ function loadOrCreateDeviceId(dbPath) {
   return writeFileSync(marker, id, "utf8"), id;
 }
 function localDateStr(ms) {
-  let d = new Date(ms), p = (n) => String(n).padStart(2, "0");
+  let d = new Date(ms), p = (n2) => String(n2).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 function localWallStr(ms) {
-  let d = new Date(ms), p = (n) => String(n).padStart(2, "0");
+  let d = new Date(ms), p = (n2) => String(n2).padStart(2, "0");
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 function inclusiveEndDateFromExclusiveMs(endMs) {
   return localDateStr(endMs - 1);
 }
+var tzCache = null;
 function timezoneId() {
+  if (tzCache !== null && tzCache.env === process.env.TZ) return tzCache.id;
+  let id;
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    id = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   } catch {
-    return "UTC";
+    id = "UTC";
   }
+  return tzCache = { env: process.env.TZ, id }, id;
 }
 function assertNoInjectedId(input, op) {
   if (input !== null && typeof input == "object" && "id" in input)
@@ -5431,6 +6108,8 @@ var RRULE_FREQS = /* @__PURE__ */ new Set(["DAILY", "WEEKLY", "MONTHLY", "YEARLY
 function validateRRule(rule, op) {
   if (typeof rule != "string" || rule.trim().length === 0)
     throw new Error(`${op}: recurrence_rule must be a non-empty RRULE string`);
+  if (rule.length > LIMITS.recurrenceRule)
+    throw limitError({ kind: "field_too_long", field: "recurrence_rule", limit: LIMITS.recurrenceRule, actual: rule.length }, "", null);
   let segments = rule.split(";"), sawFreq = !1;
   for (let seg of segments) {
     let eq = seg.indexOf("=");
@@ -5456,16 +6135,16 @@ function validateRRule(rule, op) {
         break;
       }
       case "INTERVAL": {
-        let n = Number(value);
-        if (!Number.isInteger(n) || n < 1)
+        let n2 = Number(value);
+        if (!Number.isInteger(n2) || n2 < 1)
           throw new Error(
             `${op}: recurrence_rule INTERVAL "${value}" must be an integer >= 1`
           );
         break;
       }
       case "COUNT": {
-        let n = Number(value);
-        if (!Number.isInteger(n) || n < 1)
+        let n2 = Number(value);
+        if (!Number.isInteger(n2) || n2 < 1)
           throw new Error(
             `${op}: recurrence_rule COUNT "${value}" must be an integer >= 1`
           );
@@ -5820,7 +6499,7 @@ var EventCore = class {
       allDay: input.allDay
     };
     validateEventValues(updated, "update_event");
-    let changed = [
+    let groups = [
       {
         field_path: "title",
         value: input.title,
@@ -5836,33 +6515,58 @@ var EventCore = class {
         value: { startMs: input.startMs, endMs: input.endMs, allDay: input.allDay },
         changed: before.startMs !== input.startMs || before.endMs !== input.endMs || before.allDay !== input.allDay
       }
-    ].filter((g) => g.changed), settles = this.settlesOf(id, changed.map((g) => g.field_path)), separated = 0;
+    ], changed = groups.filter((g) => g.changed), settles = this.settlesOf(id, changed.map((g) => g.field_path)), separated = 0;
     return this.db.transaction(() => {
-      if (changed.length > 0 && this.liveDeleteFor(id)) {
+      let live = this.liveDeleteFor(id), whole = !live && this.repairWanted(id, { title: input.title, description: input.description, startMs: before.startMs, endMs: before.endMs, allDay: before.allDay }), wroteWhole = whole;
+      if (whole) {
+        this.writeWhole(id, { title: input.title, description: input.description, startMs: before.startMs, endMs: before.endMs, allDay: before.allDay });
+        let t = groups[2];
+        t.changed && this.writeGroup(updated, t.field_path, t.value);
+      } else if (changed.length > 0 && live) {
         let fields = {};
         for (let g of changed) fields[g.field_path] = g.value;
         this.writeBundle(id, { fields });
-      } else
-        for (let g of changed) {
-          let hlc = this.hlc.now();
-          createLocalChange(
-            this.db,
-            this.deviceId,
-            {
-              entity_id: id,
-              entity_type: "event",
-              field_path: g.field_path,
-              operation: "set",
-              payload: { value: g.value },
-              hlc_now: () => hlc
-            },
-            (db) => {
-              insertEventRow(db, updated, hlc, !0);
-            }
-          );
+      } else {
+        for (let g of changed) this.writeGroup(updated, g.field_path, g.value);
+        if (settles.length > 0) {
+          let r = this.getEventRow(id);
+          if (r) {
+            let v = rowToEvent(r), val = { title: v.title, description: v.description, startMs: v.startMs, endMs: v.endMs, allDay: v.allDay };
+            this.repairWanted(id, val) && (this.writeWhole(id, val), wroteWhole = !0);
+          }
         }
-      changed.some((g) => g.field_path === "schedule") && (separated = this.reconcileGroup(id, "event"));
+      }
+      (wroteWhole || changed.some((g) => g.field_path === "schedule")) && (separated = this.reconcileGroup(id, "event"));
     })(), settles.length > 0 || separated > 0 ? { ...updated, ...settles.length > 0 ? { settles } : {}, ...separated > 0 ? { separated } : {} } : updated;
+  }
+  /** One field-group record plus its row rewrite (the existing per-group write). */
+  writeGroup(updated, fieldPath, value) {
+    let hlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      { entity_id: updated.id, entity_type: "event", field_path: fieldPath, operation: "set", payload: { value }, hlc_now: () => hlc },
+      // Row rewrite inside the same transaction as each change record; updated_hlc mirrors the record's HLC timestamp.
+      (db) => insertEventRow(db, updated, hlc, !0)
+    );
+  }
+  /** The whole-appointment record (the creating form) of `id` with `v`; the row follows it. */
+  writeWhole(id, v) {
+    let hlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      { entity_id: id, entity_type: "event", field_path: "event", operation: "set", payload: { value: v }, hlc_now: () => hlc },
+      (db) => insertEventRow(db, { id, ...v }, hlc, !0)
+    );
+  }
+  /**
+   * DC-01 3.5 f (design B r5.3 1.1): write the whole-appointment record now? The repair of `id` is pending (history test, no
+   * row test), `id` is not a separate appointment, title, notes and time have no open question, and the record built from
+   * `v` fits the limits. A save without a pending repair never gets here.
+   */
+  repairWanted(id, v) {
+    return id.startsWith("evt-sep-") || !eventRepairPending(new Hist(this.db), id) || this.settlesOf(id, ["title", "description", "schedule"]).length > 0 ? !1 : checkRecordLimits({ entity_type: "event", entity_id: id, field_path: "event", operation: "set", payload: { value: v } }, { ids: !1 }) === null;
   }
   deleteEvent(id) {
     this.getEventRow(id) && this.deleteBundle(id);
@@ -5963,10 +6667,24 @@ var EventCore = class {
       } else spec.entity_type === "series" && spec.field_path === "recurrence_rule" && typeof v == "string" && (ov.rule = v);
       let last;
       return this.db.transaction(() => {
-        last = this.writeBundle(x, ov), (spec.entity_type === "occurrence_override" || spec.entity_type === "reminder") && (last = this.writeSpec(spec));
+        last = this.writeBundle(x, ov), (spec.entity_type === "occurrence_override" || spec.entity_type === "reminder") && (last = this.writeSpec(spec)), this.reconcileAnswered(spec);
       })(), last;
     }
-    return this.writeSpec(spec);
+    return this.db.transaction(() => {
+      let rec = this.writeSpec(spec);
+      if (spec.entity_type === "event" && (spec.field_path === "title" || spec.field_path === "description" || spec.field_path === "schedule")) {
+        let r = this.getEventRow(spec.entity_id);
+        if (r) {
+          let v = rowToEvent(r), val = { title: v.title, description: v.description, startMs: v.startMs, endMs: v.endMs, allDay: v.allDay };
+          this.repairWanted(spec.entity_id, val) && this.writeWhole(spec.entity_id, val);
+        }
+      }
+      return this.reconcileAnswered(spec), rec;
+    })();
+  }
+  /** After an answer: the group of the appointment, reminder, repeat or date it is about follows history now, in the same transaction (not at the next start). */
+  reconcileAnswered(spec) {
+    spec.entity_type === "event" || spec.entity_type === "reminder" ? this.reconcileGroup(spec.entity_id, "event") : (spec.entity_type === "series" || spec.entity_type === "occurrence_override") && this.reconcileGroup(spec.entity_id, "series");
   }
   writeSpec(spec) {
     let hlc = this.hlc.now();
@@ -6023,7 +6741,9 @@ var EventCore = class {
             entity_type: "series",
             field_path: "recurrence_rule",
             operation: "set",
-            payload: { value: validated },
+            // DC-01 3.5 f: a pending rule repair (history test) writes the creating form, so a device that refused the
+            // original can create the series from it; the new rule fits (an own record over the limit is refused above)
+            payload: ruleRepairPending(new Hist(this.db), seriesId) && x !== null ? { value: validated, base_event_id: x } : { value: validated },
             hlc_now: () => hlc
           },
           (db) => {
@@ -6183,7 +6903,7 @@ function eventFields(e) {
 function insertEventRow(db, e, hlc, upsert = !1) {
   let derived = derivedScheduleColumns(e);
   if (upsert) {
-    !!db.prepare("SELECT 1 FROM events WHERE event_id = ?").get(e.id) ? updateEventRowDerived(db, e.id, e, hlc, derived) : insertNewEventRow(db, e, hlc, derived);
+    !!prep(db, "SELECT 1 FROM events WHERE event_id = ?").get(e.id) ? updateEventRowDerived(db, e.id, e, hlc, derived) : insertNewEventRow(db, e, hlc, derived);
     return;
   }
   insertNewEventRow(db, e, hlc, derived);
@@ -6201,7 +6921,7 @@ function derivedScheduleColumns(e) {
   };
 }
 function insertNewEventRow(db, e, hlc, d) {
-  db.prepare(`INSERT INTO events (event_id, calendar_id, title, description,
+  prep(db, `INSERT INTO events (event_id, calendar_id, title, description,
       all_day, start_date, end_date, start_wall, end_wall, tz_id,
       utc_start_ms, utc_end_ms, created_hlc, updated_hlc)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -6291,13 +7011,13 @@ function abool(value, title = "") {
     throw new TypeError(atitle2(title) + "expected boolean, got type=" + typeof value);
   return value;
 }
-function abignumber(n) {
-  if (typeof n == "bigint") {
-    if (!isPosBig(n))
-      throw new RangeError("positive bigint expected, got " + n);
+function abignumber(n2) {
+  if (typeof n2 == "bigint") {
+    if (!isPosBig(n2))
+      throw new RangeError("positive bigint expected, got " + n2);
   } else
-    anumber2(n);
-  return n;
+    anumber2(n2);
+  return n2;
 }
 function asafenumber(value, title = "") {
   if (typeof value != "number") {
@@ -6320,37 +7040,37 @@ function bytesToNumberBE(bytes) {
 function bytesToNumberLE2(bytes) {
   return hexToNumber(bytesToHex2(copyBytes(abytes2(bytes)).reverse()));
 }
-function numberToBytesBE(n, len) {
+function numberToBytesBE(n2, len) {
   if (anumber(len), len === 0)
     throw new Error("zero output length is invalid");
-  n = abignumber(n);
-  let expectedLen = len * 2, hex = n.toString(16);
+  n2 = abignumber(n2);
+  let expectedLen = len * 2, hex = n2.toString(16);
   if (hex.length > expectedLen)
     throw new RangeError("number is too large");
   return hexToBytes2(hex.padStart(expectedLen, "0"));
 }
-function numberToBytesLE(n, len) {
-  return numberToBytesBE(n, len).reverse();
+function numberToBytesLE(n2, len) {
+  return numberToBytesBE(n2, len).reverse();
 }
 function copyBytes(bytes) {
   return Uint8Array.from(abytes3(bytes));
 }
-function isPosBig(n) {
-  return typeof n == "bigint" && _0n <= n;
+function isPosBig(n2) {
+  return typeof n2 == "bigint" && _0n <= n2;
 }
-function inRange(n, min, max) {
-  return isPosBig(n) && isPosBig(min) && isPosBig(max) && min <= n && n < max;
+function inRange(n2, min, max) {
+  return isPosBig(n2) && isPosBig(min) && isPosBig(max) && min <= n2 && n2 < max;
 }
-function aInRange(title, n, min, max) {
-  if (!inRange(n, min, max))
-    throw new RangeError("expected valid " + title + ": " + min + " <= n < " + max + ", got " + n);
+function aInRange(title, n2, min, max) {
+  if (!inRange(n2, min, max))
+    throw new RangeError("expected valid " + title + ": " + min + " <= n < " + max + ", got " + n2);
 }
-function bitLen(n) {
-  if (n < _0n)
-    throw new Error("expected non-negative bigint, got " + n);
-  return n === _0n ? 0 : n.toString(2).length;
+function bitLen(n2) {
+  if (n2 < _0n)
+    throw new Error("expected non-negative bigint, got " + n2);
+  return n2 === _0n ? 0 : n2.toString(2).length;
 }
-var bitMask = (n) => (asafenumber(n, "n"), (_1n << BigInt(n)) - _1n);
+var bitMask = (n2) => (asafenumber(n2, "n"), (_1n << BigInt(n2)) - _1n);
 function validateObject(object, fields = {}, optFields = {}, title = "object") {
   aobject2(object, title), aobject2(fields, "fields"), aobject2(optFields, "optFields");
   function checkField(fieldName, expectedType, isOpt) {
@@ -6432,30 +7152,30 @@ function invert2(number, modulo) {
     throw new Error("invert: does not exist");
   return mod(x, modulo);
 }
-function assertIsSquare(Fp2, root, n) {
+function assertIsSquare(Fp2, root, n2) {
   let F = Fp2;
-  if (!F.eql(F.sqr(root), n))
+  if (!F.eql(F.sqr(root), n2))
     throw new Error("Cannot find square root");
 }
 function aoddModulus(order, fnName) {
   if ((order & _1n2) === _0n2)
     throw new Error(fnName + ": expected odd modulus, got " + order);
 }
-function sqrt3mod4(Fp2, n) {
-  let F = Fp2, p1div4 = (F.ORDER + _1n2) / _4n, root = F.pow(n, p1div4);
-  return assertIsSquare(F, root, n), root;
+function sqrt3mod4(Fp2, n2) {
+  let F = Fp2, p1div4 = (F.ORDER + _1n2) / _4n, root = F.pow(n2, p1div4);
+  return assertIsSquare(F, root, n2), root;
 }
-function sqrt5mod8(Fp2, n) {
-  let F = Fp2, p5div8 = (F.ORDER - _5n) / _8n, n2 = F.mul(n, _2n), v = F.pow(n2, p5div8), nv = F.mul(n, v), i = F.mul(F.mul(nv, _2n), v), root = F.mul(nv, F.sub(i, F.ONE));
-  return assertIsSquare(F, root, n), root;
+function sqrt5mod8(Fp2, n2) {
+  let F = Fp2, p5div8 = (F.ORDER - _5n) / _8n, n22 = F.mul(n2, _2n), v = F.pow(n22, p5div8), nv = F.mul(n2, v), i = F.mul(F.mul(nv, _2n), v), root = F.mul(nv, F.sub(i, F.ONE));
+  return assertIsSquare(F, root, n2), root;
 }
 function sqrt9mod16(P2) {
   let Fp_ = Field(P2), tn = tonelliShanks(P2), c1 = tn(Fp_, Fp_.neg(Fp_.ONE)), c2 = tn(Fp_, c1), c3 = tn(Fp_, Fp_.neg(c1)), c4 = (P2 + _7n) / _16n;
-  return ((Fp2, n) => {
-    let F = Fp2, tv1 = F.pow(n, c4), tv2 = F.mul(tv1, c1), tv3 = F.mul(tv1, c2), tv4 = F.mul(tv1, c3), e1 = F.eql(F.sqr(tv2), n), e2 = F.eql(F.sqr(tv3), n);
+  return ((Fp2, n2) => {
+    let F = Fp2, tv1 = F.pow(n2, c4), tv2 = F.mul(tv1, c1), tv3 = F.mul(tv1, c2), tv4 = F.mul(tv1, c3), e1 = F.eql(F.sqr(tv2), n2), e2 = F.eql(F.sqr(tv3), n2);
     tv1 = F.cmov(tv1, tv2, e1), tv2 = F.cmov(tv4, tv3, e2);
-    let e3 = F.eql(F.sqr(tv2), n), root = F.cmov(tv1, tv2, e3);
-    return assertIsSquare(F, root, n), root;
+    let e3 = F.eql(F.sqr(tv2), n2), root = F.cmov(tv1, tv2, e3);
+    return assertIsSquare(F, root, n2), root;
   });
 }
 function tonelliShanks(P2) {
@@ -6472,13 +7192,13 @@ function tonelliShanks(P2) {
   if (S === 1)
     return sqrt3mod4;
   let cc = _Fp.pow(Z, Q), Q1div2 = (Q + _1n2) / _2n;
-  return function(Fp2, n) {
+  return function(Fp2, n2) {
     let F = Fp2;
-    if (F.is0(n))
-      return n;
-    if (FpLegendre(F, n) !== 1)
+    if (F.is0(n2))
+      return n2;
+    if (FpLegendre(F, n2) !== 1)
       throw new Error("Cannot find square root");
-    let M2 = S, c = F.mul(F.ONE, cc), t = F.pow(n, Q), R = F.pow(n, Q1div2);
+    let M2 = S, c = F.mul(F.ONE, cc), t = F.pow(n2, Q), R = F.pow(n2, Q1div2);
     for (; !F.eql(t, F.ONE); ) {
       if (F.is0(t))
         throw new Error("Cannot find square root: probably non-prime P");
@@ -6531,21 +7251,21 @@ function FpInvertBatch(Fp2, nums, passZero = !1) {
   let F = Fp2, inverted = new Array(nums.length).fill(passZero ? F.ZERO : void 0), multipliedAcc = nums.reduce((acc, num, i) => F.is0(num) ? acc : (inverted[i] = acc, F.mul(acc, num)), F.ONE), invertedAcc = F.inv(multipliedAcc);
   return nums.reduceRight((acc, num, i) => F.is0(num) ? acc : (inverted[i] = F.mul(acc, inverted[i]), F.mul(acc, num)), invertedAcc), inverted;
 }
-function FpLegendre(Fp2, n) {
+function FpLegendre(Fp2, n2) {
   validateField(Fp2);
   let F = Fp2;
   aoddModulus(F.ORDER, "FpLegendre");
-  let p1mod2 = (F.ORDER - _1n2) / _2n, powered = F.pow(n, p1mod2), yes = F.eql(powered, F.ONE), zero = F.eql(powered, F.ZERO), no = F.eql(powered, F.neg(F.ONE));
+  let p1mod2 = (F.ORDER - _1n2) / _2n, powered = F.pow(n2, p1mod2), yes = F.eql(powered, F.ONE), zero = F.eql(powered, F.ZERO), no = F.eql(powered, F.neg(F.ONE));
   if (!yes && !zero && !no)
     throw new Error("invalid Legendre symbol result");
   return yes ? 1 : zero ? 0 : -1;
 }
-function nLength(n, nBitLength) {
-  if (nBitLength !== void 0 && anumber2(nBitLength), n <= _0n2)
-    throw new Error("invalid n length: expected positive n, got " + n);
+function nLength(n2, nBitLength) {
+  if (nBitLength !== void 0 && anumber2(nBitLength), n2 <= _0n2)
+    throw new Error("invalid n length: expected positive n, got " + n2);
   if (nBitLength !== void 0 && nBitLength < 1)
     throw new Error("invalid n length: expected positive bit length, got " + nBitLength);
-  let bits = bitLen(n);
+  let bits = bitLen(n2);
   if (nBitLength !== void 0 && nBitLength < bits)
     throw new Error(`invalid n length: expected nBitLength (${nBitLength}) >= bitLen(n) (${bits})`);
   let _nBitLength = nBitLength !== void 0 ? nBitLength : bits, nByteLength = Math.ceil(_nBitLength / 8);
@@ -6724,21 +7444,21 @@ function oddMultiples(p, size) {
     t.push(t[j - 1].add(dbl));
   return t;
 }
-function wnafDigits(n, W2) {
+function wnafDigits(n2, W2) {
   let size = 2 ** W2, half = size / 2, mask = BigInt(size - 1), d = [];
-  for (; n > _0n3; ) {
+  for (; n2 > _0n3; ) {
     let w = 0;
-    n & _1n3 && (w = Number(n & mask), w >= half && (w -= size), n -= BigInt(w)), d.push(w), n >>= _1n3;
+    n2 & _1n3 && (w = Number(n2 & mask), w >= half && (w -= size), n2 -= BigInt(w)), d.push(w), n2 >>= _1n3;
   }
   return d;
 }
-function signedWindowDigits(n, W2, windows) {
+function signedWindowDigits(n2, W2, windows) {
   let size = 2 ** W2, half = size / 2, mask = BigInt(size - 1), shiftBy = BigInt(W2), d = [];
   for (let w = 0; w < windows; w++) {
-    let v = Number(n & mask);
-    n >>= shiftBy, v > half && (v -= size, n += _1n3), d.push(v);
+    let v = Number(n2 & mask);
+    n2 >>= shiftBy, v > half && (v -= size, n2 += _1n3), d.push(v);
   }
-  if (n !== _0n3)
+  if (n2 !== _0n3)
     throw new Error("invalid wnaf");
   return d;
 }
@@ -6800,8 +7520,8 @@ var ScalarMultiplier = class {
    * signedWindowDigits throws if `n` exceeds the table.
    * @returns real and fake (for const-time) points
    */
-  wnafCachedCT(precomputes, n) {
-    let { W: W2, windows, comp } = precomputes, half = 2 ** (W2 - 1), digits = signedWindowDigits(n, W2, windows), p = this.ZERO, f = this.BASE;
+  wnafCachedCT(precomputes, n2) {
+    let { W: W2, windows, comp } = precomputes, half = 2 ** (W2 - 1), digits = signedWindowDigits(n2, W2, windows), p = this.ZERO, f = this.BASE;
     for (let w = 0; w < windows; w++) {
       let digit = digits[w], start = w * half, idx = Math.abs(digit) - 1, sel = comp[start];
       for (let i = 1; i < half; i++)
@@ -6832,9 +7552,9 @@ var ScalarMultiplier = class {
   // Constant-time dispatch shared by mulCT / mulCTBlinded. Un-precomputed points (W===1, e.g.
   // ECDH peer keys) skip building a throwaway cached table in favor of a small fixed-window
   // multiply. `n` must be < 2^bits.
-  runCT(point, n, bits, transform) {
+  runCT(point, n2, bits, transform) {
     let W2 = getWindowSize(point);
-    return W2 === 1 ? this.fixedWindowCT(point, n, bits) : this.wnafCachedCT(this.getWnafPrecomputes(W2, point, bits, transform), n);
+    return W2 === 1 ? this.fixedWindowCT(point, n2, bits) : this.wnafCachedCT(this.getWnafPrecomputes(W2, point, bits, transform), n2);
   }
   mulCT(point, scalar, transform) {
     return this.validateMulInput(point, scalar), this.runCT(point, scalar, this.bits, transform);
@@ -6846,8 +7566,8 @@ var ScalarMultiplier = class {
     if (!isBytes3(blind) || blind.length !== BLIND_BYTES)
       throw new Error("randomBytes returned invalid byte array");
     blind[0] = blind[0] & 63 | 128;
-    let n = scalar + bytesToNumberBE(blind) * this.Point.Fn.ORDER;
-    return this.runCT(point, n, bits, transform);
+    let n2 = scalar + bytesToNumberBE(blind) * this.Point.Fn.ORDER;
+    return this.runCT(point, n2, bits, transform);
   }
   /**
    * Constant-time multiplication `n*point` for an un-precomputed point, via a small fixed window.
@@ -6864,7 +7584,7 @@ var ScalarMultiplier = class {
    * @returns real point `p`; `f` duplicates it only to match {@link wnafCachedCT}'s return shape
    * (this path needs no fake accumulator — its op-count is already scalar-independent).
    */
-  fixedWindowCT(point, n, bits) {
+  fixedWindowCT(point, n2, bits) {
     let W2 = FW_WINDOW, size = 1 << W2, mask = bitMask(W2), table = new Array(size);
     table[0] = this.ZERO;
     for (let i = 1; i < size; i++)
@@ -6874,7 +7594,7 @@ var ScalarMultiplier = class {
       if (window !== windows - 1)
         for (let d = 0; d < W2; d++)
           acc = acc.double();
-      let digit = Number(n >> BigInt(window * W2) & mask), sel = table[0];
+      let digit = Number(n2 >> BigInt(window * W2) & mask), sel = table[0];
       for (let i = 1; i < size; i++)
         sel = i === digit ? table[i] : sel;
       acc = acc.add(sel);
@@ -6913,7 +7633,7 @@ var ScalarMultiplier = class {
 function mulAddUnsafe(c, points, scalars, allowOversized = !1) {
   if (validatePointCons(c), validateMSMPoints(points, c), abool(allowOversized, "allowOversized"), validateMSMScalars(scalars, c.Fn, allowOversized ? c.Fn.ORDER ** _4n2 : void 0), points.length !== scalars.length)
     throw new Error("arrays of points and scalars must have equal length");
-  let tables = points.map((p) => oddMultiples(p, 4)), digits = scalars.map((n) => wnafDigits(n, 4));
+  let tables = points.map((p) => oddMultiples(p, 4)), digits = scalars.map((n2) => wnafDigits(n2, 4));
   return wnafWalk(c.ZERO, tables, digits);
 }
 function createField(order, field, isLE) {
@@ -6963,10 +7683,10 @@ function edwards(params, extraOpts = {}) {
     throw new Error("edwards: CURVE.d must be a non-square in Fp for complete addition formulas");
   validateObject(opts, {}, { uvRatio: "function", randomBytes: "function" });
   let randomBytes6 = opts.randomBytes === void 0 ? randomBytes3 : opts.randomBytes, MASK = _2n2 << BigInt(Fp2.BYTES * 8) - _1n4;
-  function isOdd(n) {
+  function isOdd(n2) {
     if (!Fp2.isOdd)
       throw new Error("Field does not have .isOdd()");
-    return Fp2.isOdd(n);
+    return Fp2.isOdd(n2);
   }
   let uvRatio3 = opts.uvRatio === void 0 ? (u, v) => {
     try {
@@ -6978,9 +7698,9 @@ function edwards(params, extraOpts = {}) {
   if (!isEdValidXY(Fp2, CURVE, CURVE.Gx, CURVE.Gy))
     throw new Error("bad curve params: generator point");
   let mulA = Fp2.eql(CURVE.a, Fp2.neg(Fp2.ONE)) ? (x) => Fp2.neg(x) : Fp2.eql(CURVE.a, Fp2.ONE) ? (x) => x : (x) => Fp2.mul(CURVE.a, x);
-  function acoord(title, n, banZero = !1) {
+  function acoord(title, n2, banZero = !1) {
     let min = banZero ? _1n4 : _0n4;
-    return aInRange("coordinate " + title, n, min, MASK), n;
+    return aInRange("coordinate " + title, n2, min, MASK), n2;
   }
   function aedpoint(other) {
     if (!(other instanceof Point2))
@@ -7285,7 +8005,7 @@ function montgomery(curveDef) {
   let CURVE = validateOpts(curveDef), { P: P2, type, adjustScalarBytes: adjustScalarBytes2, powPminus2, randomBytes: rand } = CURVE, mulBaseHook = CURVE.scalarMultBase, is25519 = type === "x25519";
   if (!is25519 && type !== "x448")
     throw new Error("invalid type");
-  let randomBytes_ = rand === void 0 ? randomBytes3 : rand, montgomeryBits = is25519 ? 255 : 448, swap = cswap(P2), fieldLen = is25519 ? 32 : 56, Gu = BigInt(is25519 ? 9 : 5), a24 = BigInt(is25519 ? 121665 : 39081), minScalar = is25519 ? _2n3 ** BigInt(254) : _2n3 ** BigInt(447), maxAdded = is25519 ? BigInt(8) * (_2n3 ** BigInt(251) - _1n5) : BigInt(4) * (_2n3 ** BigInt(445) - _1n5), maxScalar = minScalar + maxAdded + _1n5, modP2 = (n) => mod(n, P2), GuBytes = encodeU(Gu);
+  let randomBytes_ = rand === void 0 ? randomBytes3 : rand, montgomeryBits = is25519 ? 255 : 448, swap = cswap(P2), fieldLen = is25519 ? 32 : 56, Gu = BigInt(is25519 ? 9 : 5), a24 = BigInt(is25519 ? 121665 : 39081), minScalar = is25519 ? _2n3 ** BigInt(254) : _2n3 ** BigInt(447), maxAdded = is25519 ? BigInt(8) * (_2n3 ** BigInt(251) - _1n5) : BigInt(4) * (_2n3 ** BigInt(445) - _1n5), maxScalar = minScalar + maxAdded + _1n5, modP2 = (n2) => mod(n2, P2), GuBytes = encodeU(Gu);
   function encodeU(u) {
     return numberToBytesLE(modP2(u), fieldLen);
   }
@@ -7548,7 +8268,7 @@ function loadNoiseLibrary() {
     }
   })), libraryPromise;
 }
-var EMPTY_AD = new Uint8Array(0), NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/3"), TEXT_ENCODER = new TextEncoder(), TEXT_DECODER = new TextDecoder(), TAG_FAMILY_PREFIX = new TextEncoder().encode("tide-sync/"), VERSION_REFUSAL_MAGIC = new TextEncoder().encode("TIDE-REFUSED-VERSION "), VERSION_REFUSAL_FRAME = new Uint8Array([
+var EMPTY_AD = new Uint8Array(0), NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/4"), TEXT_ENCODER = new TextEncoder(), TEXT_DECODER = new TextDecoder(), TAG_FAMILY_PREFIX = new TextEncoder().encode("tide-sync/"), VERSION_REFUSAL_MAGIC = new TextEncoder().encode("TIDE-REFUSED-VERSION "), VERSION_REFUSAL_FRAME = new Uint8Array([
   ...VERSION_REFUSAL_MAGIC,
   ...NOISE_PROLOGUE
 ]), XX_MESSAGE2_BYTES = 96, XX_MESSAGE1_EMPTY_BYTES = 32;
@@ -7579,7 +8299,7 @@ function noiseStaticsFromIdentity(identitySeed) {
   let privateKey = ed25519ToX25519PrivateKey(identitySeed);
   return { privateKey, publicKey: x25519.getPublicKey(privateKey) };
 }
-var FrameQueue = class {
+var MAX_QUEUED_FRAMES = 2, MAX_QUEUED_BYTES = 8 * 1024 * 1024, FrameQueue = class {
   queue = [];
   /**
    * TD-019 F4, deliberately ONE slot ("newest receive wins"). The sync engine
@@ -7594,6 +8314,28 @@ var FrameQueue = class {
    */
   waiter = null;
   closed = !1;
+  queuedBytes = 0;
+  roomWaiter = null;
+  /** Frames and bytes waiting for the reader (TD-068: bounded by the feed loop, never by push). */
+  size() {
+    return { frames: this.queue.length, bytes: this.queuedBytes };
+  }
+  /**
+   * Resolves when fewer than MAX_QUEUED_FRAMES frames and fewer than MAX_QUEUED_BYTES bytes wait unread (or the queue
+   * is closed). The carrier feed awaits it before reading the next frame, so the socket stays paused while the session
+   * is not reading. `push` stays unconditional (kill sentinel, loopback pipes).
+   */
+  whenRoom() {
+    return this.closed || this.queue.length < MAX_QUEUED_FRAMES && this.queuedBytes < MAX_QUEUED_BYTES ? Promise.resolve() : new Promise((resolve) => {
+      this.roomWaiter = resolve;
+    });
+  }
+  roomChanged() {
+    if (this.roomWaiter !== null && (this.closed || this.queue.length < MAX_QUEUED_FRAMES && this.queuedBytes < MAX_QUEUED_BYTES)) {
+      let w = this.roomWaiter;
+      this.roomWaiter = null, w();
+    }
+  }
   push(frame) {
     if (!this.closed) {
       if (this.waiter !== null) {
@@ -7601,17 +8343,17 @@ var FrameQueue = class {
         this.waiter = null, w(frame);
         return;
       }
-      this.queue.push(frame);
+      this.queue.push(frame), this.queuedBytes += frame.length;
     }
   }
   receive() {
     let next = this.queue.shift();
-    return next !== void 0 ? Promise.resolve(next) : this.closed ? Promise.resolve(null) : new Promise((resolve) => {
+    return next !== void 0 ? (this.queuedBytes -= next.length, this.roomChanged(), Promise.resolve(next)) : this.closed ? Promise.resolve(null) : new Promise((resolve) => {
       this.waiter = resolve;
     });
   }
   close() {
-    if (this.closed = !0, this.waiter !== null) {
+    if (this.closed = !0, this.roomChanged(), this.waiter !== null) {
       let w = this.waiter;
       this.waiter = null, w(null);
     }
@@ -7842,7 +8584,7 @@ async function handshakeOverTransport(role, inner, identitySeed) {
       for (; ; ) {
         let frame;
         try {
-          frame = await inner.receive();
+          await inbound.whenRoom(), frame = await inner.receive();
         } catch (err2) {
           if (err2 instanceof FramingError) {
             inbound.push(SESSION_KILL_FRAME);
@@ -7896,7 +8638,7 @@ var FramingError = class extends Error {
 );
 
 // src/network/sync_runtime.ts
-var KEY_FILE = "device_identity.key", SYNC_DEFAULT_PORT = 47471, MAX_FRAME = 4 * 1024 * 1024, PRE_AUTH_MAX_FRAME = 4 * 1024, HANDSHAKE_FRAMES_INITIATOR = 1, HANDSHAKE_FRAMES_RESPONDER = 2;
+var KEY_FILE = "device_identity.key", SYNC_DEFAULT_PORT = 47471, MAX_FRAME = 65535, MAX_UNAUTHENTICATED = 16, MAX_FINISHED_WAITING = 32, MAX_LISTENER_CONNECTIONS = MAX_UNAUTHENTICATED + 16 + MAX_FINISHED_WAITING, PRE_AUTH_MAX_FRAME = 4 * 1024, HANDSHAKE_FRAMES_INITIATOR = 1, HANDSHAKE_FRAMES_RESPONDER = 2;
 function loadOrCreateIdentity(dataDir) {
   let path = join(dataDir, KEY_FILE);
   if (existsSync2(path))
@@ -7905,32 +8647,34 @@ function loadOrCreateIdentity(dataDir) {
   return writeFileSync2(path, Buffer.from(id.privateKey), { mode: 384 }), id;
 }
 function socketFraming(sock, preAuthFrames) {
-  let buffer = Buffer.alloc(0), queue = [], notify = null, closed = !1, wake = () => {
-    if (notify && (queue.length > 0 || closed)) {
-      let n = notify;
-      notify = null, n();
+  let buffer = Buffer.alloc(0), notify = null, closed = !1, paused = !1, failed = !1, wake = () => {
+    if (notify) {
+      let n2 = notify;
+      notify = null, n2();
     }
-  }, failed = !1, fail2 = (err2) => {
+  }, fail2 = (err2) => {
     closed = !0, err2 && (failed = !0), wake();
-  }, framesIn = 0, intakeStopped = !1;
-  sock.on("data", (chunk) => {
-    if (!intakeStopped) {
-      for (buffer = Buffer.concat([buffer, chunk]); buffer.length >= 4 && !closed; ) {
-        let len = buffer.readUInt32BE(0), limit = framesIn < preAuthFrames ? PRE_AUTH_MAX_FRAME : MAX_FRAME;
-        if (len > limit) {
-          failed = !0, sock.destroy();
-          return;
-        }
-        if (buffer.length < 4 + len) break;
-        queue.push(Buffer.from(buffer.subarray(4, 4 + len))), framesIn++, buffer = Buffer.from(buffer.subarray(4 + len));
-      }
-      wake();
+  }, framesIn = 0, intakeStopped = !1, limitNow = () => framesIn < preAuthFrames ? PRE_AUTH_MAX_FRAME : MAX_FRAME, headerOk = () => {
+    if (buffer.length < 4 || buffer.readUInt32BE(0) <= limitNow()) return !0;
+    failed = !0;
+    try {
+      sock.resetAndDestroy();
+    } catch {
+      sock.destroy();
     }
+    return !1;
+  }, hasFrame = () => buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0);
+  sock.on("data", (chunk) => {
+    intakeStopped || (buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]), headerOk() && (hasFrame() && !paused && (paused = !0, sock.pause()), wake()));
   }), sock.on("close", () => fail2()), sock.on("error", () => fail2(!0)), sock.on("end", () => fail2());
-  let closedError = () => failed ? new FramingError("sync carrier failed (RST/socket error/oversize frame)") : new CarrierClosedError("sync connection already closed");
+  let closedError = () => failed ? new FramingError("sync carrier failed (RST/socket error/oversize frame)") : new CarrierClosedError("sync connection already closed"), cut = () => {
+    if (!hasFrame()) return null;
+    let len = buffer.readUInt32BE(0), frame = new Uint8Array(buffer.subarray(4, 4 + len));
+    return buffer = buffer.subarray(4 + len), framesIn++, headerOk() && paused && !hasFrame() && !intakeStopped && (paused = !1, sock.resume()), frame;
+  };
   return {
     stopIntake() {
-      intakeStopped = !0, queue.length = 0, buffer = Buffer.alloc(0);
+      intakeStopped = !0, buffer = Buffer.alloc(0), (paused || sock.isPaused()) && (paused = !1, sock.resume());
     },
     /**
      * Resolves when the frame has been handed to the kernel (the write
@@ -7952,14 +8696,15 @@ function socketFraming(sock, preAuthFrames) {
       }
     },
     async receive() {
-      if (queue.length > 0) return new Uint8Array(queue.shift());
-      if (closed && failed) throw new FramingError("sync carrier failed (RST/socket error/oversize frame)");
-      if (closed) return null;
-      if (await new Promise((resolve) => {
-        notify = resolve;
-      }), queue.length > 0) return new Uint8Array(queue.shift());
-      if (failed) throw new FramingError("sync carrier failed (RST/socket error/oversize frame)");
-      return null;
+      for (; ; ) {
+        let f = cut();
+        if (f !== null) return f;
+        if (closed && failed) throw new FramingError("sync carrier failed (RST/socket error/oversize frame)");
+        if (closed) return null;
+        await new Promise((resolve) => {
+          notify = resolve;
+        });
+      }
     }
   };
 }
@@ -8001,10 +8746,10 @@ function refusalSender(sock) {
     });
   });
 }
-function closers(sock, raw, stopIntake) {
-  let finishing, finish = () => (finishing ??= drainQueued(raw, SYNC_IDLE_TIMEOUT_MS).then(() => {
-    sock.end(), stopIntake();
-  }), finishing);
+function closers(sock, raw, stopIntake, onFinished) {
+  let finishing, finish = () => (finishing === void 0 && (stopIntake(), finishing = drainQueued(raw, SYNC_IDLE_TIMEOUT_MS).then(() => {
+    sock.end(), onFinished?.();
+  })), finishing);
   return {
     finish,
     done: () => {
@@ -8023,15 +8768,22 @@ function closers(sock, raw, stopIntake) {
   };
 }
 function serveSync(identitySeed, port, onSession) {
-  let server = createServer((sock) => {
-    (async () => {
+  let unauthenticated = /* @__PURE__ */ new Set(), finishedWaiting = /* @__PURE__ */ new Set(), evictOldest = (set, max, reset) => {
+    for (; set.size > max; ) {
+      let oldest = set.values().next().value;
+      set.delete(oldest), reset ? oldest.resetAndDestroy() : oldest.destroy();
+    }
+  }, server = createServer((sock) => {
+    unauthenticated.add(sock), evictOldest(unauthenticated, MAX_UNAUTHENTICATED, !0), sock.once("close", () => {
+      unauthenticated.delete(sock), finishedWaiting.delete(sock);
+    }), (async () => {
       try {
         let inner = socketFraming(sock, HANDSHAKE_FRAMES_RESPONDER), raw = await handshakeOverTransport(
           "responder",
           inner,
           identitySeed
         );
-        onSession({
+        unauthenticated.delete(sock), onSession({
           raw,
           transport: new NoiseSessionTransport(
             raw.sendCipher,
@@ -8045,7 +8797,9 @@ function serveSync(identitySeed, port, onSession) {
             raw
           ),
           json: makeJsonChannel(raw),
-          ...closers(sock, raw, inner.stopIntake)
+          ...closers(sock, raw, inner.stopIntake, () => {
+            sock.destroyed || (finishedWaiting.add(sock), evictOldest(finishedWaiting, MAX_FINISHED_WAITING, !1));
+          })
         });
       } catch (err2) {
         if (err2 instanceof IncompatibleVersionError && !sock.destroyed) {
@@ -8062,7 +8816,7 @@ function serveSync(identitySeed, port, onSession) {
       }
     })();
   });
-  return new Promise((resolve, reject) => {
+  return server.maxConnections = MAX_LISTENER_CONNECTIONS, new Promise((resolve, reject) => {
     server.once("error", reject), server.listen(port, () => {
       let addr = server.address(), actualPort = typeof addr == "object" && addr !== null ? addr.port : port;
       resolve({ actualPort, close: () => server.close() });
@@ -8322,7 +9076,7 @@ function foldLine(line) {
   return chunk && parts.push(chunk), parts.join(`\r
  `);
 }
-var p2 = (n) => String(n).padStart(2, "0");
+var p2 = (n2) => String(n2).padStart(2, "0");
 function utcStamp(ms) {
   let d = new Date(ms);
   return `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}T${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}Z`;
@@ -8708,7 +9462,7 @@ function inclusiveEndFromExclusive(excl) {
   if (!excl) return "";
   let [y, m, d] = excl.split("-").map(Number), dt = new Date(Date.UTC(y, m - 1, d));
   dt.setUTCDate(dt.getUTCDate() - 1);
-  let p = (n) => String(n).padStart(2, "0");
+  let p = (n2) => String(n2).padStart(2, "0");
   return `${dt.getUTCFullYear()}-${p(dt.getUTCMonth() + 1)}-${p(dt.getUTCDate())}`;
 }
 function parseDateTime(v, tzId) {
@@ -8753,9 +9507,9 @@ function unescapeText(v) {
   for (let i = 0; i < v.length; i++) {
     let c = v[i];
     if (c === "\\" && i + 1 < v.length) {
-      let n = v[++i];
-      n === "n" || n === "N" ? out += `
-` : out += n;
+      let n2 = v[++i];
+      n2 === "n" || n2 === "N" ? out += `
+` : out += n2;
     } else
       out += c;
   }
@@ -8850,7 +9604,7 @@ function planImport(parsed, existing) {
     });
   }
   return { plan: { actions }, notices };
-  function planSingle(e, isDuplicate) {
+  function planSingle(e, isDuplicate2) {
     if (e.uid === "" || skippedUids.has(e.uid)) return;
     if (existing.tombstonedIds.has(e.uid)) {
       actions.push({ kind: "skip", uid: e.uid, reason: "matches a tombstoned (deleted) entity \u2014 never resurrected" }), skippedUids.add(e.uid);
@@ -10513,9 +11267,9 @@ var RestoreState = class {
     return existsSync3(this.sentMarkPath);
   }
   /** Write the high-water number (temp + rename; the fsync happens at start and shutdown, see flushSentMark). */
-  writeSentMark(n) {
+  writeSentMark(n2) {
     let tmp = `${this.sentMarkPath}.tmp`;
-    writeFileSync3(tmp, String(n), { mode: 384 }), renameSync(tmp, this.sentMarkPath);
+    writeFileSync3(tmp, String(n2), { mode: 384 }), renameSync(tmp, this.sentMarkPath);
   }
   /**
    * Settle the high-water file after a request ended: when an own change was made inside a larger transaction
@@ -10580,7 +11334,7 @@ function retryStartupWrite(file, fn, tries = 10, waitMs = 500) {
 // src/persistence/same_device_question.ts
 import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
 import { join as join3 } from "node:path";
-var ANSWERS_FILE = "same_device_answers.json", NOT_OPEN_TEXT = "That question is no longer open.", key = (o, n) => `${o}|${n}`, AnswerStore = class {
+var ANSWERS_FILE = "same_device_answers.json", NOT_OPEN_TEXT = "That question is no longer open.", key = (o, n2) => `${o}|${n2}`, AnswerStore = class {
   constructor(dataDir) {
     this.dataDir = dataDir;
     if (dataDir !== void 0)
@@ -10595,11 +11349,11 @@ var ANSWERS_FILE = "same_device_answers.json", NOT_OPEN_TEXT = "That question is
   }
   dataDir;
   answered = /* @__PURE__ */ new Set();
-  has(o, n) {
-    return this.answered.has(key(o, n));
+  has(o, n2) {
+    return this.answered.has(key(o, n2));
   }
-  addNo(o, n) {
-    this.answered.add(key(o, n)), this.dataDir !== void 0 && writeFileAtomic(join3(this.dataDir, ANSWERS_FILE), JSON.stringify([...this.answered]));
+  addNo(o, n2) {
+    this.answered.add(key(o, n2)), this.dataDir !== void 0 && writeFileAtomic(join3(this.dataDir, ANSWERS_FILE), JSON.stringify([...this.answered]));
   }
 };
 function openQuestions(db, answers) {
@@ -10653,7 +11407,7 @@ function installationFiles({ dbPath, dataDir }) {
   ];
 }
 function stamp(d) {
-  let p = (n) => String(n).padStart(2, "0");
+  let p = (n2) => String(n2).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 function upFrontChecks(paths) {
@@ -10773,7 +11527,14 @@ function notifyDataChanged(stats, sink) {
     } catch {
     }
 }
-var ownSessionRecord = /* @__PURE__ */ new WeakMap(), IdentityMismatchError = class extends Error {
+function plainBytes(n2) {
+  return n2 >= 1024 * 1048576 ? `${Number((n2 / (1024 * 1048576)).toFixed(2))} GB` : n2 >= 1048576 ? `${Math.round(n2 / 1048576)} MB` : `${Math.max(1, Math.round(n2 / 1024))} KB`;
+}
+var ownSessionRecord = /* @__PURE__ */ new WeakMap(), MAX_INBOUND_SESSIONS = 16, SyncBusyError = class extends Error {
+  constructor() {
+    super("too many sessions are open at once; this one was ended"), this.name = "SyncBusyError";
+  }
+}, IdentityMismatchError = class extends Error {
   constructor(message) {
     super(message), this.name = "IdentityMismatchError";
   }
@@ -10869,9 +11630,9 @@ var SyncManager = class {
   }
   /** A2 (design 1.2): sessions still unwinding (their bookkeeping writes must finish before the database closes). */
   liveSessionTotal() {
-    let n = 0;
-    for (let set of this.liveSessions.values()) n += set.size;
-    return n;
+    let n2 = 0;
+    for (let set of this.liveSessions.values()) n2 += set.size;
+    return n2;
   }
   /** A2 (design 2.2): sync is paused (warning, mismatch or switch under way). */
   isPaused() {
@@ -11098,9 +11859,13 @@ var SyncManager = class {
     if (o.reason === void 0) return out;
     if (out.reason = o.reason, o.reason === "held")
       out.message = `Waiting on a change from ${this.deviceRef(o.held_origin ?? peerId)}`;
+    else if (o.reason === "runaway")
+      out.message = `${this.labelOf(o.limited_origin ?? peerId)} produced far more changes than a person could (over ${LIMITS.haywireCount.toLocaleString("en-US")} within a day by its own clock), so this device stopped accepting changes from it. What it already sent is kept. To use that device again: on that device choose Start fresh, then pair it again; it comes back as a new device.`;
+    else if (o.reason === "storage_limit")
+      out.message = o.overall === !0 || o.limited_origin === void 0 ? `This device holds the most data it accepts from other devices (${plainBytes(LIMITS.globalBytes)}). New changes from other devices are not stored.` : `${this.labelOf(o.limited_origin)} has sent more data than this device accepts from one device (${plainBytes(LIMITS.originBytes)}). New changes from it are not stored; what is already stored stays. To use that device again: on that device choose Start fresh, then pair it again; it comes back as a new device.`;
     else if (o.reason === "not_servable") {
-      let n = o.unservable ?? 0;
-      out.message = `${this.labelOf(peerId)} couldn't pass on ${n} change${n === 1 ? "" : "s"}: it does not have ${n === 1 ? "it" : "them"}.`;
+      let n2 = o.unservable ?? 0;
+      out.message = `${this.labelOf(peerId)} couldn't pass on ${n2} change${n2 === 1 ? "" : "s"}: it does not have ${n2 === 1 ? "it" : "them"}.`;
     } else
       out.message = `The connection to ${this.labelOf(peerId)} ended before all changes arrived.`;
     return out;
@@ -11151,7 +11916,7 @@ var SyncManager = class {
    * nothing is exchanged and nothing is persisted (DC-11 §4.6 silent drop).
    */
   async runEngineSession(session, expectedDeviceId, inbound = !1, attempt) {
-    let remoteKeyBuf = Buffer.from(session.raw.remoteStaticKey()), resetOnFailure = !1, closed = !1, closeOnFailure = (err2) => {
+    let remoteKeyBuf = Buffer.from(session.raw.remoteStaticKey()), resetOnFailure = !1, closed = !1, slotHeld = !1, closeOnFailure = (err2) => {
       closed || (closed = !0, resetOnFailure && !(err2 instanceof PeerClosedBeforeHelloError) ? session.reset() : resetOnFailure ? session.done() : session.refuse());
     };
     try {
@@ -11171,7 +11936,10 @@ var SyncManager = class {
         if (!inbound) throw new Error(SYNC_PAUSED_TEXT);
         return resetOnFailure = !0, closed = !0, await session.transport.send({ v: 1, type: "HELLO", device_clock: {}, servable_upto: {} }), session.done(), { sent: 1, receivedApplied: 0, receivedBuffered: 0, receivedDuplicate: 0, remote_device_id: trustedRemoteId };
       }
-      resetOnFailure = !0;
+      if (resetOnFailure = !0, inbound) {
+        if (this.inboundActive >= MAX_INBOUND_SESSIONS) throw new SyncBusyError();
+        this.inboundActive++, slotHeld = !0;
+      }
       let revocations = makeDbRevocationChannel(this.core.db, {
         selfDeviceId: this.identity.deviceId,
         selfPublicKey: this.identity.publicKey,
@@ -11244,8 +12012,12 @@ var SyncManager = class {
       };
     } catch (err2) {
       throw closeOnFailure(err2), err2;
+    } finally {
+      slotHeld && this.inboundActive--;
     }
   }
+  /** Inbound sessions past the trust gate that are alive (DC-05 B.17). */
+  inboundActive = 0;
   /**
    * DC-27 §4.5 gate: match the handshake's remote static key against EVERY
    * peers row (trusted and revoked) and evaluate DC-05 §3.3 canSynchronize
@@ -11608,7 +12380,16 @@ function makeDispatcher(core, sync) {
               'resolve_conflict: args.option.kind must be "keep_mine" | "keep_theirs" | "resolved_custom"'
             );
         }
-        return new ConflictsViewModel(core.db, core.selfDeviceId, core).resolve(args.conflict_id, option);
+        let vm = new ConflictsViewModel(core.db, core.selfDeviceId, core);
+        try {
+          return vm.resolve(args.conflict_id, option);
+        } catch (e) {
+          if (e instanceof RecordLimitError) {
+            let t = (core.db.prepare("SELECT title FROM events WHERE event_id = ?").get(e.entityId)?.title ?? e.entityId).slice(0, 60);
+            throw new Error(e.untyped(t));
+          }
+          throw e;
+        }
       }
       case "skip_conflict":
         return (typeof args.conflict_id != "string" || args.conflict_id.length === 0) && fail("skip_conflict: args.conflict_id must be a non-empty string"), new ConflictsViewModel(core.db, core.selfDeviceId, core).skip(args.conflict_id), null;
@@ -11618,8 +12399,8 @@ function makeDispatcher(core, sync) {
   };
 }
 var SYNC_CONNECT_TIMEOUT_MS = (() => {
-  let raw = process.env.TIDE_SYNC_CONNECT_TIMEOUT_MS, n = raw !== void 0 ? Number(raw) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : 15e3;
+  let raw = process.env.TIDE_SYNC_CONNECT_TIMEOUT_MS, n2 = raw !== void 0 ? Number(raw) : NaN;
+  return Number.isFinite(n2) && n2 > 0 ? n2 : 15e3;
 })();
 function withTimeout(p, ms, message) {
   let timer, guard = new Promise((_, reject) => {
@@ -11739,6 +12520,9 @@ function makeSyncDispatcher(sync, core, endpoints) {
           // DC-21 §3.4/D4: the shell registers mDNS on this port (and
           // re-registers goodbye-first on change).
           listening_port: sync.ensureListener(),
+          // Batch B (design 2.2.7): how many other devices this device keeps in its own changes; the shell shows a plain
+          // line above 500 (it appears only after a forged-name flood).
+          device_clock_keys: core.db.prepare("SELECT COUNT(*) AS n FROM device_clock").get().n,
           // A2 (design 2.6): the restore warning, the identity mismatch, and whether editing is off.
           ...sync.restoreStatus()
         };
@@ -12033,6 +12817,7 @@ function main() {
   } catch (err2) {
     console.error("[tide] conflict back-fill failed, not starting:", err2 instanceof Error ? err2.message : String(err2)), process.exit(2);
   }
+  markStillInvalidQuarantine(core.db), runStartupAudit(core.db, syncIdentity.deviceId);
   try {
     let rr = replayReminderHistory(core.db);
     (rr.applied > 0 || rr.unresolved > 0) && console.error(
@@ -12163,11 +12948,13 @@ var self = process.argv[1] ?? "";
 process.env.VITEST === void 0 && /sidecar\.(mjs|ts|cjs)$/.test(self) && main();
 export {
   IdentityMismatchError,
+  MAX_INBOUND_SESSIONS,
   NoCandidateSyncedError,
   PAIRING_PAUSED_TEXT,
   REFUSED_STREAK_TO_WARN,
   RESTARTING_TEXT,
   SYNC_CONNECT_TIMEOUT_MS,
+  SyncBusyError,
   SyncManager,
   SyncRefusedError,
   dataChangedNoticeLine,

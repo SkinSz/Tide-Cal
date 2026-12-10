@@ -227,3 +227,34 @@ Needed by: tests/a1_debug_seam.test.ts, tests/a1_builder_extra.test.ts ([A1-15],
   not followed): the product shell cannot reach it. The harness talks to the backend over stdio.
 * Local notices (not a test seam, listed because the window uses them): ops `local_notices` (unseen rows of
   `local_notices`) and `local_notice_seen { notice_id }`, both in the Rust ALLOWED list (DC-07 amendment E).
+
+## B-L  Harness-only limit overrides `TIDE_LIMIT_*` (batch B, design-B sections 5 and 8; contract DC-08 Appendix F)
+Needed by: the batch B real-instance tests (design-B section 5: tests 14, 19, 21, 28, 32, 55-60, 62). Implemented: `applyLimitOverrides` and `engineCreateFault` in src/persistence/bridges/debug_seams.ts (release stand-ins in no_seams.ts).
+* Same mechanism as A-D: they exist ONLY in a `--debug-seams` bundle (`__TIDE_DEBUG_SEAMS__` true, module
+  src/persistence/bridges/debug_seams.ts). A RELEASE build ignores the environment variables entirely: the limits are
+  compile-time constants fixed to the numbers of DC-01 3.5 and DC-08 Appendix F as built, and neither the variable names
+  nor any seam symbol appears in the release bundle (src-tauri/resources/sidecar.mjs, dist release bundle). Absence is
+  proven by grep as for A1 (test 49).
+* Per-instance environment variables of the backend process, read once at start, each overriding one constant:
+  `TIDE_LIMIT_RECORD_BYTES` (128 KiB), `TIDE_LIMIT_NOTES` / `TIDE_LIMIT_TITLE` and the other field limits of DC-01 3.5,
+  `TIDE_LIMIT_ORIGIN_BYTES` (per-origin allowance, 288 MiB, confirmed), `TIDE_LIMIT_GLOBAL_BYTES` (global ceiling,
+  2.25 GiB, confirmed), `TIDE_LIMIT_UNATTRIBUTED_BYTES` (1 MiB), `TIDE_LIMIT_HAYWIRE_COUNT` (100,000) and
+  `TIDE_LIMIT_HAYWIRE_WINDOW_MS` (86,400,000); plus `TIDE_TEST_FAIL_ENGINE_CREATE=<n>` (the next n inbound sessions throw
+  where the sync engine is created; design test 12). The test author's rig (tests/helpers/batchb_real.ts) fixes the list.
+* The transport counts (16/16/32/64, 2 frames / 8 MiB, 65,535) are NOT overridable: those tests use real counts.
+* No Rust ALLOWED-list or `generate_handler!` change; the variables are read by the backend only.
+
+## B-R  Repair of an over-limit appointment (batch B, design B r5.3; DC-01 3.5 f, DC-12 R1, DC-08 D.7, DC-07 H)
+Not a test seam; a note for the Q1a build (moved dates follow), which reuses this code.
+* `src/persistence/separation.ts` reads ONLY stored changes that pass today's receive validation (`Hist.valid`, `validChanges`):
+  the series creating change, rule changes, base-start changes, the date's own changes, the inherited values of a separate
+  appointment and its reminders. There is no whole-set fallback: a rule change whose valid causal past has no valid start, or a
+  start change whose valid past has no valid rule, decides nothing (`expansionAt` returns null). Q1a (`expansionAt`, `retiredBy`,
+  the `planSeriesPattern` overlay) MUST read through the same view and keep that rule. Conflict participants are NOT filtered.
+* The whole-appointment record S (field_path "event", written by `EventCore.updateEvent` when `eventRepairPending` holds) carries
+  the STORED start and end; a changed time is a separate schedule record numbered right after it. `planSeriesPattern` must count
+  neither S nor that plain schedule record as a pattern change (no numbering, no `follow` marker) and must write them first.
+* `conflict_state.ts` `reconcileEvent` / `reconcileSeries` remove a separate appointment whose date is no longer listed (rows
+  only, children first, override row reset and rebuilt from the date's own changes: `dropSeparateRows`, `resetOverrideRow`).
+  Q1a retirement reuses this step; it must not build a second one.
+* Not built here: `update_series_pattern`, follow markers, and the repair writes that go with them (design 1.5a cases i-iv).

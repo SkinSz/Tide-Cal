@@ -170,7 +170,7 @@ const EMPTY_AD = new Uint8Array(0);
  * different generations fail at the handshake (sync AND pairing) instead of
  * exchanging messages the other side cannot read.
  */
-export const NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/3");
+export const NOISE_PROLOGUE = new TextEncoder().encode("tide-sync/4");
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
@@ -277,6 +277,10 @@ export function noiseStaticsFromIdentity(
  * ALWAYS ciphertext produced by a Noise CipherState — nothing else ever
  * writes to it (fail-closed structure, see header comment).
  */
+/** DC-08 C.3.1: at most this many unread frames / bytes wait per connection. */
+const MAX_QUEUED_FRAMES = 2;
+const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
+
 class FrameQueue {
   private queue: Uint8Array[] = [];
   /**
@@ -292,6 +296,33 @@ class FrameQueue {
    */
   private waiter: ((frame: Uint8Array | null) => void) | null = null;
   private closed = false;
+  private queuedBytes = 0;
+  private roomWaiter: (() => void) | null = null;
+
+  /** Frames and bytes waiting for the reader (TD-068: bounded by the feed loop, never by push). */
+  size(): { frames: number; bytes: number } {
+    return { frames: this.queue.length, bytes: this.queuedBytes };
+  }
+
+  /**
+   * Resolves when fewer than MAX_QUEUED_FRAMES frames and fewer than MAX_QUEUED_BYTES bytes wait unread (or the queue
+   * is closed). The carrier feed awaits it before reading the next frame, so the socket stays paused while the session
+   * is not reading. `push` stays unconditional (kill sentinel, loopback pipes).
+   */
+  whenRoom(): Promise<void> {
+    if (this.closed || (this.queue.length < MAX_QUEUED_FRAMES && this.queuedBytes < MAX_QUEUED_BYTES)) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.roomWaiter = resolve;
+    });
+  }
+
+  private roomChanged(): void {
+    if (this.roomWaiter !== null && (this.closed || (this.queue.length < MAX_QUEUED_FRAMES && this.queuedBytes < MAX_QUEUED_BYTES))) {
+      const w = this.roomWaiter;
+      this.roomWaiter = null;
+      w();
+    }
+  }
 
   push(frame: Uint8Array): void {
     if (this.closed) return;
@@ -302,11 +333,16 @@ class FrameQueue {
       return;
     }
     this.queue.push(frame);
+    this.queuedBytes += frame.length;
   }
 
   receive(): Promise<Uint8Array | null> {
     const next = this.queue.shift();
-    if (next !== undefined) return Promise.resolve(next);
+    if (next !== undefined) {
+      this.queuedBytes -= next.length;
+      this.roomChanged();
+      return Promise.resolve(next);
+    }
     if (this.closed) return Promise.resolve(null);
     return new Promise((resolve) => {
       this.waiter = resolve;
@@ -315,6 +351,7 @@ class FrameQueue {
 
   close(): void {
     this.closed = true;
+    this.roomChanged();
     if (this.waiter !== null) {
       const w = this.waiter;
       this.waiter = null;
@@ -362,7 +399,7 @@ async function runXxHandshake(
   };
 
   try {
-    // Prologue "tide-sync/3" (DC-05 §4); static key contributed by each side
+    // Prologue "tide-sync/4" (DC-05 §4); static key contributed by each side
     // (XX: -> e, <- e ee s es, -> s se).
     hs.Initialize(NOISE_PROLOGUE, staticKeys.privateKey, null, null);
     if (roleConstant === lib.constants.NOISE_ROLE_INITIATOR) {
@@ -872,6 +909,7 @@ export async function handshakeOverTransport(
       for (;;) {
         let frame: Uint8Array | null;
         try {
+          await inbound.whenRoom(); // back-pressure: the socket stays paused while the session does not read
           frame = await inner.receive();
         } catch (err) {
           if (err instanceof FramingError) {

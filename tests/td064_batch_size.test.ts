@@ -83,6 +83,19 @@ function addEvents(d: Device, n: number, description: (i: number) => string): vo
   }
 }
 
+
+/**
+ * DC-01 3.5 / DC-08 C.9 (batch B): the ordinary write path now refuses text over its limit, so a giant record is PLANTED:
+ * the stored change of the newest event gets `pad` extra characters in its payload value (as a peer would hold it).
+ * `field` "description" plants an over-limit note itself; "pad" plants an in-limit record that is only large.
+ */
+function plantBig(d: Device, field: "description" | "pad", chars: number, fill: string): void {
+  const row = d.db.prepare("SELECT change_id, payload FROM changes WHERE entity_type = 'event' ORDER BY rowid DESC LIMIT 1").get() as { change_id: string; payload: string };
+  const p = JSON.parse(row.payload) as { value: Record<string, unknown> };
+  p.value[field] = fill.repeat(chars);
+  d.db.prepare("UPDATE changes SET payload = ? WHERE change_id = ?").run(JSON.stringify(p), row.change_id);
+}
+
 const count = (db: Database.Database, sql: string): number =>
   (db.prepare(sql).get() as { n: number }).n;
 
@@ -254,8 +267,11 @@ describe("TD-064: sync messages larger than one Noise transport message", () => 
       const fresh = dev("PEER");
       trust(holder, fresh);
       trust(fresh, holder);
-      const big = "Ä".repeat(40_000); // 80,000 UTF-8 bytes
+      // was: one event with a 40,000-character note (80,000 UTF-8 bytes) through the write path. Now: a normal event whose
+      // stored record carries 40,000 extra characters (planted), so the single record is still about 80 KB.
+      const big = "short note";
       addEvents(holder, 1, () => big);
+      plantBig(holder, "pad", 40_000, "Ä");
       const r = await syncNow(holder, fresh);
       console.error(`[td064] dialer outcome: ${JSON.stringify(r.dialerOutcome)}`);
       console.error(`[td064] listener outcome: ${JSON.stringify(r.listenerOutcome)}; sent: ${summarize(r.listenerLog)}`);
@@ -266,6 +282,11 @@ describe("TD-064: sync messages larger than one Noise transport message", () => 
       const got = fresh.db.prepare("SELECT description FROM events").all() as Array<{ description: string }>;
       expect(got.length).toBe(1);
       expect(got[0]!.description).toBe(big);
+      // the whole 80 KB record (with its padding) arrived byte for byte
+      const payloadOf = (d: Device): string[] =>
+        (d.db.prepare("SELECT payload FROM changes WHERE entity_type = 'event' ORDER BY change_id").all() as Array<{ payload: string }>).map((r) => r.payload);
+      expect(payloadOf(fresh)).toEqual(payloadOf(holder));
+      expect(payloadOf(fresh).some((p) => Buffer.byteLength(p, "utf8") > 80_000)).toBe(true);
     },
   );
 
@@ -281,7 +302,8 @@ describe("TD-064: sync messages larger than one Noise transport message", () => 
       // bound exists yet (separate follow-up), so the ordinary write path
       // accepts it.
       addEvents(holder, 300, realisticDescription);
-      addEvents(holder, 1, () => "Ä".repeat(4_200_000)); // 8,400,000 UTF-8 bytes
+      addEvents(holder, 1, () => "x"); // was: a 4,200,000-character note through the write path; now planted below
+      plantBig(holder, "description", 4_200_000, "Ä"); // 8,400,000 UTF-8 bytes
       const r = await syncNow(holder, fresh);
       console.error(
         `[td064] ordinary events that reached the peer before the failure: ` +

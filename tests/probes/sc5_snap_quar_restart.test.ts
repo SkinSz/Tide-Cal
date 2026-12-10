@@ -95,7 +95,7 @@ test("SC5 compaction gap -> Trigger A snapshot -> incremental continues (DC-09)"
 
 test("SC6 quarantine during active sync: invalid record mid-stream, valid flow continues", async () => {
   const b = makeDevice("B");
-  const fakeC = "dev-fake-producer-C";
+  const fakeC = "d-83795c81676e9921a416832723c4ab912eebfb4a532d644e621956398aecda05";
   const t = Date.now();
   const valid2 = {
     change_id: `${fakeC}:2`, device_id: fakeC, local_seq: 2, entity_id: "evt-q1",

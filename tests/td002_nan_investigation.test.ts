@@ -30,8 +30,8 @@ import {
 
 function baseRecord(overrides: Partial<ChangeRecord> = {}): ChangeRecord {
   return {
-    change_id: "dev-a:1",
-    device_id: "dev-a",
+    change_id: "d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f:1",
+    device_id: "d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f",
     local_seq: 1,
     entity_id: "evt-1",
     entity_type: "event",
@@ -39,7 +39,7 @@ function baseRecord(overrides: Partial<ChangeRecord> = {}): ChangeRecord {
     operation: "set",
     payload: { value: { startMs: 1000, endMs: 2000, allDay: false } },
     hlc_timestamp: 1756000000000,
-    causality_clock: { "dev-a": 1 },
+    causality_clock: { "d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f": 1 },
     schema_version: 1,
     ...overrides,
   } as ChangeRecord;
@@ -60,10 +60,10 @@ describe("TD-002: non-finite numbers are unreachable through the sync path", () 
 
   it("rejects a record whose schedule payload carries 1e999-derived Infinity", () => {
     const wire = JSON.parse(
-      '{"change_id":"dev-a:1","device_id":"dev-a","local_seq":1,"entity_id":"evt-1",' +
+      '{"change_id":"d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f:1","device_id":"d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f","local_seq":1,"entity_id":"evt-1",' +
         '"entity_type":"event","field_path":"schedule","operation":"set",' +
         '"payload":{"value":{"startMs":1e999,"endMs":1e999,"allDay":false}},' +
-        `"hlc_timestamp":1756000000000,"causality_clock":{"dev-a":1},"schema_version":1}`,
+        `"hlc_timestamp":1756000000000,"causality_clock":{"d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f":1},"schema_version":1}`,
     );
     expect(() => validateChangeRecord(wire)).toThrowError(ChangeRecordError);
   });
@@ -150,8 +150,8 @@ describe("TD-002: non-finite numbers are unreachable through the sync path", () 
   });
 
   it("change_id format rule is unaffected by the guard", () => {
-    const rec = baseRecord({ change_id: "dev-a:2" });
+    const rec = baseRecord({ change_id: "d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f:2" });
     expect(() => validateChangeRecord(rec)).toThrowError(ChangeRecordError);
-    expect(changeId("dev-a", 1)).toBe("dev-a:1");
+    expect(changeId("d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f", 1)).toBe("d-7ca38ea31df6bbcb746e64a062782041874c4fe4254cc3f443e8b964ca0a5a5f:1");
   });
 });

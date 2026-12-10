@@ -12,6 +12,9 @@ AMENDED by project owner (2026-11-27). See §4.16 to §4.18: the in-app
         retired-identity removal and the combining rule for revocation
         cutoffs (§4.14 a); amends DC-05 §2.2 and Appendix A.2, DC-08
         (restore detection), DC-07 (allocator, identity table).
+AMENDED by project owner (2026-11-29, design B sync robustness). See §4.4
+        (set-aside originals, cutoffs and marks) and §4.16 l (Start fresh
+        as the recovery of a broken device).
 PROPOSED (not approved): Appendix B.7 (TD-045, TD-052); §4.4 is
         unchanged until it is decided.
 Depends on: Architecture Spec v0.3 §17, §18, §19, §25; DC-05 §2.2, §3.3,
@@ -240,6 +243,12 @@ conflicts_ui.ts); code is cited by function name, not line number.
          change, DC-14);
        - quarantine rows whose sender was the removed device (history;
          TD-005 retention applies unchanged);
+       - (AMENDED 2026-11-29, batch B) the set-aside originals of the
+         removed device (quarantined changes whose origin and number
+         are known, DC-04 4.3e): they stay, are still served to other
+         devices (DC-08 D.2 C1) and none is applied; the stored data of
+         the removed device stays and stays counted in its storage
+         count (DC-07 amendment G);
        - the peers row itself, status 'revoked' (audit trail, DC-10
          E3; its public key verifies records it signed earlier).
      REMOVED / CLEARED:
@@ -249,7 +258,15 @@ conflicts_ui.ts); code is cited by function name, not line number.
          ... by unpair/revocation"); Tier-1 in-memory state;
        - pending_changes rows produced by the removed device with a
          seq above the record's cutoff (§4.14): buffered, not yet
-         applied, and not allowed to apply after revocation.
+         applied, and not allowed to apply after revocation (the storage
+         counts of DC-07 amendment G fall by trigger).
+       - (AMENDED 2026-11-29, batch B) numbers of the removed device
+         above its cutoff are dropped BEFORE any storage check, on every
+         route (also through a relay), and the pull target is clamped to
+         the cutoff, so nothing more is stored or counted for it.
+     UNPAIR DOES NOT CLEAR a runaway mark (DC-16 2.6) or a storage
+     refusal mark (DC-08 Appendix F) on the removed device's identity;
+     unpair is not the recovery for them (see §4.16 l).
      NOT TOUCHED: anything on the removed device itself.
      OPEN (Appendix B.7, PROPOSAL, not approved): a later full-state
      apply can remove such state on a peer that applied it; see B.7.
@@ -671,6 +688,18 @@ conflicts_ui.ts); code is cited by function name, not line number.
         computer and both are used; or when no other paired device is
         reachable. Compaction (DC-06) must be re-checked against this
         rule if it is ever wired in.
+     l) Recovery of a broken device (AMENDMENT 2026-11-29, batch B,
+        owner decision "reset option 1"). When the other devices refuse
+        a device because it was marked runaway (DC-16 2.6) or exceeded
+        its storage allowance (DC-08 Appendix F, D.7 texts), the
+        recovery is that the BROKEN device itself does Start fresh (new
+        identity, empty calendar, everything pulled back from the others)
+        and is paired again. The new identity is a new origin everywhere
+        with a clean allowance and no mark. The good devices keep the
+        mark on the OLD identity (its stored changes stay) and delete
+        nothing. There is no "Accept more" button and no unpair advice;
+        the old entry can be removed with the retired-identity question
+        (§4.17) or by hand, which is not required.
 
 4.17 RETIRED IDENTITY AND COMBINING RULE FOR CUTOFFS
      (Amendment 2026-11-27, owner-approved design A2)

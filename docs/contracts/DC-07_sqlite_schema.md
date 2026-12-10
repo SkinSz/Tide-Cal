@@ -9,6 +9,11 @@ AMENDED by project owner (2026-11-27, via DC-27 §4.16). See the A2 (F)
 AMENDED 2026-11-27 (owner-approved design A1): schema version 14, local-only
         table local_notices (see the end of this file). Owner decision 2026-11-29: the table is kept
         but unused; nothing writes or reads it any more (see E.2).
+AMENDED 2026-12-06 (batch B, design r5.3, owner approved): no schema change; 4.13
+        sentence, 4.10 reasons, retention exemption (amendment H at the end).
+AMENDED 2026-11-29 (owner-approved design B): schema version 15 (CURRENT),
+        local-only storage counts and refusal marks, quarantine origin
+        columns, triggers (amendment G at the end of this file).
 
 OWNER DECISION (2026-08-25), resolves the §12 encryption-at-rest open item:
 The calendar database MUST be encrypted at rest using SQLCipher-style
@@ -348,7 +353,10 @@ CREATE TABLE quarantine (
                      -- 'member_id_mismatch', 'invalid_member_id'
     received_at_hlc  INTEGER NOT NULL,
     sender_device_id TEXT NOT NULL,
-    raw_record       TEXT NOT NULL              -- verbatim record JSON
+    raw_record       TEXT NOT NULL              -- verbatim record JSON; a record
+                     -- over the size limit is stored as its stub (DC-08 C.9)
+                     -- Schema v15 adds origin_device_id, origin_seq, charged_to
+                     -- and an index (amendment G).
 );
 
 4.11 Identity (single-row; PUBLIC material only)
@@ -404,6 +412,13 @@ CREATE INDEX idx_changes_device_seq ON changes(device_id, local_seq);
 -- DC-03 §2.2 participant lookup: detection scans applied uncompacted
 -- history touching a conflict entity (entity_id, field_path prefix).
 CREATE INDEX idx_changes_entity ON changes(entity_id, field_path);
+
+-- Batch B (schema 15): applying a change must cost the same on a large history. The series that belongs to a base event
+-- is found through an expression index on the series-creating change; the separate-appointment index is read from a
+-- covering index by entity type (index-only, proportional to the override rows, not to all rows).
+CREATE INDEX idx_changes_series_base ON changes (json_extract(payload, '$.base_event_id'))
+    WHERE entity_type = 'series' AND field_path = 'recurrence_rule';
+CREATE INDEX idx_changes_type_entity ON changes (entity_type, entity_id, field_path);
 
 -- Tombstone lookup during anti-entropy and sweep (per-producer seq ranges).
 CREATE INDEX idx_etomb_producer_seq
@@ -487,7 +502,7 @@ T1  CREATE LOCAL CHANGE (Spec §5 pipeline):
 T2  APPLY REMOTE CHANGE (DC-02 §7):
     dedupe check -> entity/state mutation (or no-op)
     + delete-from-pending OR insert-into-pending (gap buffering)
-    + UPSERT applied_upto[producer] (+ drain consecutive pending rows)
+    + UPSERT applied_upto[producer] (+ drain consecutive pending rows, stepping over numbers with a skip row; one transaction)
     + element-wise-max merge of causality_clock into device_clock
     — atomic per DC-02 §7 reorder/idempotency requirements.
 
@@ -684,8 +699,11 @@ TR-11 IDENTITY PRIVACY: static assertion/test that the identity table
   warranted (section 5 note) -> profiling follow-up, additive migration.
 - Whether attendee records need a distinct entity_type enum value on the
   wire (currently stored as carried) -> DC-01 revision if ever needed.
-- Retention policy for quarantine rows (bounded growth) -> future
-  housekeeping contract; until then quarantine grows monotonically.
+- Retention policy for quarantine rows -> future housekeeping contract.
+  Since schema v15 (amendment G) the growth is BOUNDED: every quarantined row
+  is counted against its origin's allowance and the global ceiling (DC-08
+  Appendix F); unresolved rows are never removed automatically, and the
+  retention cap never prunes the rows listed in amendment H.2.
 - Exact connection/pool configuration for Tauri (WAL checkpoint cadence,
   busy_timeout) -> implementation task constrained by section 2.4.
 
@@ -783,3 +801,55 @@ F.3 Allocator: the next own local_seq = max(MAX own local_seq,
     warning before any session).
 F.4 T1 (CREATE LOCAL CHANGE) refuses while the restore warning is active
     ("Editing is off until you Start fresh.").
+
+==================================================
+AMENDMENT 2026-11-29 (owner-approved design B) - SCHEMA VERSION 15: storage counts, refusal marks, quarantine origin columns
+==================================================
+(Designed as "amendment F" in design B; lettered G here because F is the A2 amendment above.)
+
+G.1 SCHEMA_VERSION = 15 (schema.ts). Additive only (8.2). All new objects are LOCAL: never part of a change record, never
+    synced, never exported, never included in a full-state copy.
+G.2 LOCAL-ONLY table producer_bytes(origin TEXT PRIMARY KEY, bytes INTEGER NOT NULL). Key = the origin device id of a stored
+    record, or "unattributed:<delivering peer>" for a record without a usable origin (bucket "unattributed:legacy" for pre-v15
+    rows). ONE fixed row "*all" holds the sum over all origins, so the global total is one row read.
+G.3 LOCAL-ONLY table producer_refusals(origin TEXT PRIMARY KEY, kind TEXT, since_ms INTEGER, refused INTEGER, trip_seq INTEGER).
+    kind is "budget" or "haywire" (user-visible name "runaway", DC-16 2.6). One fixed row "*global" is the global-ceiling mark.
+    Rows exist only for origins refused for their own data. A haywire mark is durable and never cleared by restart,
+    compaction or unpair; a budget mark clears at the next session start only when the origin's count is at most 90 percent of
+    its allowance (DC-06 4.4).
+G.4 quarantine gets origin_device_id TEXT, origin_seq INTEGER, charged_to TEXT and an index on (origin_device_id, origin_seq).
+    They are set at insert from the identity predicate (device_id matches ^d-[0-9a-f]{64}$ and local_seq is an integer above 0;
+    one definition used by arrival, backfill, serving and de-duplication, with json_valid and json_type checks, never a plain
+    json_extract); charged_to is the origin when usable, else "unattributed:<delivering peer>". The duplicate test of
+    quarantine uses the new columns.
+    (Build rounds 3-4) The check "a refused number of this origin is at or below a needed number" reads the origin columns by
+    index (idx_quarantine_origin) and skipped_seqs only. A row without usable origin columns (the number is not an integer
+    above 0, or the raw record cannot be read) proves nothing about the well-formed device id it names and is not a refused
+    number of that device; the check for an origin that is not a device id (never taken from a validated record) alone still reads the record text, without an index. Rows from before v15 get their origin columns from the
+    back-fill and so stay found.
+G.5 TRIGGERS AFTER INSERT and AFTER DELETE on changes (origin = device_id; counted bytes = lengths of payload +
+    causality_clock + change_id + entity_id + field_path as blobs + 64), on pending_changes (device_id; length of
+    record_payload + 64) and on quarantine (charged_to; length of raw_record + 64) adjust the origin's producer_bytes row and
+    "*all" in the same transaction. Every storing or removing path is covered without call-site code. The formula is written
+    once (schema.ts); tests recount with it.
+G.6 Upgrade 14 -> 15, in ONE transaction and in this order: create tables, columns and triggers first; then backfill the
+    quarantine origin columns and charged_to with the G.4 predicate (UPDATE does not fire the INSERT/DELETE triggers; charged_to
+    of a pre-v15 row = its origin when usable, else "unattributed:legacy"); then rebuild producer_bytes and "*all" by a full
+    recount. An idempotent repair at the "== SCHEMA_VERSION" branch (project convention) creates anything missing and
+    recounts whenever producer_bytes had to be created.
+G.7 The numeric limits (per-origin allowance, global ceiling, 1 MiB unattributed bucket) are normative in DC-08 Appendix F, not
+    in the schema.
+
+==================================================
+AMENDMENT 2026-12-06 (batch B, design r5.3, owner approved) - NO SCHEMA CHANGE: held changes, quarantine reasons, retention exemption
+==================================================
+H.1 4.13 (held changes), one clarifying sentence: a whole-appointment record (DC-01 3.5 f, the creating form of an
+    appointment) is not held for want of its target; it creates the target. SCHEMA_VERSION stays 15; no new table or column.
+H.2 Quarantine rows (4.10). Reasons used by batch B: "invalid_change_record:*" (a record set aside for a limit or format)
+    and "depends_on_quarantined_change" (a record set aside only because its target does not exist). The new resolved
+    reason "replaced_by_newer_version" marks a row of the first kind that a valid covering whole-appointment record or series
+    creating form made stale (DC-08 D.7). The retention cap MUST NEVER prune a resolved row whose change is not in the change
+    history and whose reason is "invalid_change_record:*" or "depends_on_quarantined_change" (as it already exempts a row the
+    user skipped); otherwise the origin's number loses its stored original and third devices see a break in the unbroken run
+    of that origin (DC-08 D.2 C1, not servable). The exemption does not change what counts against the origin's allowance
+    (Appendix F).

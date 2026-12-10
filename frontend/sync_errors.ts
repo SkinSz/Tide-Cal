@@ -119,6 +119,9 @@ export function humanReason(code: string): string {
   if (d.includes("non-finite number")) {
     return "The record contains a number this version can't represent.";
   }
+  if (d.startsWith("bad_id")) {
+    return "The record names a device in a way this version doesn't accept.";
+  }
   if (d.includes("causality_clock")) {
     return "The record's version information is malformed.";
   }
@@ -207,6 +210,34 @@ export function affectedData(raw: string): string {
  * Nothing here interprets the record — producer/seq are read from the raw
  * record when it is shape-compatible, else shown as unavailable.
  */
+/**
+ * Batch B (design 1.2): the quiet sentences for a change that was refused for its size or text length. Plain words only
+ * (no internal terms); null for every other reason code.
+ */
+function limitSentence(code: string, producer: string, raw: string): string | null {
+  const m = /^invalid_change_record:(record_too_large|field_too_long)\b/.exec(code);
+  if (m === null) return null;
+  const from = producer.length > 0 ? `device ${shortId(producer)}` : "another device";
+  let rec: Record<string, unknown> = {};
+  try {
+    rec = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    /* unparsable: generic wording below */
+  }
+  if (m[1] === "record_too_large") {
+    const size = typeof rec.size === "number" && rec.size > 0 ? `${Math.ceil(rec.size / 1024).toLocaleString("en-US")} KB; ` : "";
+    return `A change from ${from} was too big (${size}the most Tide accepts is 128 KB) and was set aside. Nothing from it was applied. The rest of that device's changes are unaffected.`;
+  }
+  const value = (rec.payload as { value?: unknown } | undefined)?.value;
+  const path = typeof rec.field_path === "string" ? rec.field_path : "";
+  const text = (o: unknown, k: string): number => (typeof o === "object" && o !== null && typeof (o as Record<string, unknown>)[k] === "string" ? ((o as Record<string, string>)[k] as string).length : 0);
+  let what = "text";
+  if (text(value, "description") > 5000 || (path === "description" && typeof value === "string" && value.length > 5000)) what = "notes longer than 5,000 characters";
+  else if (text(value, "title") > 500 || (path === "title" && typeof value === "string" && value.length > 500)) what = "a title longer than 500 characters";
+  else what = "text longer than the limit";
+  return `A change from ${from} has ${what} and was set aside. Nothing from it was applied.`;
+}
+
 export function shapeQuarantineRows(rows: QuarantineRow[]): SyncErrorView[] {
   return rows.map((r) => {
     let producer = "";
@@ -229,7 +260,7 @@ export function shapeQuarantineRows(rows: QuarantineRow[]): SyncErrorView[] {
       seq,
       sender: r.sender_device_id,
       reason: r.quarantine_reason,
-      reason_human: humanReason(r.quarantine_reason),
+      reason_human: limitSentence(r.quarantine_reason, producer, r.raw_record) ?? humanReason(r.quarantine_reason),
       received_at_hlc: r.received_at_hlc,
       raw: r.raw_record,
       resolved: r.resolved_at_hlc != null,

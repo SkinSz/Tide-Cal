@@ -38,7 +38,7 @@ import { seedEvent } from "./sync_seed_helpers.ts";
 import { humanReason } from "../frontend/sync_errors.ts";
 
 guardProcess();
-const W = "d-removed", T = "d-trusted", P = "d-editor", Q = "d-other";
+const W = "d-b86f42e0f4f422ded79829af261e524367e4f54b347be9602f0c4cf42c89cce7", T = "d-dc63a39c9fd313661c068051109aec8d37ac1ef8f31b801013a76a157ed5626c", P = "d-6969fa881a5b9db84c468ab66f2562d0ba340dbe720c58ed009be28b146b1970", Q = "d-21a27789ccf0ee34032e3ebc0c930ef13b2261a77e48a6dd9558e36cb8880055";
 const dbs: Array<{ db: Database; dir: string }> = [];
 const devs: Device[] = [];
 
@@ -50,7 +50,7 @@ function freshDb(cutoff?: number): Database {
   if (cutoff !== undefined) {
     db.prepare(
       `INSERT INTO revocation_records (revoked_device_id, revoked_by_device_id, revoked_at_hlc, record_bytes, signature, verification_state, received_at_hlc, revoked_after_seq)
-       VALUES (?, 'd-revoker', 1, x'00', x'00', 'valid', 1, ?)`,
+       VALUES (?, 'd-ddbaf5b77b2f49304ea2a0792273d5e1eb18c7dabd70b3a79c636214b3cc6c6b', 1, x'00', x'00', 'valid', 1, ?)`,
     ).run(W, cutoff);
   }
   return db;
@@ -304,7 +304,7 @@ async function pullOnly(src: Device, dst: Device, o: Device, upto: number) {
 
 test("a prerequisite from a removed device that this device never learned about keeps the change held; a visible notice appears after the threshold; nothing is dropped, quarantined or skipped; it resolves when the change applies", async () => {
   const a = dev("A"), b = dev("B"), c = dev("C");
-  const ghost = "d-ghost-removed";
+  const ghost = "d-2fe9c3850c4ff01bd97c8e054dd798e1230fe82605524dcff954864ab597eb1f";
   const e = a.core.createEvent(ev("orig"));
   await sessionOnce(a, b);
   // B has seen ghost:5 (a change of the removed device above A's cutoff that C will never receive)

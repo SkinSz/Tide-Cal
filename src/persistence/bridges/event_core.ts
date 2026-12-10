@@ -20,16 +20,20 @@ import {
   RestoreRefused,
   baseEventOf,
   creatingChange,
+  eventRepairPending,
   hasLiveDelete,
   makeCtx,
   planRestore,
   reconcileEventGroup,
   reconcileSeriesGroup,
   registerSelfDevice,
+  ruleRepairPending,
   seriesOfBase,
   type RestoreOverrides,
 } from "../conflict_state.ts";
 import { makeEntityMutator } from "./sync_service.ts";
+import { prep } from "../prepared.ts";
+import { LIMITS, checkRecordLimits, limitError } from "../../sync/record_limits.ts";
 
 export interface CalendarEvent {
   id: string;
@@ -112,12 +116,18 @@ function inclusiveEndDateFromExclusiveMs(endMs: number): string {
   return localDateStr(endMs - 1);
 }
 
+// Building an Intl formatter costs about 50 microseconds; the zone only changes when process.env.TZ does.
+let tzCache: { env: string | undefined; id: string } | null = null;
 function timezoneId(): string {
+  if (tzCache !== null && tzCache.env === process.env.TZ) return tzCache.id;
+  let id: string;
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    id = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   } catch {
-    return "UTC";
+    id = "UTC";
   }
+  tzCache = { env: process.env.TZ, id };
+  return id;
 }
 
 interface EventRow {
@@ -239,6 +249,11 @@ const RECURRENCE_ID_RE = /^\d{8}T\d{6}$/;
 export function validateRRule(rule: unknown, op: string): string {
   if (typeof rule !== "string" || rule.trim().length === 0) {
     throw new Error(`${op}: recurrence_rule must be a non-empty RRULE string`);
+  }
+  // Batch B (DC-01 3.5): the rule length limit is checked HERE, before any write, so a create with a too long rule never
+  // leaves its event row behind (the series record is written in a second transaction).
+  if (rule.length > LIMITS.recurrenceRule) {
+    throw limitError({ kind: "field_too_long", field: "recurrence_rule", limit: LIMITS.recurrenceRule, actual: rule.length }, "", null);
   }
   const segments = rule.split(";");
   let sawFreq = false;
@@ -860,40 +875,77 @@ export class EventCore {
     const settles = this.settlesOf(id, changed.map((g) => g.field_path));
     let separated = 0;
     this.db.transaction(() => {
-      if (changed.length > 0 && this.liveDeleteFor(id)) {
+      // DC-01 3.5 f: with a repair pending, the save is ONE whole-appointment record carrying the STORED time (a changed
+      // time follows as its own schedule record), also when nothing was typed
+      const live = this.liveDeleteFor(id);
+      const whole = !live && this.repairWanted(id, { title: input.title, description: input.description, startMs: before.startMs, endMs: before.endMs, allDay: before.allDay });
+      let wroteWhole = whole;
+      if (whole) {
+        this.writeWhole(id, { title: input.title, description: input.description, startMs: before.startMs, endMs: before.endMs, allDay: before.allDay });
+        const t = groups[2]!;
+        if (t.changed) this.writeGroup(updated, t.field_path, t.value);
+      } else if (changed.length > 0 && live) {
         // W1 (design-A1 6.5): the appointment has a stored delete nobody has superseded; the edit goes out as the
         // restore bundle (whole appointment, repeat, reminders), so every device ends with the appointment and the new value.
         const fields: NonNullable<RestoreOverrides["fields"]> = {};
         for (const g of changed) fields[g.field_path as "title" | "description" | "schedule"] = g.value;
         this.writeBundle(id, { fields });
       } else {
-        for (const g of changed) {
-          const hlc = this.hlc.now();
-          createLocalChange(
-            this.db,
-            this.deviceId,
-            {
-              entity_id: id,
-              entity_type: "event",
-              field_path: g.field_path,
-              operation: "set",
-              payload: { value: g.value },
-              hlc_now: () => hlc,
-            },
-            (db) => {
-              // Row rewrite inside the same transaction as each change record;
-              // updated_hlc mirrors the record's HLC timestamp.
-              insertEventRow(db, updated, hlc, true);
-            },
-          );
+        for (const g of changed) this.writeGroup(updated, g.field_path, g.value);
+        // 1.3: an edit that settled the last open question leaves the repair to this save; the values the rows now show
+        if (settles.length > 0) {
+          const r = this.getEventRow(id);
+          if (r) {
+            const v = rowToEvent(r);
+            const val = { title: v.title, description: v.description, startMs: v.startMs, endMs: v.endMs, allDay: v.allDay };
+            if (this.repairWanted(id, val)) {
+              this.writeWhole(id, val);
+              wroteWhole = true;
+            }
+          }
         }
       }
-      if (changed.some((g) => g.field_path === "schedule")) separated = this.reconcileGroup(id, "event");
+      // the whole-appointment record is a base-start change too: it can complete a rule/start pair (DC-12 R1)
+      if (wroteWhole || changed.some((g) => g.field_path === "schedule")) separated = this.reconcileGroup(id, "event");
     })();
     if (settles.length > 0 || separated > 0) {
       return { ...updated, ...(settles.length > 0 ? { settles } : {}), ...(separated > 0 ? { separated } : {}) };
     }
     return updated;
+  }
+
+  /** One field-group record plus its row rewrite (the existing per-group write). */
+  private writeGroup(updated: CalendarEvent, fieldPath: string, value: unknown): void {
+    const hlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      { entity_id: updated.id, entity_type: "event", field_path: fieldPath, operation: "set", payload: { value }, hlc_now: () => hlc },
+      // Row rewrite inside the same transaction as each change record; updated_hlc mirrors the record's HLC timestamp.
+      (db) => insertEventRow(db, updated, hlc, true),
+    );
+  }
+
+  /** The whole-appointment record (the creating form) of `id` with `v`; the row follows it. */
+  private writeWhole(id: string, v: { title: string; description: string; startMs: number; endMs: number; allDay: boolean }): void {
+    const hlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      { entity_id: id, entity_type: "event", field_path: "event", operation: "set", payload: { value: v }, hlc_now: () => hlc },
+      (db) => insertEventRow(db, { id, ...v }, hlc, true),
+    );
+  }
+
+  /**
+   * DC-01 3.5 f (design B r5.3 1.1): write the whole-appointment record now? The repair of `id` is pending (history test, no
+   * row test), `id` is not a separate appointment, title, notes and time have no open question, and the record built from
+   * `v` fits the limits. A save without a pending repair never gets here.
+   */
+  private repairWanted(id: string, v: { title: string; description: string; startMs: number; endMs: number; allDay: boolean }): boolean {
+    if (id.startsWith("evt-sep-") || !eventRepairPending(new Hist(this.db), id)) return false;
+    if (this.settlesOf(id, ["title", "description", "schedule"]).length > 0) return false;
+    return checkRecordLimits({ entity_type: "event", entity_id: id, field_path: "event", operation: "set", payload: { value: v } }, { ids: false }) === null;
   }
 
   deleteEvent(id: string): void {
@@ -1040,10 +1092,31 @@ export class EventCore {
       this.db.transaction(() => {
         last = this.writeBundle(x, ov);
         if (spec.entity_type === "occurrence_override" || spec.entity_type === "reminder") last = this.writeSpec(spec);
+        this.reconcileAnswered(spec);
       })();
       return last;
     }
-    return this.writeSpec(spec);
+    // DC-01 3.5 f / design B r5.3 1.3: the answer that leaves no question open on title, notes or time finishes a pending repair
+    const out = this.db.transaction(() => {
+      const rec = this.writeSpec(spec);
+      if (spec.entity_type === "event" && (spec.field_path === "title" || spec.field_path === "description" || spec.field_path === "schedule")) {
+        const r = this.getEventRow(spec.entity_id);
+        if (r) {
+          const v = rowToEvent(r);
+          const val = { title: v.title, description: v.description, startMs: v.startMs, endMs: v.endMs, allDay: v.allDay };
+          if (this.repairWanted(spec.entity_id, val)) this.writeWhole(spec.entity_id, val);
+        }
+      }
+      this.reconcileAnswered(spec);
+      return rec;
+    })();
+    return out;
+  }
+
+  /** After an answer: the group of the appointment, reminder, repeat or date it is about follows history now, in the same transaction (not at the next start). */
+  private reconcileAnswered(spec: { entity_type: ChangeRecord["entity_type"]; entity_id: string }): void {
+    if (spec.entity_type === "event" || spec.entity_type === "reminder") this.reconcileGroup(spec.entity_id, "event");
+    else if (spec.entity_type === "series" || spec.entity_type === "occurrence_override") this.reconcileGroup(spec.entity_id, "series");
   }
 
   private writeSpec(spec: { entity_type: ChangeRecord["entity_type"]; entity_id: string; field_path: string; operation: ChangeRecord["operation"]; payload: ChangeRecord["payload"] }): ChangeRecord {
@@ -1122,7 +1195,9 @@ export class EventCore {
             entity_type: "series",
             field_path: "recurrence_rule",
             operation: "set",
-            payload: { value: validated },
+            // DC-01 3.5 f: a pending rule repair (history test) writes the creating form, so a device that refused the
+            // original can create the series from it; the new rule fits (an own record over the limit is refused above)
+            payload: ruleRepairPending(new Hist(this.db), seriesId) && x !== null ? { value: validated, base_event_id: x } : { value: validated },
             hlc_now: () => hlc,
           },
           (db) => {
@@ -1384,9 +1459,7 @@ export function insertEventRow(
     // all-day or the reverse) fails the CHECK no matter what values the
     // UPDATE would write. All-schedule-column UPDATEs are instead routed
     // through updateEventRowDerived / upsertEventRow.
-    const exists = !!db
-      .prepare("SELECT 1 FROM events WHERE event_id = ?")
-      .get(e.id);
+    const exists = !!prep(db, "SELECT 1 FROM events WHERE event_id = ?").get(e.id);
     if (!exists) {
       insertNewEventRow(db, e, hlc, derived);
     } else {
@@ -1426,7 +1499,7 @@ function insertNewEventRow(
   hlc: number,
   d: ReturnType<typeof derivedScheduleColumns>,
 ): void {
-  db.prepare(`INSERT INTO events (event_id, calendar_id, title, description,
+  prep(db, `INSERT INTO events (event_id, calendar_id, title, description,
       all_day, start_date, end_date, start_wall, end_wall, tz_id,
       utc_start_ms, utc_end_ms, created_hlc, updated_hlc)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(

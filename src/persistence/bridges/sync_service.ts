@@ -20,6 +20,7 @@ import { prerequisiteState } from "../database.ts";
 import { applyReminderChange } from "./reminder_apply.ts";
 import { replayReminderHistory } from "../reminder_replay.ts";
 import type { EntityMutator, MutateResult } from "../database.ts";
+import { prep } from "../prepared.ts";
 
 /** Existing non-schedule fields of an event row ("" when absent). */
 function existingText(db: Database, eventId: string, col: string): string {
@@ -33,9 +34,7 @@ function existingText(db: Database, eventId: string, col: string): string {
 
 /** True when the event row exists locally. */
 function eventRowExists(db: Database, eventId: string): boolean {
-  return !!db
-    .prepare(`SELECT 1 FROM events WHERE event_id = ?`)
-    .get(eventId);
+  return !!prep(db, `SELECT 1 FROM events WHERE event_id = ?`).get(eventId);
 }
 
 /** Edit/remove of an entity row that is not here (decision: see MutateResult). */

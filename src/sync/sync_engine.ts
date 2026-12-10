@@ -5,6 +5,19 @@
 
 import type { ChangeRecord, VectorClock } from "../sync/change_record.ts";
 import { validateChangeRecord } from "../sync/change_record.ts";
+import { LIMITS, STUB_CHARGE_BYTES, checkRecordLimits, isDeviceId, measuredBytes, usableOrigin } from "./record_limits.ts";
+import {
+  GLOBAL_ORIGIN,
+  clearBudgetMarks,
+  counterOf,
+  countRefused,
+  evaluateRunaway,
+  foreignTotal,
+  isExcludedFromPull,
+  markOf,
+  refusedByMark,
+  setBudgetMark,
+} from "../persistence/storage_bounds.ts";
 type VC = VectorClock;
 import {
   advanceByMerge,
@@ -13,6 +26,7 @@ import {
   neededRanges,
   appliedThrough,
   emptyKnowledge,
+  isDuplicate,
 } from "../sync/knowledge_state.ts";
 import {
   applyRemoteChangeDetailed,
@@ -34,6 +48,7 @@ import {
   hardBlockProducer,
   appendInvalidTally,
   reconcileQuarantineResolutions,
+  closeReplacedQuarantine,
   // TD-005 remainder (TD-008): silent resolved-row retention cap at startup.
   pruneResolvedQuarantine,
   markQuarantineResolved,
@@ -425,6 +440,8 @@ export interface SessionStats {
    * and their seq is above the held cutoff (no quarantine row, no skip row).
    */
   receivedRejectedRevoked?: number;
+  /** Batch B (DC-08 F.4): records dropped at the refusal gate (a mark, an allowance or the ceiling); never stored, never fed to the ladder. */
+  refusedStorage?: number;
   /**
    * DC-09 Appendix A.2: full-state offers and snapshot messages declined
    * because the sender's declared applied frontier is missing, malformed or
@@ -471,9 +488,13 @@ export interface PullOutcome {
   needed: number;
   /** Of those, applied or resolved at the end. */
   received: number;
-  reason?: "interrupted" | "held" | "not_servable";
+  reason?: "interrupted" | "held" | "not_servable" | "storage_limit" | "runaway";
   /** reason held: the origin device whose change never arrived. */
   held_origin?: string;
+  /** reason storage_limit / runaway: the refused origin (absent for the global ceiling). */
+  limited_origin?: string;
+  /** reason storage_limit: true when the overall ceiling (every foreign origin) is what holds. */
+  overall?: boolean;
   /** reason not_servable: how many changes the peer announced but could not send. */
   unservable?: number;
 }
@@ -506,6 +527,9 @@ interface KnowledgeHolder {
  */
 export const HELD_SESSIONS_BEFORE_NOTICE = 3;
 
+/** One macrotask turn: applying a batch is synchronous, so other sockets (a second device's handshake) are served between batches. */
+const yieldToEventLoop = (): Promise<void> => new Promise((r) => setImmediate(r));
+
 export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   registerSelfDevice(deps.db, deps.selfDeviceId); // A1: "own" changes are the ones this device wrote (conflict_state.ts)
   const knowledge = deps.knowledge ?? loadKnowledgeFromDb(deps.db);
@@ -524,6 +548,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   // TD-005 hook (one line, per integration note): after a revalidation pass
   // that applied formerly-quarantined records, mark those rows resolved.
   reconcileQuarantineResolutions(deps.db);
+  closeReplacedQuarantine(deps.db); // DC-08 D.7: entries a stored valid whole-appointment record has made stale
   // TD-008 closure: resolved-row retention cap (keep newest 1,000). Silent
   // by design — resolved rows are non-actionable. Also re-run after each new
   // resolution (retryQuarantineRecord / reconcile paths call prune at the
@@ -850,6 +875,9 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // must not leave the zombie behind until the next restart.
     gcZombiePending();
 
+    // DC-08 F.5: a budget mark clears at a session start once the count fell to 90 percent of its limit.
+    clearBudgetMarks(deps.db, deps.selfDeviceId);
+
     // --- HELLO exchange ---
     const hello: SyncMessage = {
       v: 1,
@@ -901,7 +929,10 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // that could end a session.
     let missingBefore = neededTotal;
     for (;;) {
-      const ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId));
+      // A refused origin (sticky mark, global mark; also one that tripped during this very session) is not requested again.
+      const ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId)).filter(
+        (r) => r.device_id === deps.selfDeviceId || isExcludedFromPull(deps.db, r.device_id) === undefined,
+      );
       if (ranges.length === 0) break;
       const requestId = stats.requestsSent + 1;
       await transport.send({ v: 1, type: "CHANGES_REQUEST", request_id: requestId, ranges });
@@ -961,10 +992,20 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       // target (C1), so they do not change its outcome; they drive the offer.
       recordGapRounds(peerKey);
     }
+    const limited = limitedByStorage(peerHello.servable_upto);
     if (unservable > 0) {
       // DC-09 Trigger A bookkeeping: a number the peer announced but cannot serve.
       recordGapRounds(peerKey);
       stats.outcome = { state: "incomplete", needed: neededTotal, received, reason: "not_servable", unservable };
+    } else if (limited !== undefined) {
+      // DC-08 O3b / O3c: an origin was refused for its volume or as a runaway; it is not requested again.
+      stats.outcome = {
+        state: "incomplete",
+        needed: neededTotal,
+        received,
+        reason: limited.reason,
+        ...(limited.overall ? { overall: true } : { limited_origin: limited.origin }),
+      };
     } else if (missingAtEnd > 0) {
       const heldRecord = sessionHeld.values().next().value as ChangeRecord | undefined;
       stats.outcome = {
@@ -1140,6 +1181,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       }
       case "CHANGES_BATCH":
         applyBatch(msg.changes, stats);
+        await yieldToEventLoop();
         return false;
       case "FULL_STATE_OFFER":
         await handleIncomingOffer(msg, () => nextMessage(transport), transport, stats);
@@ -1190,6 +1232,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         await answerRequest(transport, msg, stats, true);
       } else if (msg.type === "CHANGES_BATCH") {
         applyBatch(msg.changes, stats);
+        await yieldToEventLoop();
       } else if (msg.type === "CHANGES_ACK") {
         noteAck(msg, stats); // duplicate terminator: no-op
       } else if (msg.type === "HELLO") {
@@ -1274,6 +1317,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         }
         batchRecords += msg.changes.length;
         applyBatch(msg.changes, stats);
+        await yieldToEventLoop();
       } else if (msg.type === "CHANGES_END" && msg.v === 1) {
         if (msg.request_id !== requestId) {
           throw new Error("protocol violation: CHANGES_END does not belong to the open request");
@@ -1349,29 +1393,46 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
    */
   function computeServableUpto(): VC {
     const out: VC = {};
+    // DC-08 Appendix D C1 (batch B, TD-118 (a)): the stored set of an origin is the union of its applied changes and
+    // the ORIGINAL of every change set aside here (quarantine rows with a usable origin and an invalid-record or
+    // depends-on-quarantined reason). The sender's own origin counts applied changes only. A run that starts ABOVE 1
+    // is announced only when its first number is an applied change.
     const rows = deps.db
       .prepare(
-        `SELECT device_id AS d, MIN(local_seq) AS mn, MAX(local_seq) AS mx, COUNT(*) AS n
-         FROM changes GROUP BY device_id`,
+        `SELECT d, MIN(s) AS mn, MAX(s) AS mx, COUNT(*) AS n FROM (
+           SELECT device_id AS d, local_seq AS s FROM changes
+           UNION
+           SELECT origin_device_id, origin_seq FROM quarantine
+            WHERE origin_device_id IS NOT NULL AND origin_device_id != ?
+              AND (quarantine_reason LIKE 'invalid_change_record:%' OR quarantine_reason = ?)
+         ) GROUP BY d`,
       )
-      .all() as Array<{ d: string; mn: number; mx: number; n: number }>;
-    // The end of the first run of stored seqs: the lowest stored seq whose successor is missing.
-    const firstRunEnd = deps.db.prepare(
-      `SELECT MIN(c.local_seq) AS e FROM changes c
-       WHERE c.device_id = ?
-         AND NOT EXISTS (SELECT 1 FROM changes n WHERE n.device_id = c.device_id AND n.local_seq = c.local_seq + 1)`,
+      .all(deps.selfDeviceId, DEPENDS_ON_QUARANTINED_REASON) as Array<{ d: string; mn: number; mx: number; n: number }>;
+    const appliedAt = deps.db.prepare("SELECT 1 FROM changes WHERE device_id = ? AND local_seq = ?");
+    const seqsOf = deps.db.prepare(
+      `SELECT s FROM (
+         SELECT local_seq AS s FROM changes WHERE device_id = @d
+         UNION
+         SELECT origin_seq FROM quarantine WHERE origin_device_id = @d AND @d != @self
+           AND (quarantine_reason LIKE 'invalid_change_record:%' OR quarantine_reason = @dq)
+       ) ORDER BY s`,
     );
     for (const r of rows) {
-      // C1: the first unbroken run of stored changes, normally from 1. A history
-      // that was compacted (dormant DC-06 sweep) starts at its floor: it is
-      // announced from there, so the receiver's request shows the part that is
+      // A run that starts above 1 must start with an applied change (a forged set-aside number alone announces nothing).
+      if (r.mn > 1 && appliedAt.get(r.d, r.mn) === undefined) continue;
+      // C1: the first unbroken run of stored seqs, normally from 1. A history that was compacted (dormant DC-06
+      // sweep) starts at its floor: it is announced from there, so the receiver's request shows the part that is
       // gone (M3) and the other devices that still hold it can serve it.
       if (r.n === r.mx - r.mn + 1) {
         out[r.d] = r.mx;
         continue;
       }
-      const e = (firstRunEnd.get(r.d) as { e: number | null }).e;
-      if (e !== null) out[r.d] = e;
+      let end = r.mn;
+      for (const row of seqsOf.iterate({ d: r.d, self: deps.selfDeviceId, dq: DEPENDS_ON_QUARANTINED_REASON }) as Iterable<{ s: number }>) {
+        if (row.s > end + 1) break;
+        end = row.s;
+      }
+      out[r.d] = end;
     }
     return out;
   }
@@ -1431,11 +1492,28 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     }
   }
 
+  /**
+   * DC-08 O3b/O3c: the first announced origin that is refused (runaway mark first, then budget marks, then the global
+   * mark) and of which the peer announced more numbers than are stored here.
+   */
+  function limitedByStorage(servable: VC): { reason: "runaway" | "storage_limit"; origin: string; overall: boolean } | undefined {
+    let found: { reason: "runaway" | "storage_limit"; origin: string; overall: boolean } | undefined;
+    for (const [d, n] of Object.entries(servable)) {
+      if (d === deps.selfDeviceId) continue;
+      const why = isExcludedFromPull(deps.db, d);
+      if (why === undefined || missingNumbers({ [d]: n }) === 0) continue;
+      const overall = why === "storage_limit" && markOf(deps.db, d) === undefined;
+      if (found === undefined || (why === "runaway" && found.reason !== "runaway")) found = { reason: why, origin: d, overall };
+    }
+    return found;
+  }
+
   /** C2: the session target per origin: what the peer can serve, lowered to a removed device's cutoff. */
   function pullTarget(servable: VC): VC {
     const cutoffs = currentCutoffs();
     const out: VC = {};
     for (const [d, n] of Object.entries(servable)) {
+      if (d !== deps.selfDeviceId && isExcludedFromPull(deps.db, d) !== undefined) continue; // DC-08 F.5
       const c = cutoffs.get(d);
       out[d] = c === undefined ? n : Math.min(n, c);
     }
@@ -1876,9 +1954,51 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     }
   }
 
+  /** The drop point of the refusal gate: null = accepted; otherwise the key the drop is counted under. */
+  function storageRefusal(usable: { origin: string; seq: number } | null, charge: number): string | null {
+    const db = deps.db;
+    if (usable !== null) {
+      if (refusedByMark(db, usable.origin, usable.seq)) return usable.origin;
+      if (counterOf(db, usable.origin) + charge > LIMITS.originBytes) {
+        setBudgetMark(db, usable.origin);
+        return usable.origin;
+      }
+      if (foreignTotal(db, deps.selfDeviceId) + charge > LIMITS.globalBytes) {
+        setBudgetMark(db, GLOBAL_ORIGIN);
+        return GLOBAL_ORIGIN;
+      }
+      return null;
+    }
+    const bucket = `unattributed:${deps.peerDeviceId ?? "unknown"}`;
+    if (markOf(db, GLOBAL_ORIGIN) !== undefined) return bucket;
+    return counterOf(db, bucket) + charge > LIMITS.unattributedBytes ? bucket : null;
+  }
+
+  /** DC-08 C.11 step 2: the stub of an over-limit record (identity fields only when well formed). */
+  function makeStub(raw: unknown, size: number, usable: { origin: string; seq: number } | null): Record<string, unknown> {
+    if (usable === null) return { tide_stub: "too_large", size };
+    const stub: Record<string, unknown> = { tide_stub: "too_large", size, device_id: usable.origin, local_seq: usable.seq };
+    if ((raw as { change_id?: unknown }).change_id === `${usable.origin}:${usable.seq}`) stub.change_id = `${usable.origin}:${usable.seq}`;
+    return stub;
+  }
+
   function applyBatch(changes: ChangeRecord[], stats: SessionStats): void {
     const cutoffs = currentCutoffs();
     assertPeerNotRevoked(cutoffs);
+    const refusedPerOrigin = new Map<string, number>();
+    try {
+      applyBatchRecords(changes, stats, cutoffs, refusedPerOrigin);
+    } finally {
+      for (const [origin, n] of refusedPerOrigin) countRefused(deps.db, origin, n);
+    }
+  }
+
+  function applyBatchRecords(
+    changes: ChangeRecord[],
+    stats: SessionStats,
+    cutoffs: Map<string, number>,
+    refusedPerOrigin: Map<string, number>,
+  ): void {
     for (const raw of changes) {
       // TD-006 / DC-16 §2.1: per-PRODUCER key from the batch envelope's
       // record itself (cheap field read — no JSON parse / validation yet).
@@ -1919,6 +2039,28 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         continue;
       }
 
+      // --- Batch B refusal gate (DC-08 Appendix F.4): BEFORE any stub or validation step. A record whose origin is
+      // marked, or whose charge would pass the origin's allowance, the global ceiling or the delivering peer's
+      // unattributed bucket, is dropped: nothing stored, nothing set aside, no skip row, the ladder is not fed.
+      // A duplicate is not charged. The own origin is never marked or limited.
+      const usable = usableOrigin(raw);
+      // Too deep to measure (record_limits.measuredBytes) counts as over the limit: stub, charged, ladder fed.
+      const measured = measuredBytes(raw);
+      const size = Number.isFinite(measured) ? measured : LIMITS.recordBytes + 1;
+      const foreign = usable === null || usable.origin !== deps.selfDeviceId;
+      if (foreign && !(usable !== null && isDuplicate(holder.knowledge, usable.origin, usable.seq))) {
+        const charge = size > LIMITS.recordBytes ? STUB_CHARGE_BYTES : size;
+        const refusedAt = storageRefusal(usable, charge);
+        if (refusedAt !== null) {
+          stats.refusedStorage = (stats.refusedStorage ?? 0) + 1;
+          refusedPerOrigin.set(refusedAt, (refusedPerOrigin.get(refusedAt) ?? 0) + 1);
+          continue;
+        }
+      }
+      // DC-08 C.11: a record over the size limit is never stored whole; it becomes a stub.
+      // size 0 in the stub = too deep to measure: no size is shown (a number there would be invented)
+      const item: unknown = size > LIMITS.recordBytes ? makeStub(raw, Number.isFinite(measured) ? size : 0, usable) : raw;
+
       // TD-001 (7): a seq that already carries a skip row is a duplicate
       // re-delivery of a previously quarantined record — drop silently and
       // merge clocks (DC-02 §7.1); never create a second quarantine row.
@@ -1933,12 +2075,15 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         isSeqSkipped(deps.db, rawProducer, rawSeq)
       ) {
         const cc = (raw as { causality_clock?: unknown }).causality_clock;
+        // Only a record that passed the limits (not a stub) and whose keys are all device ids: a bad key would sit in our own saves.
         if (
+          item === raw &&
+          checkRecordLimits(raw) === null &&
           typeof cc === "object" &&
           cc !== null &&
           !Array.isArray(cc) &&
-          Object.values(cc).every(
-            (v) => typeof v === "number" && Number.isInteger(v) && v >= 0,
+          Object.entries(cc).every(
+            ([k, v]) => isDeviceId(k) && typeof v === "number" && Number.isInteger(v) && v >= 0,
           )
         ) {
           mergeDeviceClock(deps.db, cc as Record<string, number>);
@@ -1951,7 +2096,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       }
       let record: ChangeRecord;
       try {
-        record = validateChangeRecord(raw);
+        record = validateChangeRecord(item);
       } catch (e) {
         // DC-04 §4.3: durable quarantine before dropping. Countable and
         // inspectable; the session keeps going (never blocking).
@@ -1960,19 +2105,16 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
             INVALID_RECORD_REASON_PREFIX +
             (e instanceof Error ? e.message.slice(0, 120) : String(e).slice(0, 120)),
           senderDeviceId: deps.selfDeviceId,
-          rawRecord: raw,
+          rawRecord: item,
+          deliveredBy: deps.peerDeviceId ?? "unknown",
         });
         // TD-001 (3): the quarantined seq is resolved for sequence progress
-        // so later valid seqs can apply and pending above them drains.
-        const skippedProducer = (raw as { device_id?: unknown } | null)?.device_id;
-        const seq = (raw as { local_seq?: unknown } | null)?.local_seq;
-        if (
-          typeof skippedProducer === "string" &&
-          skippedProducer.length > 0 &&
-          typeof seq === "number" &&
-          Number.isInteger(seq) &&
-          seq > 0
-        ) {
+        // so later valid seqs can apply and pending above them drains. Only a record with a usable identity
+        // (DC-08 C.11 step 2) can carry a skip row.
+        const resolved = usableOrigin(item);
+        if (resolved !== null) {
+          const skippedProducer = resolved.origin;
+          const seq = resolved.seq;
           markSeqSkipped(deps.db, skippedProducer, seq);
           // Mirror onto the live knowledge so this session's neededRanges
           // stops re-requesting the skipped position immediately.
@@ -1983,6 +2125,9 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
             holder.knowledge.skipped.set(skippedProducer, set);
           }
           set.add(seq);
+          // DC-08 F.6: a set-aside number is resolved too; the runaway rule counts it (a stub has no hlc of its own).
+          const h = (item as { hlc_timestamp?: unknown }).hlc_timestamp;
+          evaluateRunaway(deps.db, skippedProducer, seq, typeof h === "number" && Number.isFinite(h) ? h : undefined, deps.selfDeviceId);
         }
         stats.receivedQuarantined++;
         // TD-006 / DC-16 §2.1-2.2: this is the ONLY feed into the misbehavior
@@ -1997,6 +2142,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         record,
         holder.knowledge,
         deps.mutateEntity,
+        { self: deps.selfDeviceId },
       );
       if (outcome === "applied" || outcome === "target_gone" || outcome === "quarantined") {
         sessionHeld.delete(heldKey(record));
@@ -2068,7 +2214,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       for (const record of [...sessionHeld.values()]) {
         const cutoff = cutoffs.get(record.device_id);
         if (cutoff !== undefined && record.local_seq > cutoff) continue;
-        const outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity);
+        const outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity, { self: deps.selfDeviceId });
         if (outcome === "not_applicable") continue;
         sessionHeld.delete(heldKey(record));
         progress = true;
@@ -2085,6 +2231,30 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   }
 
   function fetchRange(r: { device_id: string; lo: number; hi: number }): ChangeRecord[] {
+    const applied = fetchApplied(r);
+    if (r.device_id === deps.selfDeviceId) return applied; // a record claiming our own origin is never served
+    // TD-118 (a): numbers with no applied change are served from the stored original of the change set aside here
+    // (an applied change wins). The receiver validates every record again.
+    const have = new Set(applied.map((x) => x.local_seq));
+    const extra: ChangeRecord[] = [];
+    const rowsQ = deps.db
+      .prepare(
+        `SELECT origin_seq AS s, raw_record FROM quarantine
+         WHERE origin_device_id = ? AND origin_seq >= ? AND origin_seq <= ?
+           AND (quarantine_reason LIKE 'invalid_change_record:%' OR quarantine_reason = ?)
+         ORDER BY origin_seq, quarantine_id`,
+      )
+      .all(r.device_id, r.lo, r.hi, DEPENDS_ON_QUARANTINED_REASON) as Array<{ s: number; raw_record: string }>;
+    for (const q of rowsQ) {
+      if (have.has(q.s)) continue;
+      have.add(q.s);
+      extra.push(JSON.parse(q.raw_record) as ChangeRecord);
+    }
+    if (extra.length === 0) return applied;
+    return [...applied, ...extra].sort((a, b) => a.local_seq - b.local_seq);
+  }
+
+  function fetchApplied(r: { device_id: string; lo: number; hi: number }): ChangeRecord[] {
     const rows = deps.db
       .prepare(
         `SELECT change_id, device_id, local_seq, entity_id, entity_type,
@@ -2190,6 +2360,34 @@ export interface RevalidationResult {
   revalidated: number;
   /** rows still invalid — remain quarantined with their skip row */
   stillInvalid: number;
+}
+
+// Rows whose original fails validateChangeRecord stay invalid for the life of this process (the check reads only the raw
+// text and the limits fixed at start-up), so the per-session pass skips them. Rows set aside only because a prerequisite
+// was set aside (DEPENDS_ON_QUARANTINED_REASON) hold a valid record, are never listed here, and are retried every session.
+const knownInvalid = new WeakMap<Database, Set<number>>();
+const isKnownInvalid = (db: Database, id: number): boolean => knownInvalid.get(db)?.has(id) === true;
+function rememberInvalid(db: Database, id: number): void {
+  let set = knownInvalid.get(db);
+  if (set === undefined) knownInvalid.set(db, (set = new Set()));
+  set.add(id);
+}
+/** Start-up: validate (no apply) every retryable row once, so the first session does not pay for rows that stay invalid. */
+export function markStillInvalidQuarantine(db: Database): number {
+  const rows = db
+    .prepare(
+      `SELECT quarantine_id, raw_record FROM quarantine
+       WHERE resolved_at_hlc IS NULL AND substr(quarantine_reason, 1, ?) = ?`,
+    )
+    .all(INVALID_RECORD_REASON_PREFIX.length, INVALID_RECORD_REASON_PREFIX) as Array<{ quarantine_id: number; raw_record: string }>;
+  for (const r of rows) {
+    try {
+      validateChangeRecord(JSON.parse(r.raw_record));
+    } catch {
+      rememberInvalid(db, r.quarantine_id);
+    }
+  }
+  return rows.length;
 }
 
 /** Outcome of running ONE quarantined raw record through the apply path. */
@@ -2333,7 +2531,7 @@ export function revalidateQuarantine(
     // re-run. Warnings, waiting notices, resolved rows (skipped, dismissed,
     // applied) and any other or future row type are never re-checked.
     .prepare(
-      `SELECT raw_record, quarantine_reason FROM quarantine
+      `SELECT quarantine_id, quarantine_reason FROM quarantine
        WHERE resolved_at_hlc IS NULL
          AND (quarantine_reason = ? OR substr(quarantine_reason, 1, ?) = ?)
        ORDER BY quarantine_id`,
@@ -2342,26 +2540,32 @@ export function revalidateQuarantine(
       DEPENDS_ON_QUARANTINED_REASON,
       INVALID_RECORD_REASON_PREFIX.length,
       INVALID_RECORD_REASON_PREFIX,
-    ) as Array<{ raw_record: string; quarantine_reason: string }>;
+    ) as Array<{ quarantine_id: number; quarantine_reason: string }>;
+  const rawOf = db.prepare("SELECT raw_record FROM quarantine WHERE quarantine_id = ?"); // read only for rows that are run
   const result: RevalidationResult = {
     examined: 0,
     revalidated: 0,
     stillInvalid: 0,
   };
   for (const row of rows) {
+    if (isKnownInvalid(db, row.quarantine_id)) {
+      result.stillInvalid++;
+      continue;
+    }
     result.examined++;
     // TD-005 remainder: single-record logic extracted and shared with the
     // per-item Retry action (retryQuarantineRecord) — one apply path, both
     // entry points.
     const res = revalidateOneQuarantineRaw(
       db,
-      row.raw_record,
+      (rawOf.get(row.quarantine_id) as { raw_record: string }).raw_record,
       mutate,
       knowledge,
       row.quarantine_reason,
     );
     if (res.outcome === "applied") result.revalidated++;
     else if (res.outcome === "invalid" || res.outcome === "failed") {
+      if (res.outcome === "invalid") rememberInvalid(db, row.quarantine_id);
       result.stillInvalid++; // remain quarantined with their skip row
     }
     // duplicate/buffered: skip row legitimately gone / gap still open.

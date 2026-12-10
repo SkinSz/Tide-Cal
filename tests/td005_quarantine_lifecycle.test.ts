@@ -27,7 +27,7 @@ import type { Database } from "better-sqlite3";
 import { seedEvent } from "./sync_seed_helpers.ts";
 
 const T0 = Date.UTC(2026, 8, 1, 9, 0, 0); // fixed epoch ms — deterministic
-const PRODUCER = "d-td005";
+const PRODUCER = "d-05557bdf186d9ba895be046d5e208a21da79ee31386ece81dc146803331b2974";
 
 let dir: string;
 let dbPath: string;

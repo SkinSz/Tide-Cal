@@ -40,8 +40,8 @@ import type { ChangeRecord, VectorClock } from "../src/sync/change_record.ts";
 import { seedEvent } from "./sync_seed_helpers.ts";
 
 const T0 = Date.UTC(2026, 10, 14, 9, 0, 0);
-const SELF = "d-a-self"; // sorts BELOW PEER: loses the DC-09 §7.3 offer race
-const PEER = "d-z-peer";
+const SELF = "d-4957e822171025b6d74230c5c37b8e3e769efaa5ea173a8a61a287f92d18ba70"; // sorts BELOW PEER: loses the DC-09 §7.3 offer race
+const PEER = "d-d6a1645ee4fce686384a23046142162edd58482293881425a4cd20ed34ed20b7";
 
 let dir: string;
 let db: Database;

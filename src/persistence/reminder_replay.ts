@@ -29,8 +29,9 @@
 // Trigger: sidecar startup (sidecar_server.ts main), and scoped to one event when
 // that event row is brought back (sync_service.ts). No one-time marker: the run
 // is idempotent and cheap, so a schema step is not needed.
+import { prep } from "./prepared.ts";
 import type { Database } from "better-sqlite3";
-import { deserializeChangeRow, isCausallyStale, prerequisiteState, type ChangeRow } from "./database.ts";
+import { deserializeChangeRow, isCausallyStale, prerequisiteState, targetWasDeleted, type ChangeRow } from "./database.ts";
 import { applyReminderChangeDetailed, reminderMemberId } from "./bridges/reminder_apply.ts";
 
 export interface ReplayResult {
@@ -55,9 +56,7 @@ function snapshot(db: Database, eventId: string | undefined): Map<string, RowKey
   const rows = (
     eventId === undefined
       ? db.prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders").all()
-      : db
-          .prepare("SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE entity_id = ?")
-          .all(eventId)
+      : prep(db, "SELECT member_id, entity_id, minutes_before, enabled, updated_hlc, at_time FROM reminders WHERE entity_id = ?").all(eventId)
   ) as Array<{ member_id: string; entity_id: string; minutes_before: number; enabled: number | null; updated_hlc: number; at_time: string | null }>;
   return new Map(
     rows.map((r) => [r.member_id, `${r.entity_id}|${r.minutes_before}|${r.enabled}|${r.updated_hlc}|${r.at_time}`]),
@@ -71,12 +70,13 @@ export function replayReminderHistory(
   const res: ReplayResult = { examined: 0, applied: 0, skippedStale: 0, eventGone: 0, inConflict: 0, unresolved: 0 };
   const rows = (
     opts.eventId === undefined
-      ? db.prepare("SELECT * FROM changes WHERE entity_type = 'reminder' ORDER BY rowid")
-      : db.prepare("SELECT * FROM changes WHERE entity_type = 'reminder' AND entity_id = ? ORDER BY rowid")
+      ? prep(db, "SELECT * FROM changes WHERE entity_type = 'reminder' ORDER BY rowid")
+      : prep(db, "SELECT * FROM changes WHERE entity_type = 'reminder' AND entity_id = ? ORDER BY rowid")
   ).all(...(opts.eventId === undefined ? [] : [opts.eventId])) as ChangeRow[];
   if (rows.length === 0) return res;
 
-  const conflicted = db.prepare(
+  const conflicted = prep(
+    db,
     "SELECT 1 FROM conflicts WHERE entity_id = ? AND field_path = ? AND status = 'unresolved' LIMIT 1",
   );
   const unresolved: string[] = [];
@@ -100,7 +100,7 @@ export function replayReminderHistory(
         }
         if (applyReminderChangeDetailed(db, rec) === "target_absent") {
           const pre = prerequisiteState(db, rec);
-          if (pre.missingOrigin !== null || pre.rejectedPrerequisite) {
+          if (pre.missingOrigin !== null || (pre.rejectedPrerequisite && !targetWasDeleted(db, rec))) {
             res.unresolved++;
             unresolved.push(rec.change_id);
           } else {

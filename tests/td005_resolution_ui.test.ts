@@ -45,8 +45,8 @@ import type { Database } from "better-sqlite3";
 import { seedEvent } from "./sync_seed_helpers.ts";
 
 const T0 = Date.UTC(2026, 8, 1, 9, 0, 0); // fixed epoch ms — deterministic
-const PRODUCER = "d-td005b";
-const SELF = "d-self-td005b";
+const PRODUCER = "d-3deab41f6349e84bfe5e1a3dce5a342d997f523b9b7d1f7af587b12fa3d92f32";
+const SELF = "d-e8bc82c05ca2f28f06d4ef226c71b5852b0646289a757ac530569c974bbdfeb0";
 
 let dir: string;
 let dbPath: string;
@@ -243,7 +243,7 @@ describe("TD-005 remainder: per-item delete (give up)", () => {
 function seedResolved(n: number, startId: number): void {
   for (let i = 0; i < n; i++) {
     quarantineRecord(db, {
-      reason: "invalid_change_record:bad_operation",
+      reason: "retention_filler",
       senderDeviceId: SELF,
       rawRecord: makeRecord(10_000 + startId + i, false),
     });

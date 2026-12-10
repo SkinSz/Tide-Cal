@@ -1,5 +1,6 @@
 // Tide DC-01: Field-Level Change Record Schema (APPROVED contract)
 // Types and constructors. Pure data — no I/O, no side effects.
+import { checkRecordLimits, isDeviceId } from "./record_limits.ts";
 
 export type Operation =
   | "set"
@@ -55,7 +56,10 @@ export class ChangeRecordError extends Error {
       | "bad_operation"
       | "bad_entity_type"
       | "bad_seq"
-      | "id_mismatch",
+      | "id_mismatch"
+      | "record_too_large"
+      | "field_too_long"
+      | "bad_id",
     message: string,
   ) {
     super(message);
@@ -89,6 +93,24 @@ export function validateChangeRecord(r: unknown): ChangeRecord {
     throw new ChangeRecordError("missing_field", "record is not an object");
   }
   const rec = r as Record<string, unknown>;
+
+  // Batch B (DC-08 C.11): a stub stands for a record over the size limit. Recognised FIRST; it is invalid in the
+  // ordinary way (record_too_large) when well formed, and invalid for another reason when its fields are not.
+  if (rec.tide_stub === "too_large") {
+    if (typeof rec.size !== "number" || !Number.isInteger(rec.size) || rec.size < 0) {
+      throw new ChangeRecordError("missing_field", "stub size must be a non-negative integer");
+    }
+    if (rec.device_id !== undefined && !isDeviceId(rec.device_id)) {
+      throw new ChangeRecordError("bad_id", "bad_id: stub device_id has the wrong format");
+    }
+    if (rec.local_seq !== undefined && (typeof rec.local_seq !== "number" || !Number.isInteger(rec.local_seq) || rec.local_seq <= 0)) {
+      throw new ChangeRecordError("bad_seq", "stub local_seq must be a positive integer");
+    }
+    if (rec.change_id !== undefined && (typeof rec.device_id !== "string" || rec.change_id !== changeId(rec.device_id, rec.local_seq as number))) {
+      throw new ChangeRecordError("id_mismatch", "stub change_id does not match its device and number");
+    }
+    throw new ChangeRecordError("record_too_large", `record_too_large: ${rec.size} bytes`);
+  }
 
   for (const key of [
     "change_id",
@@ -161,6 +183,15 @@ export function validateChangeRecord(r: unknown): ChangeRecord {
   const expected = changeId(rec.device_id as string, rec.local_seq as number);
   if (rec.change_id !== expected) {
     throw new ChangeRecordError("id_mismatch", `change_id ${rec.change_id} != ${expected}`);
+  }
+
+  // Batch B (DC-01 3.5): id format, size and field limits. The message starts with the code (it becomes the reason).
+  const violation = checkRecordLimits(rec);
+  if (violation !== null) {
+    throw new ChangeRecordError(
+      violation.kind,
+      `${violation.kind}: ${violation.field} ${violation.actual} (limit ${violation.limit})`,
+    );
   }
 
   return Object.freeze({ ...rec }) as unknown as ChangeRecord;

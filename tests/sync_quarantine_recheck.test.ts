@@ -25,7 +25,7 @@ import { makeEntityMutator } from "../src/persistence/bridges/sync_service.ts";
 import { createSyncEngine, retryQuarantineRecord } from "../src/sync/sync_engine.ts";
 import type { ChangeRecord, VectorClock } from "../src/sync/change_record.ts";
 
-const X = "dev-x", Y = "dev-y", P = "d-editor", T = "d-trusted";
+const X = "dev-x", Y = "dev-y", P = "d-6969fa881a5b9db84c468ab66f2562d0ba340dbe720c58ed009be28b146b1970", T = "d-dc63a39c9fd313661c068051109aec8d37ac1ef8f31b801013a76a157ed5626c";
 const dirs: string[] = [];
 const open: Database[] = [];
 let lastPath = "";

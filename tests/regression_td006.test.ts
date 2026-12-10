@@ -55,8 +55,8 @@ import type { Database } from "better-sqlite3";
 import { seedEvent } from "./sync_seed_helpers.ts";
 
 const T0 = Date.UTC(2026, 8, 1, 9, 0, 0);
-const BAD = "d-bad";
-const SELF = "d-self";
+const BAD = "d-9e5d74fae10d84e111dba9bd0930c1a07b9aba428de02f91d0d2709704582989";
+const SELF = "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588";
 
 let dir: string;
 let dbPath: string;

@@ -167,13 +167,24 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-131 | After a full-state copy the conflict records and separate appointments are not rebuilt from history | DORMANT WHILE SNAPSHOTS ARE OFF | TD-070, TD-101 |
 | TD-132 | Storing a change costs time in proportion to the history of its appointment (quadratic over a long history) | OPEN | TD-070, TD-127 |
 | TD-133 | Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit | OPEN | - |
+| TD-134 | A device the user paired can disrupt sync by forging device names (no signed change records) | OPEN | TD-067, TD-072, TD-069 |
+| TD-135 | Applying many records at full speed raises the backend's memory use well above a slower apply of the same records | OPEN | TD-132 |
+| TD-136 | The test harness gives up on a backend request after 10 s, which parallel test load can exceed | OPEN | TD-125 |
+| TD-137 | Start-up rebuild of conflict state and appointment rows scales with the number of stored appointments | OPEN | TD-132 |
+| TD-138 | A full-state copy writes appointment rows without the limit check, so an over-limit row is not repaired by the shortening rule | OPEN | TD-131 |
+| TD-139 | A reminder on a separate appointment can end up on two devices and be missing on the other two; the start-up back-fill does not repair it | OPEN | TD-070 |
+| TD-140 | A repeating appointment with a long note, deleted before it was repaired, leaves single dates that another device changed as separate appointments on the old devices only | OPEN | TD-139 |
+| TD-141 | Draining a long buffer of out-of-order changes grows faster than linear | OPEN | |
+| TD-142 | An old series id plus a refused, over-long repeat rule can give two series for good | OPEN | TD-070 |
+| TD-143 | A date moved in a repeating separate appointment vanishes when its days are changed (the base has no start change of its own) | OPEN | TD-070 |
+| TD-144 | An appointment separated from a separate appointment can lose its inherited title and note | OPEN | TD-143 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
 | FIXED | 52 |
-| OPEN | 46 |
+| OPEN | 57 |
 | PARTLY FIXED | 2 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
@@ -181,7 +192,7 @@ Count per status:
 | ACCEPTED LIMITATION | 2 |
 | CLOSED BY DECISION | 7 |
 | MERGED | 2 |
-| **Total** | **132** |
+| **Total** | **143** |
 
 ---
 
@@ -1236,7 +1247,7 @@ Count per status:
 
 ## TD-132 — Storing a change costs time in proportion to the history of its appointment
 - **ID:** TD-132
-- **Title:** Every stored change recomputes the conflict state of its appointment from all stored changes of that appointment (src/persistence/conflict_state.ts: candidates, participants, rows), and each stored change also loads the whole history of the entity again. The cost per change grows with the history of one appointment, so a long history is quadratic. Measured on real instances by review r1: 300 changes on one appointment 0.28 s to apply; 1,500 changes 6.3 s to apply; a local write about 5.6 ms. Our own start-up check (tests/a1_upgrade_real.test.ts, A1-39): 3,001 changes on 200 appointments (about 15 each) start in 0.2 s. Normal use (a few dozen changes per appointment) is not affected.
+- **Title:** Every stored change recomputes the conflict state of its appointment from all stored changes of that appointment (src/persistence/conflict_state.ts: candidates, participants, rows), and each stored change also loads the whole history of the entity again. The cost per change grows with the history of one appointment, so a long history is quadratic. Measured on real instances by review r1: 300 changes on one appointment 0.28 s to apply; 1,500 changes 6.3 s to apply; a local write about 5.6 ms. Our own start-up check (tests/a1_upgrade_real.test.ts, A1-39): 3,001 changes on 200 appointments (about 15 each) start in 0.2 s. Normal use (a few dozen changes per appointment) is not affected. Changed dates of one repeat, with the time changed on another device (merge-fix check r6, one run each, real devices, longest wait for an answer): 200 dates 3.8 s, 400 dates 15.0 s, 800 dates 63.6 s (adaa1ea: 3.8, 18.9, 111.4 s). Between 400 and 800 dates this passes the supervisor's 30 s limit (restart INFERRED). About half the time is in the two `mine` filters of src/persistence/separation.ts.
 - **Priority:** 3/10 — LOW (only appointments edited hundreds of times, or a large first pull onto repeating appointments, see TD-127)
 - **Status:** OPEN. No code change in batch A1. Direction: compute the participants from the last known participants plus the new change instead of from the full history, and keep one loaded history per apply step.
 
@@ -1245,3 +1256,70 @@ Count per status:
 - **Title:** At start the backend retries a locked file (identity-switch moves, warning marker, high-water file) up to 10 times 500 ms per file (src/persistence/identity_switch.ts renameBounded, src/persistence/restore_state.ts retryStartupWrite). With several files held by another program (Windows Defender or an indexer) the worst case adds up to about 40 s before the service answers its first ping, which is about the supervisor's ping interval plus freeze threshold (10 s + 30 s, src-tauri/src/lib.rs). The supervisor could then stop the service as unresponsive and, after three tries, show the generic "keeps stopping" message instead of the specific text for exit codes 76/78. INFERRED from the code only; no data is lost either way. To be checked on the Windows device (hold the database and the high-water file with a second program for 20 s and watch the start).
 - **Priority:** 3/10 — LOW (Windows only, needs several files held at once for a long time)
 - **Status:** OPEN.
+
+## TD-134 — A device the user paired can disrupt sync by forging device names (no signed change records)
+- **ID:** TD-134
+- **Title:** Without per-record signatures a paired device can send changes that name invented devices (in the change's author or in its version information). Receivers keep them within the storage ceilings, but the list of device names each device carries into its own changes grows without limit; at about 1,100 names a device can no longer save changes (the plain sentence "Tide cannot save changes right now ... unusual size ... Your calendar stays readable." appears and the start-up log warns above 500 names), and other devices refuse its changes as too big. A forged stream in an honest device's name can make a receiver stop accepting that device (runaway quarantine) or raise the restore warning for it. Added by batch B (owner decision 2026-11-29: v0.2 does not defend against forged device names). Fix: signed change records and an author list (deferred; related TD-067, TD-072). The numbers named here (128 KiB record limit, about 1,100 names) are provisional, confirmed after measurement (design B test 25).
+- **Priority:** 5/10 (needs a paired, trusted device; disruption of sync and of saving, no data exposure, no loss of stored data)
+- **Status:** OPEN (documented limitation). Contract text: DC-08 Appendix F.7, DC-16 2.6. The entry is added with the batch B contract amendments; the register rows of TD-068, TD-069, TD-072, TD-090 and TD-118 are changed only after the batch B build is verified.
+
+## TD-135 — Applying many records at full speed raises the backend's memory use well above a slower apply of the same records
+- **ID:** TD-135
+- **Title:** While a peer sends valid records as fast as the receiver accepts them, the receiving backend's memory use rises with the number of records applied, not with the bytes queued. The queue is bounded: the bytes the socket accepted before the sender stalled on back-pressure were about 5 MiB (limit 32 MiB), and at the same applied volume a flood and a slower sender of the same records differ by only about 8 MiB (measured in batch B, trace of 3 runs). At full apply speed over 60 s (about 160,000 records) the process grows by roughly 120 to 220 MiB; this is heap of the apply path (the V8 heap accounts for about 95 of 147 MiB, the rest is native memory outside it), and it is returned to the allocator only partly after the run (a high-water mark, not a leak; per-session peaks of an oversized record stay flat). Part of the cause is PROVEN and fixed in batch B: the reminder check (every 30 s in the product, every 300 ms in the tests) expanded every appointment of the calendar instead of only those with a reminder (allocation profile: 1.5 GiB of 1.6 GiB sampled in 10 s), the size check of each received record built its JSON text (now measured without building it), and several statements were compiled again for every record (now cached per connection, src/persistence/prepared.ts). The cause of the remaining growth is a HYPOTHESIS (V8 heap sizing under a high allocation rate, and the per-record history caches in src/persistence/conflict_state.ts).
+- **Priority:** 4/10 — MEDIUM (a first sync of a very large calendar on a small device)
+- **Status:** OPEN. Direction: sample the allocation profile of a running receiver during a flood (HeapProfiler sampling, as in batch B) and remove the next-largest per-record allocation.
+
+## TD-136 — The test harness gives up on a backend request after 10 s, which parallel test load can exceed
+- **ID:** TD-136
+- **Title:** The request helper of the real-backend tests (tests/real_sidecar.ts, the 10 s limit at the rpc call) reports "device_info timed out after 10000ms" when the machine is busy with many backends at once. On the base commit f281c2e a full run showed 76 failed tests with 74 such timeouts in unrelated files (a1_conflicts_real, stepb_sync_real, td064_completion_rule, ensure_listener_port); batch B ends with the same kind of timeout in a few files. It is a test-environment limit, not a product limit. The 10 s value is not to be raised.
+- **Priority:** 3/10 — LOW (noise in the gate, no product effect)
+- **Status:** OPEN. Direction: a readiness signal from the backend instead of a poll with a fixed limit, and fewer backends started in parallel by the heaviest files. Every file that times out is re-run serially at the commit gate.
+
+## TD-137 — Start-up rebuild of conflict state and appointment rows scales with the number of stored appointments
+- **ID:** TD-137
+- **Title:** At every start the backend re-derives conflict state and, for appointments without a row, creates the rows from the stored history (backfillConflictState in src/persistence/conflict_state.ts, insertEventRow in src/persistence/bridges/event_core.ts). Measured on a planted database of 200,000 appointments: start took 25 s on the base commit f281c2e (not ready within the 10 s harness limit), about 9.5 s after batch B (series lookup now by index, statements cached, the time-zone name cached). The time is still proportional to the number of appointments. An ordinary calendar (a few thousand appointments) starts in well under a second. Not caused by batch B.
+- **Priority:** 3/10 — LOW (only very large calendars)
+- **Status:** OPEN. Direction: skip entities whose rows already match their stored history (a stored marker of the last materialised change) instead of re-deriving all of them.
+
+## TD-138 — A full-state copy writes appointment rows without the limit check, so an over-limit row is not repaired by the shortening rule
+- **ID:** TD-138
+- **Title:** The full-state import (src/sync/full_state.ts, the upsert of appointment rows, about line 691) writes an appointment row from a snapshot without running the record limit check (DC-01 3.5). HYPOTHESIS (to be recorded by test 52o of batch B): an over-limit title or notes can enter by import, and the stored history then holds no change that explains it. The repair rule of DC-01 3.5 f reads the stored history, so such a row is NOT repaired by it (no whole-appointment record is written for it). Full-state snapshots are off in this version (see the operating constraint above), so the case is dormant. No behaviour change in batch B. Added with the batch B contract amendments (design r5.3).
+- **Priority:** 2/10 — LOW (dormant while snapshots are off)
+- **Status:** OPEN. Direction: check limits on import, or write a covering record; decide with TD-131 when snapshots are switched on.
+- **Note (batch B review r3):** the same import (src/sync/full_state.ts, the merge of snapshot_clock into device_clock, about line 844) also merges the clock keys of a snapshot without the device-id format check that records get (DC-01 3.5 a). A bad key could enter the device's own later saves. Dormant while snapshots are off; check the keys on import together with the limits.
+
+## TD-139 — A reminder on a separate appointment can end up on two devices and be missing on the other two
+- **ID:** TD-139
+- **Title:** In a randomised four-device test (seed 43, without long notes; 4 of 8 runs) a reminder that belongs to a separate appointment (id prefix "evt-sep-") exists on two devices and is missing on the other two after all devices have synced; the start-up back-fill (backfillConflictState) does not repair it. PROVEN on the base commit f281c2e with the same test, so it is not caused by batch B (found in batch B review round 2).
+- **Priority:** 4/10 — MEDIUM (a reminder is silently missing on some devices; the appointment itself is the same everywhere)
+- **Status:** OPEN. Direction: find why the reminder rows of a separate appointment are not rebuilt from the stored reminder changes on the devices that lack them (compare reminder_replay.ts for the "evt-sep-" event ids), then fix with a regression test.
+
+## TD-140 — Single dates of a deleted repeating appointment survive as separate appointments on the old devices only
+- **ID:** TD-140
+- **Title:** Found by fuzz seed 2053 (batch B review r3, finding 5, a design limit). A repeating appointment with a long note (over the 5,000-character limit) is deleted before it was repaired, while another device changes single dates of it. Devices that refused the original never had the appointment, so those dates exist only as separate appointments on the devices that held it. Follows from DC-04 4.3 f (a record set aside for a limit is never applied later) and the lack of the base appointment on the refusing devices.
+- **Priority:** 3/10 — LOW (needs a long legacy note, a delete before repair and concurrent date changes)
+- **Status:** OPEN. Direction: decide with the owner whether single dates of a deleted repeat should be removed together with it on every device.
+
+## TD-141 — Draining a long buffer of out-of-order changes grows faster than linear
+- **ID:** TD-141
+- **Title:** Every drain step reloads all buffered rows (loadKnowledgeFromDb in src/persistence/database.ts). Measured in-process by the batch B reviewer: 4,000 buffered changes took 4.6 s (5.5 s on f281c2e).
+- **Priority:** 2/10 — LOW (needs a long buffer behind one missing change)
+- **Status:** OPEN. Direction: keep the knowledge state in memory across the steps of one drain.
+
+## TD-142 — An old series id plus a refused, over-long repeat rule can give two series for good
+- **ID:** TD-142
+- **Title:** INFERRED from the code (merge check r5, finding 4), not run. Place: src/persistence/bridges/sync_service.ts, the path for a dropped creating change. It needs a series written before the batch B build with a repeat rule over 1,000 characters (a random series id, not a derived one). A device that refused that rule has the appointment without a repeat. If the user ticks Repeat there, that device makes its own series; the two devices keep different series for good. The only trace is a log line. Series with derived ids do not have the problem.
+- **Priority:** 2/10 — LOW (needs a legacy rule over 1,000 characters and a refusing device)
+- **Status:** OPEN. Direction: derive the series id on the refusing device from the base appointment as for new series, or show a question; decide with the owner if it ever shows up.
+
+## TD-143 — A date moved in a repeating separate appointment vanishes when its days are changed
+- **ID:** TD-143
+- **Title:** An appointment that is itself a separate appointment (id "evt-sep-") is made repeating, one of its dates is moved, and then the days of the repeat are changed: the moved date disappears and no separate appointment is made for it. Cause: the base appointment has no stored start change of its own (a separate appointment is created as a local consequence, without a change record), so the separation computation (src/persistence/separation.ts, compute: `startChanges.length === 0`) exits early and judges no date. PROVEN on the pop-up code (found earlier in batch B). The merge-check fix of R1 NO BORROWING (start change judged with the rule the date's change saw, evt-sep- bases always) does not change this: it only judges start changes that exist. Wider form (check r6, PROVEN in-process, internal probe zz_n2): the base does have a start change, but one device changes the days of the repeat while another changes only its length; the changed date vanishes, where adaa1ea made it its own appointment. A database used with adaa1ea loses that appointment at the first start of the new version, and if the user had deleted it and set the days back, the date shows again.
+- **Priority:** 1/10 — LOW (needs a repeat made on an appointment that came out of another series; not expected in real use, not a v0.2 blocker; the change stays stored)
+- **Status:** OPEN. Direction: give the separate appointment's schedule a start that comes from its own history (the anchor values) as a start change in the computation, then add a regression test.
+
+## TD-144 — An appointment separated from a separate appointment can lose its inherited title and note
+- **ID:** TD-144
+- **Title:** A separate appointment that inherited its title from the series is made repeating, one of its dates is moved by time only, then its own time changes. The appointment made for that date has an empty title and note, because inherited values are read from stored changes of the base and a separate appointment has none for them. PROVEN in-process on adaa1ea and on batch B (check r6, finding 6).
+- **Priority:** 3/10 — LOW (needs a repeat made on a separate appointment)
+- **Status:** OPEN. Direction: solve together with TD-143 (a separate appointment gets values of its own history).
