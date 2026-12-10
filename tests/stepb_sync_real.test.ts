@@ -11,6 +11,8 @@ import {
 } from "./helpers/stepb_real.ts";
 
 guardProcess();
+// TD-112: on-time reminders read "<title> is tomorrow" / "<title> starts in ..."; compare by title to keep which-rang intent.
+const titleOf = (s: string): string => s.replace(/ (is tomorrow|starts .*)$/, "");
 setTz(TZ_REAL);
 const TAG = "stepb";
 let bundle = "";
@@ -58,7 +60,7 @@ describe("B7 whole-day reminder travels between two real devices", () => {
 
     await setClockBefore(b, L(2027, 3, 1, 21, 30)); // device 2's own clock: a safe lead before ITS 21:30
     await waitFor(() => notifications(b).length >= 1, 180_000, "device 2 rings at 21:30 of its own clock");
-    expect(notifications(b)[0]).toEqual({ summary: "Party", body: "Starts 2027-03-02" }); // on time, date only
+    expect(notifications(b)[0]).toEqual({ summary: "Party is tomorrow", body: "Starts 2027-03-02" }); // on time, date only
     await sleep(1500);
     expect(notifications(b), "once").toHaveLength(1);
 
@@ -279,10 +281,10 @@ describe("B3 (case i, real) an appointment synced in after its moment stays sile
     expect(remRows(b).map((r) => r.at_time).sort(), "control: both reminders arrived").toEqual(["20:00", "21:01"]);
     await waitFor(() => notifications(b).length >= 1, 200_000, "the control rings at 21:01");
     await sleep(3000);
-    expect(notifications(b).map((n) => n.summary), "only the control rang; the late one is silent, not 'missed'").toEqual(["Control"]);
+    expect(notifications(b).map((n) => titleOf(n.summary)), "only the control rang; the late one is silent, not 'missed'").toEqual(["Control"]);
     await setClock(b, L(2027, 3, 1, 21, 5, 0)); // restart
     await sleep(3000);
-    expect(notifications(b).map((n) => n.summary), "still silent after a restart").toEqual(["Control"]);
+    expect(notifications(b).map((n) => titleOf(n.summary)), "still silent after a restart").toEqual(["Control"]);
   }, T);
 });
 
@@ -326,7 +328,7 @@ describe("B17 (owner decision 2a) the timed-reminder rule decides by THIS device
     expect(nowOf(b), "precondition: the moment is still ahead on device 2").toBeLessThan(start - 60_000);
     expect(row[0]!.updated_hlc, "precondition (PROVEN skew): the carried HLC is later than the fire moment computed on device 2").toBeGreaterThan(start - 60_000);
     await waitFor(() => notifications(b).length >= 1, 200_000, "device 2 rings at its own fire moment (today: skipped for ever)");
-    expect(notifications(b)[0]!.summary, "ON TIME (not a 'Missed reminder')").toBe("Ahead");
+    expect(titleOf(notifications(b)[0]!.summary), "ON TIME (not a 'Missed reminder')").toBe("Ahead");
     await sleep(1500);
     expect(notifications(b)).toHaveLength(1);
   }, T);
@@ -346,9 +348,9 @@ describe("B17 (owner decision 2a) the timed-reminder rule decides by THIS device
     await setClock(b, c0);
     await settle(a, b);
     expect(remRows(b), "control: both reminders reached device 2").toHaveLength(2);
-    await waitFor(() => notifications(b).some((n) => n.summary === "Control"), 240_000, "the control rings");
+    await waitFor(() => notifications(b).some((n) => titleOf(n.summary) === "Control"), 240_000, "the control rings");
     await sleep(3000);
-    expect(notifications(b).map((n) => n.summary), "only the control rang; the late arrival is silent, not 'missed'").toEqual(["Control"]);
+    expect(notifications(b).map((n) => titleOf(n.summary)), "only the control rang; the late arrival is silent, not 'missed'").toEqual(["Control"]);
   }, T);
 });
 
@@ -362,7 +364,7 @@ const notesOf = (d: RealSidecar): Note[] => {
   try { return q<Note>(d, "SELECT schedule_key, first_seen_ms, ends_at_ms FROM reminder_first_seen ORDER BY schedule_key"); } catch { return []; }
 };
 const noteMap = (d: RealSidecar): Record<string, number> => Object.fromEntries(notesOf(d).map((n) => [n.schedule_key, n.first_seen_ms]));
-const summaries = (d: RealSidecar): string[] => notifications(d).map((n) => n.summary);
+const summaries = (d: RealSidecar): string[] => notifications(d).map((n) => titleOf(n.summary));
 
 describe("B23 (C.6/C.13) a synced change applied BEFORE its moment, then a real restart: ON TIME if the restart ends before the moment, MISSED if after; note never changes", () => {
   test("B23: device 2 clock 20:00; whole-day and timed reminders arrive by sync; restart at 21:29:20 -> 21:00 ones MISSED at once, 21:30 ones ring on time; notes unchanged", async () => {

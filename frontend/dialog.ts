@@ -447,6 +447,30 @@ function trackDateField(id: string): void {
   inp.addEventListener("keydown", () => lastInputSource.set(id, "key"));
   inp.addEventListener("pointerdown", () => lastInputSource.set(id, "pointer"));
   inp.addEventListener("focus", () => lastDayOfMonth.set(id, day()));
+  inp.addEventListener("click", (e) => {
+    if (clickedYear(inp, (e as MouseEvent).offsetX)) e.preventDefault();
+  });
+}
+
+/**
+ * TD-130: is this click on the year digits? WebKitGTK opens its date popup on any click, and the open popup swallows the
+ * keys, so a year could not be typed. A click on the year leaves the popup closed; a wrong guess (an unusual date
+ * format) only means the popup opens as before.
+ */
+function clickedYear(inp: HTMLInputElement, x: number): boolean {
+  const day = new Date(`${inp.value}T12:00`);
+  const ctx = document.createElement("canvas").getContext("2d");
+  if (Number.isNaN(day.getTime()) || ctx === null) return false;
+  const style = getComputedStyle(inp);
+  ctx.font = style.font;
+  let left = parseFloat(style.paddingLeft);
+  const format = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "2-digit", day: "2-digit" });
+  for (const part of format.formatToParts(day)) {
+    const width = ctx.measureText(part.value).width;
+    if (part.type === "year") return x >= left && x <= left + width + 4;
+    left += width;
+  }
+  return false;
 }
 
 function maybeCloseDateField(id: string): void {

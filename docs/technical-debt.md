@@ -44,7 +44,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-007 | Hygiene findings from TD-005/006/002 verification | FIXED | - |
 | TD-008 | Slow-drip flood grows quarantine storage unboundedly | FIXED | - |
 | TD-009 | Frontend Cancel button for pending pairing offer | FIXED | - |
-| TD-010 | Tray ERROR-PRESENT marker (attention icon state) | OPEN | - |
+| TD-010 | Tray ERROR-PRESENT marker (attention icon state) | FIXED | - |
 | TD-011 | Visual verification pass for the 2026-08-31 wave | OPEN | - |
 | TD-012 | Post-freeze full-suite verification pass | FIXED | - |
 | TD-013 | Transient EADDRINUSE on harness port bands | FIXED | - |
@@ -73,28 +73,28 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-036 | Sync sessions accepted any handshake key, not only paired devices | FIXED | - |
 | TD-037 | Conflict resolution always writes entity_type event / operation set | CONFLICT ENGINE | - |
 | TD-038 | mDNS snapshot seeding is never populated | OPEN | - |
-| TD-039 | Windows: settings live inside the data folder | OPEN | - |
+| TD-039 | Windows: settings live inside the data folder | CLOSED BY DECISION | - |
 | TD-040 | Pairing scanner stores trust before the other side confirms | MERGED | TD-058 |
 | TD-041 | Full-state snapshots ignore the revoked-producer cutoff | FIXED | - |
 | TD-042 | Revocation wire shape differs from DC-08 3.7 | NEEDS DECISION | - |
-| TD-043 | Offering device does not show a refused re-pair | OPEN | - |
-| TD-044 | The urgent-push ACK does not reach the revoking device | OPEN | - |
-| TD-045 | Post-cutoff data that reached an unaware peer stays only there | OPEN | - |
+| TD-043 | Offering device does not show a refused re-pair | FIXED | - |
+| TD-044 | The urgent-push ACK does not reach the revoking device | FIXED | - |
+| TD-045 | Post-cutoff data that reached an unaware peer stays only there | ACCEPTED LIMITATION | TD-052 |
 | TD-046 | A device whose peers are all tainted can never accept full state | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052, TD-083, TD-101 |
 | TD-047 | A multi-message snapshot is applied per message, not as one unit | FIXED | - |
 | TD-048 | A lone or repeated final snapshot message deletes the rest of the stream | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052 |
 | TD-049 | Pairing scanner checks session key against the other side's payload, not the pasted code | FIXED | - |
 | TD-050 | A peer can announce a name that reads like another label | OPEN | - |
 | TD-051 | Offering device sends its own name to whoever connects first | FIXED | - |
-| TD-052 | A snapshot from a lagging sender deletes history it never held | DORMANT WHILE SNAPSHOTS ARE OFF | TD-046, TD-048, TD-063, TD-083 |
+| TD-052 | A snapshot from a lagging sender deletes history it never held | DORMANT WHILE SNAPSHOTS ARE OFF | TD-045, TD-046, TD-048, TD-063, TD-083 |
 | TD-054 | Lookalike names are not disambiguated | OPEN | - |
 | TD-055 | Names that render blank pass the name rule | OPEN | - |
 | TD-056 | Any announced name that is a prefix of the sender's id is dropped | OPEN | - |
 | TD-057 | Name field 'Room left' counts spaces that saving removes | OPEN | - |
 | TD-058 | The pairing scanner stores trust before the other side confirms | FIXED | TD-040 |
 | TD-059 | Pairing code text cannot be wiped from memory | OPEN | - |
-| TD-060 | A connection that stalls inside the Noise handshake is never timed out | OPEN | TD-068 |
-| TD-061 | DC-27 A.2 and DC-28 4.5 wording predates DC-05 Appendix B | OPEN | - |
+| TD-060 | A connection that stalls inside the Noise handshake is never timed out | FIXED | TD-068 |
+| TD-061 | DC-27 A.2 and DC-28 4.5 wording predates DC-05 Appendix B | FIXED | - |
 | TD-062 | A listener-port test writes to /tmp whatever TMPDIR says | OPEN | - |
 | TD-063 | The full-state offer exchange never completes over real TCP | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052 |
 | TD-064 | A sync batch above the Noise message limit fails silently | FIXED | TD-065 |
@@ -122,7 +122,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-086 | Reminder replay cost grows quadratically with edits of one reminder | OPEN | - |
 | TD-087 | Saving the event dialog before its reminder lookup finishes can clear reminders | FIXED | - |
 | TD-088 | Conflict resolution status does not travel between devices | CONFLICT ENGINE | TD-094 |
-| TD-089 | Unpairing warning: show which devices have not confirmed an unpairing | OPEN | TD-071 |
+| TD-089 | Unpairing warning: show which devices have not confirmed an unpairing | FIXED | TD-071 |
 | TD-090 | Relay of advertised-but-unservable changes was never tested | OPEN | TD-072 |
 | TD-091 | A device updated by a full copy has no per-change identity or conflict rows | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052, TD-048 |
 | TD-092 | Choosing an edit as winner does not update the event | CONFLICT ENGINE | - |
@@ -138,21 +138,21 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-102 | Conflict contents depend on the order in which changes arrive | CONFLICT ENGINE | TD-088, TD-094 |
 | TD-103 | The value shown under an open conflict differs between devices | CLOSED BY DECISION | TD-102 |
 | TD-104 | A running build does not show which source commit it was built from | FIXED | TD-082 |
-| TD-105 | Some sync and connection errors reach the user in technical wording | OPEN | TD-064 |
+| TD-105 | Some sync and connection errors reach the user in technical wording | FIXED | TD-064 |
 | TD-106 | A sync can still report success while changes are missing (unmerged TD-064 fix) | FIXED | TD-064, TD-065 |
 | TD-107 | Any endpoint can trigger or read the protocol version signal (unmerged TD-064 fix) | OPEN | TD-064 |
-| TD-108 | Sync connections stay half-open after a normal end until the peer closes | OPEN | TD-068 |
+| TD-108 | Sync connections stay half-open after a normal end until the peer closes | FIXED | TD-068 |
 | TD-109 | Tests leave temporary folders behind and use a hard-coded /tmp path | FIXED | - |
 | TD-110 | Test suite inventory: levels, stand-ins, duplicates, transport coverage | OPEN | TD-109 |
 | TD-111 | Windows dials a paired device at an unreachable IPv6 link-local address first; sync fails silently | FIXED | TD-105 |
-| TD-112 | Reminder notification text should read "<event> starts in <time>" | OPEN | - |
+| TD-112 | Reminder notification text should read "<event> starts in <time>" | FIXED | - |
 | TD-113 | The app window does not notice when its sidecar dies | FIXED | TD-105 |
 | TD-114 | Rebuilding the dev environment while it runs overwrites libraries the running sidecar has loaded | OPEN | TD-082 |
-| TD-115 | After a peer restarts, an older network answer can win over the newer one for up to 2 minutes | OPEN | TD-111 |
-| TD-116 | A connection attempt that hits its time limit is not cancelled; its socket stays open | OPEN | TD-111 |
+| TD-115 | After a peer restarts, an older network answer can win over the newer one for up to 2 minutes | FIXED | TD-111 |
+| TD-116 | A connection attempt that hits its time limit is not cancelled; its socket stays open | FIXED | TD-111 |
 | TD-117 | The last-sync line per device is kept in memory only; after a restart it reads "No sync yet" | FIXED | TD-064 |
 | TD-118 | A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device | NEEDS DECISION | TD-064 |
-| TD-119 | A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording | OPEN | TD-064 |
+| TD-119 | A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording | FIXED | TD-064 |
 | TD-120 | Small batch after TD-064: each Sync now gets the result of its own sync; Sync now and the device line agree; two wording nits | FIXED | TD-064, TD-117 |
 | TD-121 | Dev backend crashes (SIGSEGV) under Node.js v26.7.0; decide the supported Node version on Linux | MERGED | TD-114 |
 | TD-122 | Tide notifications do not stay in the KDE notification history | FIXED | - |
@@ -163,10 +163,10 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-127 | Applying a large pull of changes on repeating appointments with reminders blocks the backend in proportion to its size | OPEN | TD-081, TD-128 |
 | TD-128 | A daily repeating appointment that started more than about 27 years ago shows no dates | OPEN | TD-127 |
 | TD-129 | The calendar shows no dates of a repeating appointment in views after the one holding its first date | FIXED | TD-126 |
-| TD-130 | Feature request: type a year into the date fields with the number keys | OPEN | - |
+| TD-130 | Feature request: type a year into the date fields with the number keys | FIXED | - |
 | TD-131 | After a full-state copy the conflict records and separate appointments are not rebuilt from history | DORMANT WHILE SNAPSHOTS ARE OFF | TD-070, TD-101 |
 | TD-132 | Storing a change costs time in proportion to the history of its appointment (quadratic over a long history) | OPEN | TD-070, TD-127 |
-| TD-133 | Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit | OPEN | - |
+| TD-133 | Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit | FIXED | - |
 | TD-134 | A device the user paired can disrupt sync by forging device names (no signed change records) | OPEN | TD-067, TD-072, TD-069 |
 | TD-135 | Applying many records at full speed raises the backend's memory use well above a slower apply of the same records | OPEN | TD-132 |
 | TD-136 | The test harness gives up on a backend request after 10 s, which parallel test load can exceed | OPEN | TD-125 |
@@ -183,14 +183,14 @@ Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 52 |
-| OPEN | 57 |
+| FIXED | 65 |
+| OPEN | 42 |
 | PARTLY FIXED | 2 |
 | CONFLICT ENGINE | 11 |
 | NEEDS DECISION | 3 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
-| ACCEPTED LIMITATION | 2 |
-| CLOSED BY DECISION | 7 |
+| ACCEPTED LIMITATION | 3 |
+| CLOSED BY DECISION | 8 |
 | MERGED | 2 |
 | **Total** | **143** |
 
@@ -324,7 +324,7 @@ Count per status:
 - **ID:** TD-010
 - **Title:** Tray icon shows an ERROR-PRESENT state when quarantine/conflicts need attention
 - **Priority:** 3/10 — LOW-MEDIUM (passive visibility; the dialogs already own the detail)
-- **Status:** OPEN (created 2026-08-31, DC-19 drafting — owner deferred it from v1 tray scope)
+- **Status:** FIXED (2026-12-08): a red dot on the tray icon while a conflict or sync error is open; the sidecar reports it at start and on each change. Tests: tests/small_fixes.test.ts, Rust `attention_dot_covers_the_lower_right_corner_only`. The look on a real desktop is not covered by a test. Before: OPEN (created 2026-08-31, DC-19 drafting — owner deferred it from v1 tray scope)
 - **Semantics (DC-19 §3.3, normative when implemented):** boolean marker on the tray icon shown when at least one of: (a) non-resolved quarantine rows exist (Sync-Errors dialog domain), (b) unresolved conflict rows exist (Conflicts dialog domain). Source of truth: `quarantine_stats` + `list_conflicts` via existing sync_op RPC. Marker is boolean — NEVER duplicates dialog detail. Clears when both counts reach zero. v1 tray states remain IDLE + SYNCING only (DC-19 D7).
 - **Relevant files:** src-tauri/src/lib.rs (tray wiring, DC-19 implementation), frontend dialogs already expose the underlying counters.
 - **Trigger:** with the DC-13 runtime wrapper/tray implementation, or on owner request.
@@ -670,7 +670,7 @@ Count per status:
 - **ID:** TD-039
 - **Title:** On Windows `app_config_dir` and `app_data_dir` both resolve to `%APPDATA%\<profile_id>` (`com.tide.app`), so `config.toml` sits in the same folder as the database and the identity key. The DC-27 Path B step "rename the data folder" therefore also resets the Options settings on Windows (Linux keeps them in `~/.config/<profile_id>`). DC-15 §4.1 / DC-24 still name the folder `%APPDATA%\tide`.
 - **Priority:** 3/10 — LOW (settings only; no calendar data at risk)
-- **Status:** OPEN (found while resolving DC-27 V6, 2026-11-14). Evidence: `src-tauri/src/lib.rs` `config_dir()` / data dir in `setup()`; Tauri 2.11.5 `path/desktop.rs` (`dirs::config_dir()` / `dirs::data_dir()`); dirs 6.0.0 `win.rs` (both `known_folder_roaming_app_data`).
+- **Status:** CLOSED BY DECISION (2026-12-10): not moved: "Start fresh" (DC-27 §4.16) replaced renaming the data folder, and it moves only a fixed list of files that does not contain config.toml (`installationFiles`), so settings and device name survive on Windows too. They are still lost if a user renames the folder by hand. The DC-15 §4.1 / DC-24 folder-name drift (`%APPDATA%\tide` vs `%APPDATA%\<profile_id>`) stays as noted in the title. Before: OPEN (found while resolving DC-27 V6, 2026-11-14). Evidence: `src-tauri/src/lib.rs` `config_dir()` / data dir in `setup()`; Tauri 2.11.5 `path/desktop.rs` (`dirs::config_dir()` / `dirs::data_dir()`); dirs 6.0.0 `win.rs` (both `known_folder_roaming_app_data`).
 - **Workaround:** copy `config.toml` from the renamed folder into the new one after the first start.
 
 ## TD-040 — Pairing scanner stores trust before the other side confirms
@@ -695,19 +695,19 @@ Count per status:
 - **ID:** TD-043
 - **Title:** When a removed device scans this device's pairing code, this device refuses (DC-27 P10) and the scanner shows the refusal text, but the offering device's UI shows nothing: the `pairing_offer` result is consumed by the sidecar and never surfaced (same for any other offer-side failure).
 - **Priority:** 2/10 — LOW (UX; nothing is stored)
-- **Status:** OPEN (pre-existing offer-result plumbing; observed during DC-27, 2026-11-14)
+- **Status:** FIXED (2026-12-08): the offer ends with status "refused" and the Devices dialog says that the other device was unpaired earlier. Tests: tests/dc05b_pairing_proof.test.ts, tests/dc05b_pairing_ui.test.ts. Before: OPEN (pre-existing offer-result plumbing; observed during DC-27, 2026-11-14)
 
 ## TD-044 — The urgent-push ACK does not reach the revoking device
 - **ID:** TD-044
 - **Title:** After Unpair, the urgent push session (revoking device dials the peer) delivers the record and the peer accepts it (it refuses the removed device from then on), but the peer's REVOCATIONS_ACK is lost: the peer logs "sync outbound pump failed (carrier error, session fails closed): socket closed". The Removed devices list therefore shows that peer as "waiting" until the next ordinary session in which the ACK arrives (the record is re-sent, DC-10 §3 at-least-once).
 - **Priority:** 4/10 — MEDIUM (display lag only; enforcement is not affected)
-- **Status:** OPEN (OBSERVED 3/3 runs in `tests/probes/three_device_harness.mjs --scenario=unpair_propagation`, 2026-11-14; the in-process TR-6 test does receive the ACK). HYPOTHESIS: the initiator leaves the DC-08 session-end barrier and closes before the responder's ACK (sent after the async signature check) arrives — same class as TD-020. A fix touches the DC-08 barrier and needs its own review.
+- **Status:** FIXED (2026-12-08): while its records are unanswered, the sending side waits at the session end for the answer or the close of the peer, within the existing idle limit. Test: tests/revocation_propagation.test.ts (answer delayed by 300 ms; in-process). Before: OPEN (OBSERVED 3/3 runs in `tests/probes/three_device_harness.mjs --scenario=unpair_propagation`, 2026-11-14; the in-process TR-6 test does receive the ACK). HYPOTHESIS: the initiator leaves the DC-08 session-end barrier and closes before the responder's ACK (sent after the async signature check) arrives — same class as TD-020. A fix touches the DC-08 barrier and needs its own review.
 
 ## TD-045 — Post-cutoff data that reached an unaware peer stays only there
 - **ID:** TD-045
 - **Title:** Changes the removed device made after the cutoff that reached a peer before it learned the revocation stay on that peer (DC-27 §4.4 keeps them), and edits of those entities by that peer are not applied on devices that rejected the original (no row to update). Those devices permanently differ for such entities.
 - **Priority:** 2/10 — LOW (bounded by the Spec §19 gossip window; accepted by DC-27 P12)
-- **Status:** OPEN for the incremental path (OBSERVED in `tests/dc27_unpair.test.ts` "TR-8 an unaware P edits the rejected above-cutoff event": no quarantine row, P's stream keeps advancing, L has no row for the entity). Since TD-041 was resolved, such data no longer spreads from that peer by full-state snapshot to devices holding the record. Snapshot direction OPEN, decided together with TD-052 (same cause; DC-27 Appendix B.7 is a PROPOSAL, not approved): state that a peer applied from the removed device above the cutoff may be removed by a later full-state apply from a peer that never applied it. This needs a clean sender whose snapshot_clock[W] is above the cutoff, i.e. one that has applied a change citing W above the cutoff. PROVEN: a clean L (applied_upto[W] 2 = cutoff, snapshot_clock[W] 3 after pulling P's event that cites W:3) sends a snapshot that the tainted P accepts (not declined), and the absence rule (DC-09 §5.2) tombstones P's copy of W's above-cutoff event (`tests/dc27_unpair.test.ts` "TD-045 (i) a clean peer's snapshot removes, on the tainted P, an event W created above the cutoff" and "TD-045 (i) engine: ..."). Mixed entities, PROVEN by the four "TD-045 (ii) mixed entity ..." tests: (A) an event created at or below the cutoff, W's title edit above it, a later P edit: never removed (L's snapshot holds the row); once L has applied P's edit, L's row replaces P's (W's title gone, P's description kept), before that P's row is unchanged. (B) an event W created above the cutoff, a later P edit: kept on P while L has not applied P's edit; once L has applied it, the event is removed on P and P's own edit goes with it. Open point: (B) after L applied P's edit removes a trusted device's change, which the owner's permission (above-cutoff state only) does not cover; it needs an owner decision. Boundary: the same mechanism also removes at-or-below-cutoff history (TD-052); the acceptance does not cover that.
+- **Status:** ACCEPTED LIMITATION (2026-12-10, incremental-sync part; see the 2026-12-10 note at the end of this line). Original status: OPEN for the incremental path (OBSERVED in `tests/dc27_unpair.test.ts` "TR-8 an unaware P edits the rejected above-cutoff event": no quarantine row, P's stream keeps advancing, L has no row for the entity). Since TD-041 was resolved, such data no longer spreads from that peer by full-state snapshot to devices holding the record. Snapshot direction OPEN, decided together with TD-052 (same cause; DC-27 Appendix B.7 is a PROPOSAL, not approved): state that a peer applied from the removed device above the cutoff may be removed by a later full-state apply from a peer that never applied it. This needs a clean sender whose snapshot_clock[W] is above the cutoff, i.e. one that has applied a change citing W above the cutoff. PROVEN: a clean L (applied_upto[W] 2 = cutoff, snapshot_clock[W] 3 after pulling P's event that cites W:3) sends a snapshot that the tainted P accepts (not declined), and the absence rule (DC-09 §5.2) tombstones P's copy of W's above-cutoff event (`tests/dc27_unpair.test.ts` "TD-045 (i) a clean peer's snapshot removes, on the tainted P, an event W created above the cutoff" and "TD-045 (i) engine: ..."). Mixed entities, PROVEN by the four "TD-045 (ii) mixed entity ..." tests: (A) an event created at or below the cutoff, W's title edit above it, a later P edit: never removed (L's snapshot holds the row); once L has applied P's edit, L's row replaces P's (W's title gone, P's description kept), before that P's row is unchanged. (B) an event W created above the cutoff, a later P edit: kept on P while L has not applied P's edit; once L has applied it, the event is removed on P and P's own edit goes with it. Open point: (B) after L applied P's edit removes a trusted device's change, which the owner's permission (above-cutoff state only) does not cover; it needs an owner decision. Boundary: the same mechanism also removes at-or-below-cutoff history (TD-052); the acceptance does not cover that. 2026-12-10: the incremental-sync part is ACCEPTED LIMITATION. Reason: owner decision 2026-11-27 (internal/docs/owner-decisions.md): for v1 unpairing cuts only the direct pairing link, accepted as a documented v1 limitation; data a removed device wrote above the cutoff can stay on peers that received it before learning of the unpairing (DC-27 §4.17 d). The full-state-snapshot part (snapshot direction, (i) and (ii) above) is NOT covered by this acceptance: it is tracked as a sub-point of TD-052 and must be fixed before snapshots are switched on. Related: TD-052.
 
 ## TD-046 — A device whose peers are all tainted can never accept full state
 - **ID:** TD-046
@@ -750,7 +750,7 @@ Count per status:
 - **ID:** TD-052
 - **Title:** The absence rule (DC-09 §5.2) deletes a receiver's live entity that is absent from a full-state snapshot when the entity's version is dominated by the sender's snapshot_clock. snapshot_clock comes from the sender's device_clock, which takes in causal context (DC-27 Appendix B.1 e): a sender whose applied_upto[W] lags below an entity's seq, but which applied another producer's change that cites that seq, covers the entity without holding it. The receiver then tombstones legitimate history, including a removed device's changes at or below the revocation cutoff (against DC-27 §4.4 KEPT and TR-7). DC-09 Appendix A.2 accepts such a sender, since its declared applied_upto[W] is at or below the cutoff, and A.3 clamps applied_upto only. The apply also deletes when neither device holds any record (PROVEN at the apply level); whether a real session reaches that sender state is INFERRED, so the defect is INFERRED to be independent of revocation.
 - **Priority:** 6/10 — MEDIUM (data loss on the receiver; snapshots are rare today: Trigger A only fires on persistent gaps and `sweep()` has no production caller)
-- **Status:** OPEN. PROVEN 2026-11-14 by seven `test.fails` probes in `tests/dc27_unpair.test.ts` ("TD-045 (iii) KNOWN DATA LOSS (TD-052) ..."), with a passing control ("TD-045 (iii) control"). Setup: W writes W-1 (seq up to 2), S applies W through 2, W writes W-2 (seq 3); L, P and X apply W through 3; P creates an event whose clock cites W:3; L unpairs W (cutoff 3). S then lags (applied_upto[W] 2) while its snapshot_clock[W] is 3, in three ways: no record and an interrupted pull from P (P's records only), the same plus L's record (cutoff 3), or its own record (cutoff 2, so a real session with P does not apply W's seq 3). For each, a receiver holding the cutoff (L) and one holding none (X) accept the snapshot and lose W-2. Literal output, sender with a lower cutoff to L: `k1=2 k2(W-2)=3 cutoff=3 receiver=L receiver.cutoff=3 S.applied_upto[W]=2 S.declared[W]=2 S.snapshot_clock={"S":1,"W":3,"P":2,"L":1} receiver.version(W-2)={"W":3,"S":1} declined=false absenceTombstones=1 receiver titles after=["P-CITES-W","W-1"] tombstones(W-2)=1`. The other five direct-apply cases print the same values, except `receiver=X receiver.cutoff=none` for X. Through L's session engine (S relays its record first, L holds both, highest cutoff 3): `L cutoff=3 records on L=2 snapshotsDeclined=0 L titles after=["P-CITES-W","W-1"] tombstones(W-2)=1`. Control (S never applied P's records, snapshot_clock[W] 2): W-2 stays on both receivers. The clean evidence is receiver L (direct apply and session engine). The lower-cutoff sender to X case is apply-level only: in a real session S's record arrives before data, so X would hold cutoff 2 and W-2 would be above X's cutoff. Not established: whether a real session can deliver a snapshot from S while S still lags (the interrupted-pull state is set up through the change-apply path, not a dropped session). Fix needs a contract decision first (DC-09 §5.2 and §7.1; candidate: judge absence against the sender's applied frontier rather than device_clock). No code change made. Dormant while full-state snapshots are off (since 02563c5); must be fixed before snapshots are switched on.
+- **Status:** OPEN. PROVEN 2026-11-14 by seven `test.fails` probes in `tests/dc27_unpair.test.ts` ("TD-045 (iii) KNOWN DATA LOSS (TD-052) ..."), with a passing control ("TD-045 (iii) control"). Setup: W writes W-1 (seq up to 2), S applies W through 2, W writes W-2 (seq 3); L, P and X apply W through 3; P creates an event whose clock cites W:3; L unpairs W (cutoff 3). S then lags (applied_upto[W] 2) while its snapshot_clock[W] is 3, in three ways: no record and an interrupted pull from P (P's records only), the same plus L's record (cutoff 3), or its own record (cutoff 2, so a real session with P does not apply W's seq 3). For each, a receiver holding the cutoff (L) and one holding none (X) accept the snapshot and lose W-2. Literal output, sender with a lower cutoff to L: `k1=2 k2(W-2)=3 cutoff=3 receiver=L receiver.cutoff=3 S.applied_upto[W]=2 S.declared[W]=2 S.snapshot_clock={"S":1,"W":3,"P":2,"L":1} receiver.version(W-2)={"W":3,"S":1} declined=false absenceTombstones=1 receiver titles after=["P-CITES-W","W-1"] tombstones(W-2)=1`. The other five direct-apply cases print the same values, except `receiver=X receiver.cutoff=none` for X. Through L's session engine (S relays its record first, L holds both, highest cutoff 3): `L cutoff=3 records on L=2 snapshotsDeclined=0 L titles after=["P-CITES-W","W-1"] tombstones(W-2)=1`. Control (S never applied P's records, snapshot_clock[W] 2): W-2 stays on both receivers. The clean evidence is receiver L (direct apply and session engine). Sub-point from TD-045 (added 2026-12-10, snapshot part not covered by the v1 accepted limitation): a clean sender's snapshot (snapshot_clock[W] above the cutoff) can also remove, on a tainted peer, a removed device's above-cutoff data that peer applied, and in mixed entities a trusted device's own later edit (PROVEN by `tests/dc27_unpair.test.ts` "TD-045 (i)" and "TD-045 (ii) mixed entity ..."; details in TD-045). Snapshots are off (since 02563c5); this must be fixed before snapshots are switched on. Related: TD-045. The lower-cutoff sender to X case is apply-level only: in a real session S's record arrives before data, so X would hold cutoff 2 and W-2 would be above X's cutoff. Not established: whether a real session can deliver a snapshot from S while S still lags (the interrupted-pull state is set up through the change-apply path, not a dropped session). Fix needs a contract decision first (DC-09 §5.2 and §7.1; candidate: judge absence against the sender's applied frontier rather than device_clock). No code change made. Dormant while full-state snapshots are off (since 02563c5); must be fixed before snapshots are switched on.
 
 ## TD-054 — Lookalike names are not disambiguated
 - **ID:** TD-054
@@ -793,13 +793,13 @@ Count per status:
 - **ID:** TD-060
 - **Title:** `serveSync` (src/network/sync_runtime.ts) runs the Noise handshake with no time limit. A peer that opens TCP and never finishes the handshake keeps that socket open. On a pairing offer this is not counted as a bad proof (DC-05 Appendix B P6, as specified) and survives the end of the offer until the peer closes; the standing sync listener has the same behaviour.
 - **Priority:** 2/10 — LOW (denial of service, out of scope per DC-05 §8 N4; no data exposed)
-- **Status:** OPEN (OBSERVED by source reading, 2026-11-15; pre-existing). Fix option: a handshake deadline in `serveSync`; a sync-protocol decision (DC-05 §10 "session timeouts").
+- **Status:** FIXED (2026-12-08): `serveSync` closes a connection whose handshake has not finished within 15 s. Test: tests/small_fixes.test.ts. Before: OPEN (OBSERVED by source reading, 2026-11-15; pre-existing). Low debt (review m6, 2026-12-10): the 15 s limit can be overridden by ops/test settings only; no user path. Fix option: a handshake deadline in `serveSync`; a sync-protocol decision (DC-05 §10 "session timeouts").
 
 ## TD-061 — DC-27 A.2 and DC-28 §4.5 wording predates DC-05 Appendix B
 - **ID:** TD-061
 - **Title:** Two contract texts owned elsewhere still describe the pre-Appendix-B ceremony: DC-27 Appendix A.2 says the refusal is sent "before any check or trust write" (Appendix B P10, approved: after the proof and the strict decode, before binding; open item OB-1), and DC-28 §4.5 says "decodePairingPayload keeps accepting name" (Appendix B P2: a v2 code with "name" is refused; OB-2). The implementation follows Appendix B.
 - **Priority:** 1/10 — LOW (documentation consistency)
-- **Status:** OPEN (2026-11-15). Fix: a one-line note in each of DC-27 A.2 and DC-28 §4.5 pointing to DC-05 Appendix B.
+- **Status:** FIXED (2026-12-10). Original: OPEN (2026-11-15). Fix: a one-line note in each of DC-27 A.2 and DC-28 §4.5 pointing to DC-05 Appendix B. Done: DC-27 A.2 now says the refusal is sent after the DC-05 proof and the strict decode of the ceremony payload, before the binding checks and any trust write (Appendix B P10); DC-28 §4.5 now says a v2 pairing code carries no "name" and a code that does is refused (Appendix B P2). Checked against src/network/pairing_manager.ts and src/security/pairing.ts.
 
 ## TD-062 — A listener-port test writes to /tmp whatever TMPDIR says
 - **ID:** TD-062
@@ -981,7 +981,7 @@ Count per status:
 - **ID:** TD-089
 - **Title:** Required behaviour, not built: after a device is unpaired, the user should see which of the remaining devices have not yet confirmed the unpairing. No code exists for it. Related: TD-071 (the unpairing cutoff can differ between devices), to be revisited together.
 - **Priority:** Not rated
-- **Status:** OPEN
+- **Status:** FIXED (2026-12-08): already built: Removed devices lists every remaining device as done or waiting (`shapeRemovedDevice`, frontend/paired_devices.ts). Before: OPEN
 
 ## TD-090 — Relay of advertised-but-unservable changes was never tested
 - **ID:** TD-090
@@ -1077,7 +1077,7 @@ Count per status:
 - **ID:** TD-105
 - **Title:** Several failure paths show internal wording instead of plain language: "initiator/responder: decryption failed" when a peer is killed or resets during a session; "protocol violation: expected HELLO, got closed" when the peer closes before its HELLO (this is also what a refused device sees); "peer closed in the middle of a message"; "connect ECONNREFUSED <host>:<port>"; and a handshake timeout that names the Noise handshake. With the unmerged TD-064 fix, an oversized header during setup is worded as "the connection was closed during setup" where "did not answer as expected" fits. The failure itself is reported as a failure on these paths; only the wording is technical.
 - **Priority:** 2/10 — LOW (wording only)
-- **Status:** OPEN
+- **Status:** FIXED (2026-12-08): already solved: every sync failure shown to the user goes through `plainFailure` (src/persistence/bridges/sidecar_server.ts), which has a plain sentence for each text listed here. Before: OPEN
 
 ## TD-106 — A sync can still report success while changes are missing (unmerged TD-064 fix)
 - **ID:** TD-106
@@ -1095,7 +1095,7 @@ Count per status:
 - **ID:** TD-108
 - **Title:** After a normal end of a sync or pairing session the local side sends its close but does not destroy the socket; the connection and its file descriptor stay open until the peer closes. With the unmerged TD-064/TD-068 fixes intake is stopped after the close, so memory is bounded, but the descriptor is held for as long as a paired or pairing peer keeps the connection open.
 - **Priority:** 2/10 — LOW (resource held per connection; requires a paired or pairing peer)
-- **Status:** OPEN
+- **Status:** FIXED (2026-12-08): the listener side is bounded by DC-05 B.17; the dialing side now has the same limit of 32 waiting connections. Test: tests/small_fixes.test.ts. Before: OPEN
 
 ## TD-109 — Tests leave temporary folders behind and use a hard-coded /tmp path
 - **ID:** TD-109
@@ -1127,7 +1127,7 @@ Count per status:
 - **ID:** TD-112
 - **Title:** A reminder notification currently shows the event title and "Starts YYYY-MM-DD HH:MM". Requested: "<event name> starts in <reminder time>" (e.g. "Dentist starts in 10 minutes"), with minute precision.
 - **Priority:** 3/10 — LOW (wording)
-- **Status:** OPEN (requested change)
+- **Status:** FIXED (2026-12-08): "Dentist starts in 10 minutes"; whole-day: "Party is tomorrow". The date line below stays. Tests: tests/small_fixes.test.ts. Before: OPEN (requested change)
 
 ## TD-113 — The app window does not notice when its sidecar dies
 - **ID:** TD-113
@@ -1146,13 +1146,13 @@ Count per status:
 - **ID:** TD-115
 - **Title:** The sidecar keeps the latest network-discovery answer per discovery instance name, not per device. A device announces itself under a name with a random suffix that changes on every start (src/network/discovery.ts), so after a peer restarts both the old and the new answer are held, and the older one is used (src/network/endpoint_bridge.ts) until it expires (up to 120 s). Effect: a sync in that window dials the stale address first; it fails honestly and the attempt moves on, but costs time. Required: keep at most one answer per device, the newest. Found by the TD-111 review (probe P4: newest answer 10.0.0.9, candidate list 10.0.0.1). Existed before TD-111.
 - **Priority:** 3/10 — LOW (slower sync after a peer restart, no data effect)
-- **Status:** OPEN
+- **Status:** FIXED (2026-12-08): a new answer of a device replaces its older ones. Test: tests/small_fixes.test.ts. Before: OPEN. Low debt (review m2, 2026-12-10): "newest" means the last event to arrive, not the largest `observed_at`; a snapshot fed out of order (TD-038, path unused) or a late re-resolve can let a stale instance win; worst case is one wasted dial, identity is still checked by Noise.
 
 ## TD-116 — A connection attempt that hits its time limit is not cancelled; its socket stays open
 - **ID:** TD-116
 - **Title:** When a sync connection attempt reaches its connect time limit (for example an address that accepts TCP but never answers), the sync moves on to the next address, but the timed-out attempt is not cancelled: its socket stays open after the sync has already finished through another address (TD-111 review r2 probe: still open 1 s after the sync finished). Since TD-111 tries the last working address first, this happens on every Sync now while that address stalls. Required: a timed-out attempt closes its socket. Existed before TD-111.
 - **Priority:** 3/10 — LOW (leaked socket per stalled attempt until the peer or OS closes it; no data effect)
-- **Status:** OPEN
+- **Status:** FIXED (2026-12-08): a timed-out or failed attempt closes its socket. Test: tests/small_fixes.test.ts. Before: OPEN
 
 ## TD-117 — The last-sync line per device is kept in memory only
 - **ID:** TD-117
@@ -1170,7 +1170,7 @@ Count per status:
 - **ID:** TD-119
 - **Title:** At the end of a pull, a needed number that is still missing is classified as "held" when no number was reported as unservable (sync_engine.ts, the `missingAtEnd > 0` branch). If the change was not held for a prerequisite but dropped on arrival (for example by the intake throttle for a misbehaving peer, `receivedDroppedIntake`), no held record exists and the user reads "Waiting on a change from device <peer>". The outcome itself is right (INCOMPLETE, never complete, no immediate redial: a retry cannot help), only the stated reason is wrong. Found by the independent review of the TD-064 batch (INFERRED from the code, not reproduced). Required: a separate reason (and plain wording) for numbers dropped at intake.
 - **Priority:** 2/10 — LOW (wrong reason text on an already incomplete result; no data effect)
-- **Status:** OPEN
+- **Status:** FIXED (2026-12-08): own reason "not_accepted" with its own sentence. Test: tests/regression_td006.test.ts. Before: OPEN
 
 ## TD-120 — Small batch after TD-064: each Sync now gets the result of its own sync
 - **ID:** TD-120
@@ -1237,7 +1237,7 @@ Count per status:
 - **ID:** TD-130
 - **Title:** In the event dialog's Day and Until date fields, a year cannot be typed with the number keys in the Linux app (WebKitGTK webview). Since fix/td129-ui, changing the year or month in the date popup keeps it open and clicking a day closes it; typing remains unavailable. The unit tests in tests/dc12_render.test.ts ("typing ... 4-digit year") prove only that keyboard-originated changes never close the field, using a simulated input; they do not prove that the real webview accepts typed digits.
 - **Priority:** 2/10 — LOW (small feature request; the year can be changed in the popup)
-- **Status:** OPEN.
+- **Status:** FIXED (2026-12-08): a click on the year digits no longer opens the popup, so the year can be typed; any other click opens it as before. Tried by script in a real WebKitGTK webview with the same click rule on a plain date field, in English and German (typing 2032 gave 2032); not automated in the test suite. Before: OPEN
 
 ## TD-131 — After a full-state copy the conflict records and separate appointments are not rebuilt from history
 - **ID:** TD-131
@@ -1255,7 +1255,7 @@ Count per status:
 - **ID:** TD-133
 - **Title:** At start the backend retries a locked file (identity-switch moves, warning marker, high-water file) up to 10 times 500 ms per file (src/persistence/identity_switch.ts renameBounded, src/persistence/restore_state.ts retryStartupWrite). With several files held by another program (Windows Defender or an indexer) the worst case adds up to about 40 s before the service answers its first ping, which is about the supervisor's ping interval plus freeze threshold (10 s + 30 s, src-tauri/src/lib.rs). The supervisor could then stop the service as unresponsive and, after three tries, show the generic "keeps stopping" message instead of the specific text for exit codes 76/78. INFERRED from the code only; no data is lost either way. To be checked on the Windows device (hold the database and the high-water file with a second program for 20 s and watch the start).
 - **Priority:** 3/10 — LOW (Windows only, needs several files held at once for a long time)
-- **Status:** OPEN.
+- **Status:** FIXED (2026-12-08): all locked files of one start share one waiting budget of 20 s, below the freeze limit. Test: tests/small_fixes.test.ts. Not tried on a Windows device. Before: OPEN
 
 ## TD-134 — A device the user paired can disrupt sync by forging device names (no signed change records)
 - **ID:** TD-134

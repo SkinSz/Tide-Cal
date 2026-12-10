@@ -60,9 +60,10 @@ theme animation.
      mechanism is an implementation detail, not contract.
 
 3.3  ERROR-PRESENT marker (owner decision 2026-08-31): the tray icon state
-     showing "attention needed" is DEFERRED to a technical-debt follow-up
-     (TD-010), NOT part of v1. v1 tray states are IDLE and SYNCING only.
-     When implemented, "attention needed" means at least one of:
+     showing "attention needed". Deferred from v1, implemented 2026-12-08
+     (TD-010) as a red dot on the icon. The sidecar reports the state at
+     start and on each change (notice "attention"), from the same counts.
+     "Attention needed" means at least one of:
        - quarantine rows exist that are NOT resolved (active
          quarantine/peer-invalid state — the Sync-Errors dialog's domain),
        - unresolved conflict rows exist (the Conflicts dialog's domain).

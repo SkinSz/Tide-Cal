@@ -287,7 +287,7 @@ export function receivedAnnouncedName(raw: unknown, senderDeviceId: string): str
  *           failed ceremony after the proof, B.5)
  * cancelled cancelled, superseded or shut down
  */
-export type PairingOfferStatus = "open" | "pairing" | "paired" | "ended" | "cancelled";
+export type PairingOfferStatus = "open" | "pairing" | "paired" | "ended" | "refused" | "cancelled";
 
 export interface PairingOffer {
   /** The v2 code to show (paste on the other device). Contains the secret. */
@@ -379,8 +379,8 @@ export async function createPairingOffer(opts: {
     }
   };
   /** Every end path: secret destroyed, timers cleared, listener closed. */
-  const finish = (next: "paired" | "ended" | "cancelled", err?: Error): boolean => {
-    if (status === "paired" || status === "ended" || status === "cancelled") return false;
+  const finish = (next: "paired" | "ended" | "refused" | "cancelled", err?: Error): boolean => {
+    if (status !== "open" && status !== "pairing") return false;
     status = next;
     destroySecret();
     if (lifetimeTimer !== null) clearTimeout(lifetimeTimer);
@@ -490,7 +490,8 @@ export async function createPairingOffer(opts: {
       // B.5 (P5): a failure after the proof ends the offer; a new code is needed.
       session.done();
       ceremony = null;
-      finish("ended", err instanceof Error ? err : new Error(String(err)));
+      // TD-043: a device removed here earlier is named as such to the user who shows the code.
+      finish(err instanceof PairingRefusedError ? "refused" : "ended", err instanceof Error ? err : new Error(String(err)));
     }
   }
 

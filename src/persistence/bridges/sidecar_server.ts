@@ -161,6 +161,11 @@ export function restoreWarningNoticeLine(): string {
   return JSON.stringify({ notice: "restore_warning" });
 }
 
+/** TD-010 (DC-19 §3.3): the tray marker, on while a conflict or sync error is open. */
+export function attentionNoticeLine(open: boolean): string {
+  return JSON.stringify({ notice: "attention", open });
+}
+
 /** DC-26 §3.1 wire format of the data notice (exported for TR-1/TR-3). */
 export function dataChangedNoticeLine(applied: number): string {
   return JSON.stringify({ notice: "data_changed", source: "sync", applied });
@@ -203,7 +208,7 @@ export interface SyncOutcome {
   state: "complete" | "incomplete";
   needed: number;
   received: number;
-  reason?: "interrupted" | "held" | "not_servable" | "removed" | "storage_limit" | "runaway";
+  reason?: "interrupted" | "held" | "not_accepted" | "not_servable" | "removed" | "storage_limit" | "runaway";
   message?: string;
 }
 
@@ -727,6 +732,9 @@ export class SyncManager {
     out.reason = o.reason;
     if (o.reason === "held") {
       out.message = `Waiting on a change from ${this.deviceRef(o.held_origin ?? peerId)}`;
+    } else if (o.reason === "not_accepted") {
+      const n = o.needed - o.received;
+      out.message = `${n} change${n === 1 ? " was" : "s were"} not accepted. Paired devices shows whether a device is being held back.`;
     } else if (o.reason === "runaway") {
       out.message = `${this.labelOf(o.limited_origin ?? peerId)} produced far more changes than a person could (over ${LIMITS.haywireCount.toLocaleString("en-US")} within a day by its own clock), so this device stopped accepting changes from it. What it already sent is kept. To use that device again: on that device choose Start fresh, then pair it again; it comes back as a new device.`;
     } else if (o.reason === "storage_limit") {
@@ -1897,13 +1905,15 @@ export async function dialCandidates(
       `sync connect timed out waiting for peer ${host}:${port} ` +
       `(no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`;
     let raw: Awaited<ReturnType<typeof connectSync>>;
+    const abandon = new AbortController();
     try {
       raw = await withTimeout(
-        connectSync(sync.identity.privateKey, host, port),
+        connectSync(sync.identity.privateKey, host, port, abandon.signal),
         SYNC_CONNECT_TIMEOUT_MS,
         timeoutMsg,
       );
     } catch (err) {
+      abandon.abort();
       const timedOut = err instanceof Error && err.message === timeoutMsg;
       attempts.push({
         host,
@@ -2071,7 +2081,7 @@ export function makeSyncDispatcher(
       case "pairing_offer_status": {
         // DC-05 Appendix B.6 (P7/P8): read-only; lets the displayer's UI
         // replace an ended code with the single "no longer valid" text.
-        // Values: none | open | pairing | paired | ended | cancelled.
+        // Values: none | open | pairing | paired | ended | refused | cancelled.
         return { status: sync.pairingOfferStatus() };
       }
       case "cancel_pairing_offer": {
@@ -2539,6 +2549,7 @@ function main(): void {
   // TIDE_NOTIFY_ATTENTION at start; update_settings live-applies it).
   let notifyAttention = process.env.TIDE_NOTIFY_ATTENTION !== "0";
   const attention = new AttentionNotifier({
+    onOpenChange: (open) => process.stdout.write(attentionNoticeLine(open) + "\n"),
     read: () => ({
       conflicts: new ConflictsViewModel(core.db, core.selfDeviceId, core).totalUnresolved(),
       syncErrors: listQuarantineStats(core.db).active,

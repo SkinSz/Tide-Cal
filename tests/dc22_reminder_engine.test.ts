@@ -267,7 +267,7 @@ describe("DC-22 D6: notification content — title + time only", () => {
     const ev = event({ entity_id: "e-1", title: "Dentist" });
     const [fire] = rebuildSchedule([ev], [reminder({ member_id: "m-1", entity_id: "e-1" })], NOW);
     const normal = renderNotification(fire!);
-    expect(normal.summary).toBe("Dentist");
+    expect(normal.summary).toMatch(/^Dentist starts in /);
     expect(normal.body).toBe("Starts 2026-09-10 09:00");
 
     const lateEv = event({

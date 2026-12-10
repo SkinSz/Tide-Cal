@@ -128,6 +128,8 @@ export class EndpointCache {
       this.entries.delete(event.instance_name);
       return;
     }
+    // TD-115: a restarted device announces itself under a new name; its newest answer replaces the older one.
+    for (const [name, e] of this.entries) if (e.deviceId === deviceId) this.entries.delete(name);
     this.entries.set(event.instance_name, {
       deviceId,
       hosts: normalizeHosts(Array.isArray(event.hosts) ? event.hosts : []),

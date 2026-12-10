@@ -181,6 +181,25 @@ describe("DC-10 end-to-end through the sync engine", () => {
     expect(b.state.records.size).toBe(1);
   });
 
+  test("TD-044: an answer that arrives well after the peer's final ACK still empties the queue", async () => {
+    const victim = generateIdentity();
+    const trust: Trust = new Map();
+    const [a, b] = [makeDevice(trust), makeDevice(trust)];
+    for (const d of [a, b]) trust.set(d.id, { publicKey: keyOf(d), status: "trusted" });
+    const signed = await createRevocation(
+      { revoked_device_id: victim.deviceId, revoked_by_device_id: a.id, revoked_at_hlc: 1724600030000 },
+      privOf(a),
+    );
+    await acceptRevocation(a.state, signed, (id) => trust.get(id));
+    const accept = b.channel.acceptInbound;
+    b.channel.acceptInbound = async (s, from) => {
+      await new Promise((r) => setTimeout(r, 300)); // a slow device or network, far beyond the short drain
+      return accept(s, from);
+    };
+    await runPair(a, b, dir);
+    expect(a.queue.queue(b.id)).toHaveLength(0);
+  });
+
   test("TRP-1 relay over a line topology: A -> B -> C converges", async () => {
     const victim = generateIdentity();
     const trust: Trust = new Map();

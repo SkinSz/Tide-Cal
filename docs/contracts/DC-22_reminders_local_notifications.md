@@ -399,6 +399,9 @@ D12. Clock jumps and DST: rebuild on discontinuity; bounded missed
 
 10.2 Notification text. The start line shows the date and the time
      ("Starts 2027-01-25 09:00"), not the time alone.
+     AMENDED 2026-12-08 (TD-112): the heading of an on-time reminder is
+     the title plus the lead time ("Dentist starts in 10 minutes",
+     whole-day: "Party is tomorrow"). Missed reminders are unchanged.
 
 10.3 Several reminders on one event. Two devices can each add a
      reminder to the same event while offline; after sync the event

@@ -546,10 +546,15 @@ function makeFire(rem, ev, fireAtMs, missed, eventEndMs) {
     // pkg10 F4 (D6): all-day events have no meaningful time-of-day — label
     // the DAY, not a fabricated "00:00".
     event_start_label: ev.all_day === 1 ? ev.start_wall.replace("T", " ").slice(0, 10) : ev.start_wall.replace("T", " "),
+    lead_text: ev.all_day === 1 ? "is tomorrow" : leadText(rem.minutes_before),
     fire_at_ms: fireAtMs,
     missed,
     event_end_ms: eventEndMs
   };
+}
+function leadText(minutes) {
+  let parts = [["day", Math.floor(minutes / 1440)], ["hour", Math.floor(minutes % 1440 / 60)], ["minute", minutes % 60]].filter(([, n2]) => n2 > 0).map(([unit, n2]) => `${n2} ${unit}${n2 === 1 ? "" : "s"}`);
+  return parts.length === 0 ? "starts now" : `starts in ${parts.join(" ")}`;
 }
 function wallToMs(wall) {
   let m = wall.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
@@ -575,7 +580,7 @@ function renderNotification(f) {
     summary: `Missed reminder: ${f.title}`,
     body: `Was due ${f.event_start_label}`
   } : {
-    summary: f.title,
+    summary: `${f.title} ${f.lead_text}`,
     body: `Starts ${f.event_start_label}`
   };
 }
@@ -4992,7 +4997,7 @@ function createSyncEngine(deps) {
     }
   }
   async function runSessionInner(transport, stats) {
-    sessionDedup = new OfferDedup(), gapRounds = 0, stashed.length = 0, peerAckSeen = !1, snapshotStreamDeclined = !1, seedSelfAppliedFrontier(), gcZombiePending(), clearBudgetMarks(deps.db, deps.selfDeviceId);
+    sessionDedup = new OfferDedup(), gapRounds = 0, stashed.length = 0, peerAckSeen = !1, revocationAckDue = !1, snapshotStreamDeclined = !1, seedSelfAppliedFrontier(), gcZombiePending(), clearBudgetMarks(deps.db, deps.selfDeviceId);
     let hello = {
       v: 1,
       type: "HELLO",
@@ -5057,6 +5062,8 @@ function createSyncEngine(deps) {
         reason: limited.reason,
         ...limited.overall ? { overall: !0 } : { limited_origin: limited.origin }
       };
+    else if (missingAtEnd > 0 && sessionHeld.size === 0 && stats.receivedDroppedIntake + (stats.receivedDroppedBlocked ?? 0) > 0)
+      stats.outcome = { state: "incomplete", needed: neededTotal, received, reason: "not_accepted" };
     else if (missingAtEnd > 0) {
       let heldRecord = sessionHeld.values().next().value;
       stats.outcome = {
@@ -5148,12 +5155,12 @@ function createSyncEngine(deps) {
   }
   async function drainPostAck(nextMessage2, transport, stats) {
     for (let poll = 0; poll < DRAIN_POST_ACK_POLLS; poll++) {
-      let msg = await receiveWithTimeout(() => nextMessage2(transport), 5);
+      let msg = revocationAckDue ? await receiveIdleBounded(() => nextMessage2(transport), "serve/barrier") : await receiveWithTimeout(() => nextMessage2(transport), 5);
       if (msg === null) return;
       msg.type === "CHANGES_REQUEST" ? await answerRequest(transport, msg, stats, !0) : msg.type === "CHANGES_BATCH" ? (applyBatch(msg.changes, stats), await yieldToEventLoop()) : msg.type === "CHANGES_ACK" ? noteAck(msg, stats) : msg.type === "HELLO" ? advancePeerKnowledge(msg.device_clock) : msg.type === "REVOCATION_RECORDS" ? await handleRevocationRecords(msg, transport, stats) : msg.type === "REVOCATIONS_ACK" ? handleRevocationsAck(msg) : msg.type === "FULL_STATE_SNAPSHOT" ? applyIncomingSnapshot(msg, stats) : msg.type;
     }
   }
-  let peerAckSeen = !1, stashed = [], snapshotStreamDeclined = !1, snapshotStream;
+  let peerAckSeen = !1, revocationAckDue = !1, stashed = [], snapshotStreamDeclined = !1, snapshotStream;
   function dropSnapshotStream() {
     snapshotStream?.discard(), snapshotStream = void 0;
   }
@@ -5312,7 +5319,7 @@ function createSyncEngine(deps) {
         record: s.record,
         signature_hex: sigToHex(s.signature)
       }))
-    }), stats.sent++);
+    }), revocationAckDue = !0, stats.sent++);
   }
   async function handleRevocationRecords(msg, transport, stats) {
     let ch = revocations();
@@ -5334,6 +5341,7 @@ function createSyncEngine(deps) {
     }), stats.sent++;
   }
   function handleRevocationsAck(msg) {
+    revocationAckDue = !1;
     let ch = revocations();
     ch !== void 0 && ch.recordAck(deps.peerDeviceId ?? "unknown", msg.accepted);
   }
@@ -5543,7 +5551,10 @@ function createSyncEngine(deps) {
   function applyBatchRecords(changes, stats, cutoffs, refusedPerOrigin) {
     for (let raw of changes) {
       let rawDevice = raw?.device_id, producer = typeof rawDevice == "string" && rawDevice.length > 0 ? rawDevice : deps.peerDeviceId ?? "unknown";
-      if (isHardBlocked(producer)) continue;
+      if (isHardBlocked(producer)) {
+        stats.receivedDroppedBlocked = (stats.receivedDroppedBlocked ?? 0) + 1;
+        continue;
+      }
       let revokedCutoff = cutoffs.get(producer);
       if (revokedCutoff !== void 0) {
         let seq = raw?.local_seq;
@@ -8767,23 +8778,27 @@ function closers(sock, raw, stopIntake, onFinished) {
     reset: () => resetSocket(sock)
   };
 }
+function evictOldest(set, max, reset) {
+  for (; set.size > max; ) {
+    let oldest = set.values().next().value;
+    set.delete(oldest), reset ? oldest.resetAndDestroy() : oldest.destroy();
+  }
+}
+var dialedFinished = /* @__PURE__ */ new Set();
 function serveSync(identitySeed, port, onSession) {
-  let unauthenticated = /* @__PURE__ */ new Set(), finishedWaiting = /* @__PURE__ */ new Set(), evictOldest = (set, max, reset) => {
-    for (; set.size > max; ) {
-      let oldest = set.values().next().value;
-      set.delete(oldest), reset ? oldest.resetAndDestroy() : oldest.destroy();
-    }
-  }, server = createServer((sock) => {
+  let unauthenticated = /* @__PURE__ */ new Set(), finishedWaiting = /* @__PURE__ */ new Set(), server = createServer((sock) => {
     unauthenticated.add(sock), evictOldest(unauthenticated, MAX_UNAUTHENTICATED, !0), sock.once("close", () => {
       unauthenticated.delete(sock), finishedWaiting.delete(sock);
-    }), (async () => {
+    });
+    let deadline = setTimeout(() => sock.destroy(), SYNC_IDLE_TIMEOUT_MS);
+    sock.once("close", () => clearTimeout(deadline)), (async () => {
       try {
         let inner = socketFraming(sock, HANDSHAKE_FRAMES_RESPONDER), raw = await handshakeOverTransport(
           "responder",
           inner,
           identitySeed
         );
-        unauthenticated.delete(sock), onSession({
+        clearTimeout(deadline), unauthenticated.delete(sock), onSession({
           raw,
           transport: new NoiseSessionTransport(
             raw.sendCipher,
@@ -8823,17 +8838,18 @@ function serveSync(identitySeed, port, onSession) {
     });
   });
 }
-async function connectSync(identitySeed, host, port) {
+async function connectSync(identitySeed, host, port, signal) {
+  signal?.throwIfAborted();
   let sock = await new Promise((resolve, reject) => {
     let s = connect({ host, port }, () => resolve(s));
-    s.once("error", reject);
+    s.once("error", reject), signal?.addEventListener("abort", () => s.destroy(new Error("connection attempt given up")), { once: !0 });
   }), inner = socketFraming(sock, HANDSHAKE_FRAMES_INITIATOR), raw;
   try {
     raw = await handshakeOverTransport("initiator", inner, identitySeed);
   } catch (err2) {
     throw err2 instanceof IncompatibleVersionError && console.error(
       `[tide] could not sync with ${host}:${port}: the other device runs an incompatible version of Tide`
-    ), err2;
+    ), sock.destroy(), err2;
   }
   return {
     raw,
@@ -8849,7 +8865,9 @@ async function connectSync(identitySeed, host, port) {
       raw
     ),
     json: makeJsonChannel(raw),
-    ...closers(sock, raw, inner.stopIntake)
+    ...closers(sock, raw, inner.stopIntake, () => {
+      sock.destroyed || (dialedFinished.add(sock), sock.once("close", () => dialedFinished.delete(sock)), evictOldest(dialedFinished, MAX_FINISHED_WAITING, !1));
+    })
   };
 }
 function jdbg(m) {
@@ -9000,6 +9018,7 @@ var EndpointCache = class {
       this.entries.delete(event.instance_name);
       return;
     }
+    for (let [name, e] of this.entries) e.deviceId === deviceId && this.entries.delete(name);
     this.entries.set(event.instance_name, {
       deviceId,
       hosts: normalizeHosts(Array.isArray(event.hosts) ? event.hosts : []),
@@ -10166,7 +10185,7 @@ async function createPairingOffer(opts) {
     } catch {
     }
   }, finish = (next, err2) => {
-    if (status === "paired" || status === "ended" || status === "cancelled") return !1;
+    if (status !== "open" && status !== "pairing") return !1;
     status = next, destroySecret(), lifetimeTimer !== null && clearTimeout(lifetimeTimer), lifetimeTimer = null, stopListening();
     for (let s of waiting) drop(s);
     return waiting.clear(), next !== "paired" && (ceremony !== null && drop(ceremony), rejectOuter(err2 ?? new PairingCodeInvalidError(next))), ceremony = null, !0;
@@ -10217,7 +10236,7 @@ async function createPairingOffer(opts) {
         })
       ), await session.json.send({ kind: "PAIRING_OK" }), session.done(), finish("paired") && resolveOuter({ peerDeviceId: remote.device_id, safetyNumber: safetyNumber2 });
     } catch (err2) {
-      session.done(), ceremony = null, finish("ended", err2 instanceof Error ? err2 : new Error(String(err2)));
+      session.done(), ceremony = null, finish(err2 instanceof PairingRefusedError ? "refused" : "ended", err2 instanceof Error ? err2 : new Error(String(err2)));
     }
   }
   try {
@@ -10812,6 +10831,8 @@ var AttentionNotifier = class {
   }
   deps;
   known = null;
+  // Assumed closed until told otherwise: no startup line when nothing is open (raw-stdio clients read line 1 as a reply).
+  open = !1;
   lastSent = { conflicts: -1 / 0, syncErrors: -1 / 0 };
   /**
    * Startup: take the current counts as the baseline (no notification).
@@ -10851,11 +10872,14 @@ var AttentionNotifier = class {
     }
   }
   safeRead() {
+    let cur;
     try {
-      return this.deps.read();
+      cur = this.deps.read();
     } catch {
       return null;
     }
+    let open = cur.conflicts > 0 || cur.syncErrors > 0;
+    return open !== this.open && (this.open = open, this.deps.onOpenChange?.(open)), cur;
   }
 };
 
@@ -11314,19 +11338,17 @@ var RestoreState = class {
     this.name = "StartupFilesError";
   }
   file;
-}, sleepSync = (ms) => {
-  ms > 0 && Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-};
+}, startupWaitLeftMs = 2e4;
+function startupWait(ms) {
+  return ms > startupWaitLeftMs ? !1 : (startupWaitLeftMs -= ms, ms > 0 && Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), !0);
+}
 function retryStartupWrite(file, fn, tries = 10, waitMs = 500) {
   for (let i = 0; ; i++)
     try {
       return fn();
     } catch (e) {
       let code = e.code;
-      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries) {
-        sleepSync(waitMs);
-        continue;
-      }
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
       throw new StartupFilesError(file);
     }
 }
@@ -11446,9 +11468,6 @@ function writeIntent(paths, oldId, now = /* @__PURE__ */ new Date()) {
   }
   return { newId: next.deviceId };
 }
-var sleepSync2 = (ms) => {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-};
 function renameBounded(src, dst, tries = 10, waitMs = 500) {
   for (let i = 0; ; i++)
     try {
@@ -11456,10 +11475,7 @@ function renameBounded(src, dst, tries = 10, waitMs = 500) {
       return;
     } catch (e) {
       let code = e.code;
-      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries) {
-        sleepSync2(waitMs);
-        continue;
-      }
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
       throw new SwitchError(`could not move ${basename(src)}; close other programs that use Tide's folder`, "files");
     }
 }
@@ -11515,6 +11531,9 @@ function discoveryKickNoticeLine() {
 }
 function restoreWarningNoticeLine() {
   return JSON.stringify({ notice: "restore_warning" });
+}
+function attentionNoticeLine(open) {
+  return JSON.stringify({ notice: "attention", open });
 }
 function dataChangedNoticeLine(applied) {
   return JSON.stringify({ notice: "data_changed", source: "sync", applied });
@@ -11859,7 +11878,10 @@ var SyncManager = class {
     if (o.reason === void 0) return out;
     if (out.reason = o.reason, o.reason === "held")
       out.message = `Waiting on a change from ${this.deviceRef(o.held_origin ?? peerId)}`;
-    else if (o.reason === "runaway")
+    else if (o.reason === "not_accepted") {
+      let n2 = o.needed - o.received;
+      out.message = `${n2} change${n2 === 1 ? " was" : "s were"} not accepted. Paired devices shows whether a device is being held back.`;
+    } else if (o.reason === "runaway")
       out.message = `${this.labelOf(o.limited_origin ?? peerId)} produced far more changes than a person could (over ${LIMITS.haywireCount.toLocaleString("en-US")} within a day by its own clock), so this device stopped accepting changes from it. What it already sent is kept. To use that device again: on that device choose Start fresh, then pair it again; it comes back as a new device.`;
     else if (o.reason === "storage_limit")
       out.message = o.overall === !0 || o.limited_origin === void 0 ? `This device holds the most data it accepts from other devices (${plainBytes(LIMITS.globalBytes)}). New changes from other devices are not stored.` : `${this.labelOf(o.limited_origin)} has sent more data than this device accepts from one device (${plainBytes(LIMITS.originBytes)}). New changes from it are not stored; what is already stored stays. To use that device again: on that device choose Start fresh, then pair it again; it comes back as a new device.`;
@@ -12439,14 +12461,15 @@ async function dialCandidates(sync, deviceId, candidates) {
   if (sync.isPaused()) throw new Error(SYNC_PAUSED_TEXT);
   let attempts = [], attempt = { refusalCounted: !1, otherFailure: !1 }, reachedPeer = !1;
   for (let { host, port } of candidates) {
-    let timeoutMsg = `sync connect timed out waiting for peer ${host}:${port} (no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`, raw;
+    let timeoutMsg = `sync connect timed out waiting for peer ${host}:${port} (no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`, raw, abandon = new AbortController();
     try {
       raw = await withTimeout(
-        connectSync(sync.identity.privateKey, host, port),
+        connectSync(sync.identity.privateKey, host, port, abandon.signal),
         SYNC_CONNECT_TIMEOUT_MS,
         timeoutMsg
       );
     } catch (err2) {
+      abandon.abort();
       let timedOut = err2 instanceof Error && err2.message === timeoutMsg;
       attempts.push({
         host,
@@ -12833,6 +12856,8 @@ function main() {
 `);
   };
   let notifyAttention = process.env.TIDE_NOTIFY_ATTENTION !== "0", attention = new AttentionNotifier({
+    onOpenChange: (open) => process.stdout.write(attentionNoticeLine(open) + `
+`),
     read: () => ({
       conflicts: new ConflictsViewModel(core.db, core.selfDeviceId, core).totalUnresolved(),
       syncErrors: listQuarantineStats(core.db).active
@@ -12957,6 +12982,7 @@ export {
   SyncBusyError,
   SyncManager,
   SyncRefusedError,
+  attentionNoticeLine,
   dataChangedNoticeLine,
   dialCandidates,
   discoveryKickNoticeLine,

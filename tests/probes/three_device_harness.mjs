@@ -824,6 +824,7 @@ SCENARIOS.unpair_propagation = async (rec, portBase) => {
   // repaired by the next ordinary session, which re-sends the record).
   const toldAfterPush = await toldNow();
   rec.stages.push(`A shows C told after the urgent push: ${toldAfterPush}`);
+  if (!toldAfterPush) throw new Error("TD-044: C's ACK did not reach A on the urgent push");
   let toldAfterNext = toldAfterPush;
   if (!toldAfterPush) {
     rec.sync_sessions.push(await syncAttempt(c, a, false));

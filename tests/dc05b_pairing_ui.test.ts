@@ -115,6 +115,19 @@ describe("DC-05 B.10 P13 in the pairing UI", () => {
     expect(mockInvoke.mock.calls.filter((c) => (c[1] as Args | undefined)?.op === "pairing_offer_status").length).toBe(polls); // polling stopped
   });
 
+  test("TD-043: a refused offer clears the code and says why", async () => {
+    vi.useFakeTimers();
+    const mod = await import("../frontend/devices.ts");
+    mod.initDevices();
+    (byId.get("devices-dialog") as unknown as { open: boolean }).open = true;
+    route({ pairing_offer: { qr_text: "C" }, pairing_offer_status: { status: "refused" } });
+    byId.get("btn-pairing-show")!.dispatch("click");
+    await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("C"));
+    await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS);
+    expect(byId.get("pairing-code-out")!.value).toBe("");
+    expect(logLines()[0]).toBe(mod.REFUSED_OFFER_TEXT);
+  });
+
   test("polling runs only while the dialog is open", async () => {
     vi.useFakeTimers();
     const mod = await import("../frontend/devices.ts");

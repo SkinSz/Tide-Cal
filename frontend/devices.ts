@@ -164,6 +164,11 @@ export async function pollOffer(): Promise<void> {
     log(CODE_INVALID_TEXT);
     return;
   }
+  if (status === "refused") {
+    clearShownCode();
+    log(REFUSED_OFFER_TEXT);
+    return;
+  }
   if (status === "paired") {
     clearShownCode();
     await renderDeviceInfo();
@@ -318,6 +323,10 @@ async function peerLabel(deviceId: string): Promise<string> {
   }
   return `Device ${shortId(deviceId)}`;
 }
+
+/** TD-043: shown on the device whose code a removed device tried to use. */
+export const REFUSED_OFFER_TEXT =
+  "Pairing refused: the other device was unpaired earlier. Start it fresh, then create a new code here.";
 
 /** DC-27 §4.13 P10 wording (mirrors REVOKED_REPAIR_MESSAGE in the sidecar). */
 export const REVOKED_REPAIR_TEXT =

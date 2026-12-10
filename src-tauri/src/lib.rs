@@ -1793,6 +1793,31 @@ fn build_tray(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// TD-010 (DC-19 §3.3): a red dot on the tray icon while a conflict or sync error is open.
+fn set_tray_attention(app: &tauri::AppHandle, open: bool) {
+    let (Some(tray), Some(icon)) = (app.tray_by_id("tide-tray"), app.default_window_icon()) else {
+        return; // no tray on this desktop
+    };
+    let mut rgba = icon.rgba().to_vec();
+    if open {
+        draw_attention_dot(&mut rgba, icon.width(), icon.height());
+    }
+    let _ = tray.set_icon(Some(tauri::image::Image::new_owned(rgba, icon.width(), icon.height())));
+    let _ = tray.set_tooltip(Some(if open { "Tide: needs your attention" } else { "Tide" }));
+}
+
+/// A filled red circle in the lower right corner, about half the icon wide (readable at 16 px).
+fn draw_attention_dot(rgba: &mut [u8], width: u32, height: u32) {
+    let r = i64::from(width.min(height)) / 4;
+    let (cx, cy) = (i64::from(width) - 1 - r, i64::from(height) - 1 - r);
+    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i as i64 % i64::from(width), i as i64 / i64::from(width));
+        if (x - cx).pow(2) + (y - cy).pow(2) <= r * r {
+            px.copy_from_slice(&[220, 38, 38, 255]);
+        }
+    }
+}
+
 /// DC-20 §2: open (or focus) the dedicated options window. Created on demand
 /// (D7: no always-resident webview); at most one instance (§2.3); closing it
 /// never touches the app or sidecar.
@@ -2009,6 +2034,12 @@ pub fn run() {
                                 if let Some(svc) = notice_app.try_state::<mdns_service::BrowseService>() {
                                     svc.kick();
                                 }
+                            }
+                            // TD-010: posted, never waited for (a tray call from this reader thread would block it).
+                            Some("attention") => {
+                                let open = msg["open"].as_bool().unwrap_or(false);
+                                let tray_app = notice_app.clone();
+                                let _ = notice_app.run_on_main_thread(move || set_tray_attention(&tray_app, open));
                             }
                             other => log::debug!("sidecar notice ignored: {other:?}"),
                         }
@@ -2296,6 +2327,14 @@ pub fn run() {
 #[cfg(test)]
 mod profile_isolation_tests {
     use super::*;
+
+    #[test]
+    fn attention_dot_covers_the_lower_right_corner_only() {
+        let mut px = vec![0u8; 32 * 32 * 4];
+        draw_attention_dot(&mut px, 32, 32);
+        let at = |x: usize, y: usize| px[(y * 32 + x) * 4 + 3];
+        assert_eq!((at(23, 23), at(0, 0), at(31, 0), at(0, 31)), (255, 0, 0, 0));
+    }
 
     #[test]
     fn debug_build_resolves_dev_profile() {

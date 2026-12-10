@@ -77,6 +77,8 @@ export interface ScheduledFire {
   title: string;
   /** Wall-clock rendering of the event start (D6: title + time only). */
   event_start_label: string;
+  /** TD-112: how far away the start is when the reminder fires on time ("starts in 10 minutes"). */
+  lead_text: string;
   /** Epoch ms this reminder should fire. */
   fire_at_ms: number;
   /** True when this is a missed-while-not-running surface (D1). */
@@ -217,10 +219,19 @@ function makeFire(
     event_start_label: ev.all_day === 1
       ? ev.start_wall.replace("T", " ").slice(0, "YYYY-MM-DD".length)
       : ev.start_wall.replace("T", " "),
+    lead_text: ev.all_day === 1 ? "is tomorrow" : leadText(rem.minutes_before),
     fire_at_ms: fireAtMs,
     missed,
     event_end_ms: eventEndMs,
   };
+}
+
+/** TD-112: "starts in 1 hour 30 minutes". An on-time reminder is at most 30 s late (B.3), so its own lead time is right. */
+function leadText(minutes: number): string {
+  const parts = ([["day", Math.floor(minutes / 1440)], ["hour", Math.floor((minutes % 1440) / 60)], ["minute", minutes % 60]] as const)
+    .filter(([, n]) => n > 0)
+    .map(([unit, n]) => `${n} ${unit}${n === 1 ? "" : "s"}`);
+  return parts.length === 0 ? "starts now" : `starts in ${parts.join(" ")}`;
 }
 
 /** Naive local wall-clock string → epoch ms (Spec §7 wall-clock semantics). */
@@ -268,7 +279,7 @@ export function renderNotification(f: ScheduledFire): {
         body: `Was due ${f.event_start_label}`,
       }
     : {
-        summary: f.title,
+        summary: `${f.title} ${f.lead_text}`,
         body: `Starts ${f.event_start_label}`,
       };
 }

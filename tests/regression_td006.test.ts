@@ -383,6 +383,35 @@ describe("TD-006 Tier 2 — hard block (>5,000 per 10-min window, ratio-independ
 // ---------------------------------------------------------------------------
 
 describe("TD-006 engine integration", () => {
+  test("TD-119: served changes dropped on arrival are reported as not accepted, never as waiting on a change", async () => {
+    const tracker = new PeerMisbehaviorTracker(FAST_CFG, Date.now);
+    const records = Array.from({ length: 20 }, (_, i) => invalidRecord(i + 1));
+    await pullSession(db, tracker, 20, records); // 1..3 set aside, the rest dropped, the device blocked
+    const inbox: SyncMessage[] = [
+      { v: 1, type: "HELLO", device_clock: { [BAD]: 20 } as VectorClock, servable_upto: { [BAD]: 20 } as VectorClock },
+      { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: records.slice(3) },
+      { v: 1, type: "CHANGES_END", request_id: 1, ranges: [{ device_id: BAD, lo: 4, hi: 20, count: 17, served_upto: 20 }] },
+      { v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true },
+    ];
+    const stats = await runScripted(makeEngine(db, tracker), { async send() {}, receive: () => poll(inbox) });
+    expect(stats.outcome).toEqual({ state: "incomplete", needed: 17, received: 0, reason: "not_accepted" });
+  });
+
+  test("TD-119 m1: a served range that never arrived, with nothing dropped here, is not reported as not accepted", async () => {
+    const tracker = new PeerMisbehaviorTracker(FAST_CFG, Date.now);
+    const inbox: SyncMessage[] = [
+      { v: 1, type: "HELLO", device_clock: { [BAD]: 5 } as VectorClock, servable_upto: { [BAD]: 5 } as VectorClock },
+      // the peer says it served BAD 1..5 but the records in the batch belong to another device
+      { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: [1, 2, 3, 4, 5].map((i) => makeRecord(i, "d-" + "ab".repeat(32))) },
+      { v: 1, type: "CHANGES_END", request_id: 1, ranges: [{ device_id: BAD, lo: 1, hi: 5, count: 5, served_upto: 5 }] },
+      { v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true },
+    ];
+    const stats = await runScripted(makeEngine(db, tracker), { async send() {}, receive: () => poll(inbox) });
+    expect(stats.receivedDroppedIntake).toBe(0);
+    expect(stats.outcome?.state).toBe("incomplete");
+    expect(stats.outcome?.reason).not.toBe("not_accepted");
+  });
+
   test("throttle intake-drop semantics: no quarantine rows/skips, one aggregated counter, requests still answered", async () => {
     const tracker = new PeerMisbehaviorTracker(FAST_CFG, Date.now);
     // 20 invalid records: L2 trips at the 3rd breach evaluation; the rest

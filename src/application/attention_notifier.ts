@@ -30,6 +30,8 @@ export interface AttentionDeps {
   deliver: (summary: string, body: string) => void;
   now: () => number;
   enabled: () => boolean;
+  /** TD-010: whether anything is open; called at start and on each change, also while notifications are switched off. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 export const MIN_GAP_MS = 15 * 60_000;
@@ -56,6 +58,8 @@ export function attentionMessage(kind: Kind, count: number): { summary: string; 
 
 export class AttentionNotifier {
   private known: AttentionCounts | null = null;
+  // Assumed closed until told otherwise: no startup line when nothing is open (raw-stdio clients read line 1 as a reply).
+  private open = false;
   private lastSent: Record<Kind, number> = { conflicts: -Infinity, syncErrors: -Infinity };
 
   constructor(private readonly deps: AttentionDeps) {}
@@ -102,10 +106,17 @@ export class AttentionNotifier {
   }
 
   private safeRead(): AttentionCounts | null {
+    let cur: AttentionCounts;
     try {
-      return this.deps.read();
+      cur = this.deps.read();
     } catch {
       return null;
     }
+    const open = cur.conflicts > 0 || cur.syncErrors > 0;
+    if (open !== this.open) {
+      this.open = open;
+      this.deps.onOpenChange?.(open);
+    }
+    return cur;
   }
 }

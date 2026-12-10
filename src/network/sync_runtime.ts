@@ -36,7 +36,7 @@ export const SYNC_DEFAULT_PORT = 47471;
  * announces more closes the connection at the header, before anything of it is buffered.
  */
 const MAX_FRAME = 65_535;
-/** DC-05 B.17: bounds on the sockets of one listener. Counts, never timers. */
+/** DC-05 B.17: bounds on the sockets of one listener. */
 export const MAX_UNAUTHENTICATED = 16;
 export const MAX_FINISHED_WAITING = 32;
 export const MAX_LISTENER_CONNECTIONS = MAX_UNAUTHENTICATED + 16 + MAX_FINISHED_WAITING;
@@ -370,6 +370,18 @@ export interface InboundSession {
   dialEndpoint?: { host: string; port: number };
 }
 
+function evictOldest(set: Set<Socket>, max: number, reset: boolean): void {
+  while (set.size > max) {
+    const oldest = set.values().next().value as Socket;
+    set.delete(oldest);
+    if (reset) oldest.resetAndDestroy();
+    else oldest.destroy();
+  }
+}
+
+/** TD-108: connections this device dialed, finished, and waiting for the peer to close. Same bound as on a listener. */
+const dialedFinished = new Set<Socket>();
+
 /**
  * Listen for inbound Noise_XX RESPONDER sessions on `port`.
  * `onSession` is invoked per authenticated connection with a RAW cipher
@@ -381,7 +393,7 @@ export function serveSync(
   onSession: (s: InboundSession) => void,
 ): Promise<{ actualPort: number; close(): void }> {
   // DC-05 B.17: every accepted socket is in ONE counted state. UNAUTHENTICATED (handshake not finished): at most 16, a
-  // 17th destroys the OLDEST (no timer: without TD-060's timeout 16 idle strangers would lock legitimate peers out).
+  // 17th destroys the OLDEST (so 16 idle strangers cannot lock legitimate peers out), and each has a deadline (TD-060).
   // ACTIVE: bounded by the session cap of the sync manager. FINISHED-AND-WAITING (our drain completed and our FIN left):
   // at most 32, a 33rd destroys the oldest, and only after its drain, so no message of ours is cut.
   const unauthenticated = new Set<Socket>();
@@ -389,14 +401,6 @@ export function serveSync(
   // `reset`: an unauthenticated stranger has been sent nothing, so a reset loses nothing and the peer sees the end at
   // once even when it keeps its own half open. A finished-and-waiting socket already sent its FIN and its last data:
   // it is closed plainly so that nothing in flight to the peer is discarded.
-  const evictOldest = (set: Set<Socket>, max: number, reset: boolean): void => {
-    while (set.size > max) {
-      const oldest = set.values().next().value as Socket;
-      set.delete(oldest);
-      if (reset) oldest.resetAndDestroy();
-      else oldest.destroy();
-    }
-  };
   const server: Server = createServer((sock) => {
     unauthenticated.add(sock);
     evictOldest(unauthenticated, MAX_UNAUTHENTICATED, true);
@@ -404,6 +408,9 @@ export function serveSync(
       unauthenticated.delete(sock);
       finishedWaiting.delete(sock);
     });
+    // TD-060: the dialing side gives up after the same time, so no honest connection is cut.
+    const deadline = setTimeout(() => sock.destroy(), SYNC_IDLE_TIMEOUT_MS);
+    sock.once("close", () => clearTimeout(deadline));
     void (async () => {
       try {
         const inner = socketFraming(sock, HANDSHAKE_FRAMES_RESPONDER);
@@ -412,6 +419,7 @@ export function serveSync(
           inner,
           identitySeed,
         );
+        clearTimeout(deadline);
         unauthenticated.delete(sock); // authenticated: now an ACTIVE session
         onSession({
           raw,
@@ -470,10 +478,14 @@ export async function connectSync(
   identitySeed: Uint8Array,
   host: string,
   port: number,
+  /** TD-116: aborting closes the socket of an attempt whose caller no longer waits. */
+  signal?: AbortSignal,
 ): Promise<InboundSession> {
+  signal?.throwIfAborted(); // an attempt given up before it started opens no socket
   const sock = await new Promise<Socket>((resolve, reject) => {
     const s = connect({ host, port }, () => resolve(s));
     s.once("error", reject);
+    signal?.addEventListener("abort", () => s.destroy(new Error("connection attempt given up")), { once: true });
   });
   const inner = socketFraming(sock, HANDSHAKE_FRAMES_INITIATOR);
   let raw: RawSessionHandle;
@@ -485,6 +497,7 @@ export async function connectSync(
         `[tide] could not sync with ${host}:${port}: the other device runs an incompatible version of Tide`,
       );
     }
+    sock.destroy();
     throw err;
   }
   return {
@@ -501,7 +514,12 @@ export async function connectSync(
       raw,
     ),
     json: makeJsonChannel(raw),
-    ...closers(sock, raw, inner.stopIntake),
+    ...closers(sock, raw, inner.stopIntake, () => {
+      if (sock.destroyed) return;
+      dialedFinished.add(sock);
+      sock.once("close", () => dialedFinished.delete(sock));
+      evictOldest(dialedFinished, MAX_FINISHED_WAITING, false);
+    }),
   };
 }
 

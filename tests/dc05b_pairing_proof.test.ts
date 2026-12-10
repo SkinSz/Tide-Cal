@@ -626,6 +626,19 @@ describe("TR-B7 ceremony payload validation", () => {
     expect((await drainFrames(c, 2000)).frames).toBe(0); // no PAIRING_OK
   });
 
+  test("TD-043: a removed device that uses the code ends the offer as refused", { timeout: 30_000 }, async () => {
+    const W = generateIdentity();
+    const store = recorder([W.deviceId]);
+    const h = await offer({ store });
+    const c = await connector(h.code, W.privateKey);
+    await c.json.send(pairingProofFrame(secretOf(h.code), c.raw.handshakeHash()));
+    await drainOne(c, 3000);
+    await c.json.send(ceremonyPayloadOf(W));
+    await h.settled;
+    expect(h.o.status()).toBe("refused");
+    expect(store.stored).toEqual([]);
+  });
+
   test("TR-B7 / B.5 an offer cancelled while the ceremony runs stores nothing", { timeout: 30_000 }, async () => {
     let offerRef: PairingOffer | null = null;
     const store = recorder();

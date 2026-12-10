@@ -1041,7 +1041,9 @@ A.1  SCOPE. Only the pairing ceremony (DC-05 §5) changes. Sync
      sessions keep §4.8 and DC-16 D4 unchanged: a refused sync
      session is still closed after the handshake with no message.
 A.2  WIRE. When the device performing the ceremony finds the remote
-     device_id revoked (P10), before any check or trust write, it
+     device_id revoked (P10), after the DC-05 proof and the strict
+     decode of the ceremony payload and before the binding checks and
+     any trust write (DC-05 Appendix B, P10), it
      sends {"kind":"PAIRING_REFUSED","code":"revoked"} on the pairing
      channel and ends the ceremony. The message carries a fixed code
      only: no text, no reason, no device ids.

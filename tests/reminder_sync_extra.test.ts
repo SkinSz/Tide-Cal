@@ -69,7 +69,7 @@ describe("firing: notification and keys", () => {
     d.core.updateOccurrence(d.core.listSeries()[0]!.seriesId, "20270125T090000", { start_wall: "2027-01-26T10:30", title: "Moved" });
     const f = buildTickSchedule(d.db, NOW, 1).find((x) => x.fire_at_ms === L(2027, 1, 26, 10, 15))!;
     expect(f).toBeDefined();
-    expect(renderNotification(f)).toEqual({ summary: "Moved", body: "Starts 2027-01-26 10:30" });
+    expect(renderNotification(f)).toEqual({ summary: "Moved starts in 15 minutes", body: "Starts 2027-01-26 10:30" });
   });
 });
 

@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { generateIdentity, identityFromPrivateKey } from "../security/identity.ts";
-import { MARKER_FILE, SENT_MARK_FILE, fsyncDir, writeFileAtomic } from "./restore_state.ts";
+import { MARKER_FILE, SENT_MARK_FILE, fsyncDir, startupWait, writeFileAtomic } from "./restore_state.ts";
 
 export const INTENT_FILE = "fresh_start.intent";
 export const KEY_FILE_NAME = "device_identity.key";
@@ -122,10 +122,6 @@ export function writeIntent(paths: SwitchPaths, oldId: string, now = new Date())
   return { newId: next.deviceId };
 }
 
-const sleepSync = (ms: number): void => {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-};
-
 /** Rename with bounded retries on EBUSY/EPERM: Windows Defender or another reader can hold the file (M8). */
 function renameBounded(src: string, dst: string, tries = 10, waitMs = 500): void {
   for (let i = 0; ; i++) {
@@ -134,10 +130,7 @@ function renameBounded(src: string, dst: string, tries = 10, waitMs = 500): void
       return;
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
-      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries) {
-        sleepSync(waitMs);
-        continue;
-      }
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
       throw new SwitchError(`could not move ${basename(src)}; close other programs that use Tide's folder`, "files");
     }
   }

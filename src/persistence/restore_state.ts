@@ -197,9 +197,19 @@ export class StartupFilesError extends Error {
   }
 }
 
-const sleepSync = (ms: number): void => {
+/**
+ * TD-133: ONE waiting budget for all locked files of a start, below the supervisor's 30 s freeze limit. Without it several
+ * held files add up, the supervisor stops the service as frozen, and the user never sees the text about locked files.
+ */
+let startupWaitLeftMs = 20_000;
+
+/** Wait before the next try; false when this start has waited long enough in total. */
+export function startupWait(ms: number): boolean {
+  if (ms > startupWaitLeftMs) return false;
+  startupWaitLeftMs -= ms;
   if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-};
+  return true;
+}
 
 /**
  * Run a start-up file write with bounded retries on EPERM/EBUSY (Windows Defender or an indexer can hold a file
@@ -212,10 +222,7 @@ export function retryStartupWrite<T>(file: string, fn: () => T, tries = 10, wait
       return fn();
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
-      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries) {
-        sleepSync(waitMs);
-        continue;
-      }
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
       throw new StartupFilesError(file);
     }
   }

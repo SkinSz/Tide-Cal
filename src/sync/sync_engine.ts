@@ -429,6 +429,8 @@ export interface SessionStats {
    * here (they cost nothing and are visible via the hard_blocks row).
    */
   receivedDroppedIntake: number;
+  /** Records dropped on arrival because their producer is hard-blocked (counts only; decides the "not_accepted" reason). */
+  receivedDroppedBlocked?: number;
   /**
    * DC-26 v2 (owner 2026-11-14, review MINOR-3): local rows a received
    * FULL_STATE snapshot deleted (absence rule + inherited tombstones).
@@ -488,7 +490,7 @@ export interface PullOutcome {
   needed: number;
   /** Of those, applied or resolved at the end. */
   received: number;
-  reason?: "interrupted" | "held" | "not_servable" | "storage_limit" | "runaway";
+  reason?: "interrupted" | "held" | "not_accepted" | "not_servable" | "storage_limit" | "runaway";
   /** reason held: the origin device whose change never arrived. */
   held_origin?: string;
   /** reason storage_limit / runaway: the refused origin (absent for the global ceiling). */
@@ -866,6 +868,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // transport on a phantom ACK). Same root as TD-019 F3; fixed here.
     stashed.length = 0;
     peerAckSeen = false;
+    revocationAckDue = false;
     // DC-09 Appendix A.2: a declined snapshot stream stays declined.
     snapshotStreamDeclined = false;
     // Pkg5b: truthful self-frontier seeding BEFORE the pull loop (see doc).
@@ -1006,6 +1009,9 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         reason: limited.reason,
         ...(limited.overall ? { overall: true } : { limited_origin: limited.origin }),
       };
+    } else if (missingAtEnd > 0 && sessionHeld.size === 0 && stats.receivedDroppedIntake + (stats.receivedDroppedBlocked ?? 0) > 0) {
+      // TD-119: served, nothing waits for a prerequisite, and this side dropped changes on arrival (DC-16 throttle).
+      stats.outcome = { state: "incomplete", needed: neededTotal, received, reason: "not_accepted" };
     } else if (missingAtEnd > 0) {
       const heldRecord = sessionHeld.values().next().value as ChangeRecord | undefined;
       stats.outcome = {
@@ -1225,7 +1231,11 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     stats: SessionStats,
   ): Promise<void> {
     for (let poll = 0; poll < DRAIN_POST_ACK_POLLS; poll++) {
-      const msg = await receiveWithTimeout(() => nextMessage(transport), 5);
+      // TD-044: while our revocation records are unanswered, wait for the answer (or the peer's close) with the idle
+      // bound. The peer read the records before our CHANGES_ACK, so it answers or closes without waiting for us.
+      const msg = revocationAckDue
+        ? await receiveIdleBounded(() => nextMessage(transport), "serve/barrier")
+        : await receiveWithTimeout(() => nextMessage(transport), 5);
       if (msg === null) return; // EOF: nothing further can arrive
       if (msg.type === "CHANGES_REQUEST") {
         // Pkg7 review (finding 5): stats.sent per message, like serveRequests.
@@ -1256,6 +1266,8 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
 
   /** The peer's CHANGES_ACK (joint session terminator) was seen this session. */
   let peerAckSeen = false;
+  /** TD-044: REVOCATION_RECORDS sent this session and not answered yet. */
+  let revocationAckDue = false;
   const stashed: SyncMessage[] = [];
   /**
    * DC-09 Appendix A.2: the current snapshot stream was declined (or
@@ -1565,6 +1577,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         signature_hex: sigToHex(s.signature),
       })),
     });
+    revocationAckDue = true;
     stats.sent++;
   }
 
@@ -1611,6 +1624,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   function handleRevocationsAck(
     msg: Extract<SyncMessage, { type: "REVOCATIONS_ACK" }>,
   ): void {
+    revocationAckDue = false;
     const ch = revocations();
     if (ch === undefined) return;
     ch.recordAck(deps.peerDeviceId ?? "unknown", msg.accepted);
@@ -2014,7 +2028,10 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       // cost; nothing is quarantined, skipped, or listed while blocked.
       // Requests FROM the peer are still answered (serveRequests is
       // untouched; this gate is receive-of-data only).
-      if (isHardBlocked(producer)) continue;
+      if (isHardBlocked(producer)) {
+        stats.receivedDroppedBlocked = (stats.receivedDroppedBlocked ?? 0) + 1;
+        continue;
+      }
 
       // --- DC-05 §7.3 as amended (Appendix A.2, DC-27 P12): a change of a
       // known-revoked producer above the highest held cutoff is dropped on

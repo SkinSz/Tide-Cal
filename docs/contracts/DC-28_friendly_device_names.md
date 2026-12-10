@@ -166,8 +166,9 @@ never lets anyone choose a name. This contract defines:
        scanner side: take the name from the ENCRYPTED payload,
            not from the pasted code (fixes S2)
 
-     decodePairingPayload keeps accepting "name" (older builds still
-     send it); the stored value comes only from the encrypted path.
+     A v2 pairing code carries no "name"; a code that does is refused
+     (DC-05 Appendix B, P2). The display name travels only inside the
+     encrypted payload; the stored value comes only from that path.
 
 4.6  UPDATES AFTER PAIRING (PROPOSAL P6)
 

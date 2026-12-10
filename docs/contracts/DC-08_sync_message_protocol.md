@@ -695,6 +695,10 @@ A.2  CHANGES_ACK — AMENDED SEMANTICS (supersedes §3.4 rule 3)
      changed). This prevents sibling-ack stranding (TRP-1/TRP-4b
      regression class). The drain's poll count is a tunable
      implementation constant (same class as §9 batching constants).
+     The drain also keeps waiting, bounded by the 15 s idle limit,
+     while a revocation answer (REVOCATIONS_ACK) is still due from
+     the peer, so a revocation sent just before the terminator is
+     not stranded.
 
   4. BARRIER-MODE APPLICATIONS ARE ACKED. Records the barrier
      serves to the PEER (batches the peer applies during the
@@ -1379,6 +1383,10 @@ D.4  OUTCOME OF A PULL (per direction, decided by the receiver)
      O3  INCOMPLETE (not servable): CHANGES_END shows the peer cannot
          send numbers it announced (M3). reason "not_servable", with the
          count. A defect signal (TD-072 family), never a silent success.
+     O3a INCOMPLETE (not accepted), added 2026-12-08 (TD-119): reason
+         "not_accepted". The peer served the numbers, nothing is held for
+         a prerequisite, and this side dropped them on arrival (DC-16
+         throttle or block). Shown with its message, like held.
      O3b INCOMPLETE (storage limit), AMENDED 2026-11-29 (batch B):
          reason "storage_limit". An origin (or, while the global mark is
          set, every foreign origin) is excluded from the pull because its

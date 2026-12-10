@@ -1228,9 +1228,14 @@ B.17 CONNECTION BOUNDS (AMENDMENT 2026-11-29, batch B, owner
      as a refusal, B.1b), and finished-and-waiting (at most 32; a 33rd
      closes the oldest, only after its last message was sent; a peer
      still writing then reports that session as failed). The listener
-     holds at most 64 connections. These are counts, not timeouts; the
-     handshake-stall timeout stays TD-060. The pairing offer listener
-     shares the same states. Outbound sessions are not counted. A paused
+     holds at most 64 connections. An
+     unauthenticated connection is also closed when its handshake has not
+     finished within the idle limit of 15 seconds (TD-060, amendment
+     2026-12-08; the dialing side gives up after the same time). The pairing offer listener
+     shares the same states. Outbound
+     connections that are finished and waiting for the other side to close
+     have their own limit of 32 (TD-108, amendment 2026-12-08); outbound
+     sessions are otherwise not counted. A paused
      device (DC-09 / A2 "HELLO then close") and an unpaired host hold no
      active slot.
 
