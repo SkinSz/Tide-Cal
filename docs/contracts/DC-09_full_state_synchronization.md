@@ -18,6 +18,9 @@ debounce 10s (was 5), sweep interval 10 min (was 15). Rationale: keep data
 fresher without meaningful network cost; see DC-13 §3.5 for the updated
 normative values and bounds.
 
+AMENDED (DC-27 v4, project owner 2026-12-10): Appendix A.2 and A.3 are WITHDRAWN,
+because no revocation cutoff exists any more. Snapshots stay off (TD-052) and
+the open snapshot design is tracked there.
 AMENDED by project owner (2026-11-14, via DC-27 Appendix B). See
 Appendix A (receiver rule for producers with a revocation cutoff);
 supersedes §5.1, §5.4 and TR-8 for those producers.
@@ -594,6 +597,8 @@ TR-12 IDEMPOTENT RETRY: re-running the entire offer/accept/apply after a
 ==================================================
 APPENDIX A — AMENDMENT: SNAPSHOTS AND THE REVOCATION CUTOFF
 ==================================================
+WITHDRAWN (DC-27 v4, 2026-12-10): no cutoff is held, so A.2 and A.3 never apply.
+The text below is history.
 Status: APPROVED by project owner (2026-11-14), via DC-27 Appendix B
 option a). Rationale and evidence: DC-27 Appendix B (TD-041). Wire
 field: DC-08 Appendix B. "C" is the highest cutoff held for producer

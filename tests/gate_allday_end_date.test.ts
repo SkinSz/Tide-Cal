@@ -11,6 +11,7 @@
 // T1: the write seam (create/update -> derived columns -> export).
 // T2: the v8 data-repair migration over a simulated pre-fix DB.
 
+import { SCHEMA_VERSION } from "../src/persistence/schema.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -152,7 +153,7 @@ describe("T2: v8 data-repair migration fixes pre-fix all-day rows", () => {
     const row = reopened.db.prepare(
       "SELECT end_date, version FROM events, schema_version LIMIT 1",
     ).get() as { end_date: string; version: number };
-    expect(row.version).toBe(15); // v13 = reminder time + first-seen note (v10 = DC-28)
+    expect(row.version).toBe(SCHEMA_VERSION); // v13 = reminder time + first-seen note (v10 = DC-28)
     expect(row.end_date).toBe("2026-10-01");
     reopened.db.close();
     void endMs;

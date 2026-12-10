@@ -17,6 +17,13 @@ AMENDED by project owner (2026-11-29, design B sync robustness). See §4.4
         as the recovery of a broken device).
 PROPOSED (not approved): Appendix B.7 (TD-045, TD-052); §4.4 is
         unchanged until it is decided.
+AMENDED v4 by project owner (2026-12-10). See Appendix C: unpairing cuts
+        ONLY the direct link between the two devices. Nothing is signed,
+        propagated, acknowledged or clamped. Where §4.3-§4.7, §4.9, §4.11,
+        §4.14, §4.17, P3, P5, P8, P12, TR-8, TR-10 to TR-12, Appendix A.2 and
+        Appendix B conflict with Appendix C, Appendix C governs, and the
+        text it replaces is kept only as history. Appendix B.7 is closed
+        (superseded). DC-10 is SUPERSEDED by this version.
 Depends on: Architecture Spec v0.3 §17, §18, §19, §25; DC-05 §2.2, §3.3,
             §7.1-§7.3; DC-06 §2.6; DC-07 T5/T6; DC-08 §2.2, §3.7, TR-7;
             DC-10 §2.1-§2.5, §3, E1-E3; DC-13 (Sync now fan-out);
@@ -192,6 +199,7 @@ conflicts_ui.ts); code is cited by function name, not line number.
      fresh start).
 
 4.3  LOCAL UNPAIR TRANSACTION (DC-05 §7.1, DC-07 T5)
+     AMENDED v4 (2026-12-10): see Appendix C; it replaces the rules below where they conflict.
 
      unpair_device(device_id, confirm):
        require confirm == true                else ERR_CONFIRM
@@ -229,6 +237,7 @@ conflicts_ui.ts); code is cited by function name, not line number.
        (DC-10 TRP-3: invalid records are never stored).
 
 4.4  WHAT IS KEPT, WHAT IS REMOVED (PROPOSAL P3)
+     AMENDED v4 (2026-12-10): see Appendix C; it replaces the rules below where they conflict.
 
      KEPT on this device:
        - all calendar data, including events, series, reminders and
@@ -302,6 +311,7 @@ conflicts_ui.ts); code is cited by function name, not line number.
      not happen (S4).
 
 4.6  PROPAGATION (DC-10 §2.2, §2.3, §2.5, §3)
+     AMENDED v4 (2026-12-10): see Appendix C; it replaces the rules below where they conflict.
 
      - dbRevocationChannel implements RevocationChannel over
        revocation_records (record store) and the ACK store (P5):
@@ -324,6 +334,7 @@ conflicts_ui.ts); code is cited by function name, not line number.
      - Relays forward on their normal schedule only (DC-10 §2.2).
 
 4.7  OFFLINE PEERS (DC-10 E2)
+     AMENDED v4 (2026-12-10): see Appendix C; it replaces the rules below where they conflict.
 
      A peer that is offline at unpair time is told in its first
      session with ANY device that holds the record. Until then it may
@@ -384,6 +395,7 @@ conflicts_ui.ts); code is cited by function name, not line number.
      to the shell is DC-25 territory, not this contract.
 
 4.11 FAILURE VISIBILITY (PROPOSAL P8)
+     AMENDED v4 (2026-12-10): see Appendix C; it replaces the rules below where they conflict.
 
      - The local step either fully succeeds or changes nothing (§4.3);
        a failure shows inline in the row: "Unpair failed: <reason>.
@@ -459,6 +471,7 @@ conflicts_ui.ts); code is cited by function name, not line number.
        §25 backup/restore mechanics, no contract). OUT OF SCOPE.
 
 4.14 HISTORY AUTHORED BY THE REMOVED DEVICE (PROPOSAL P12;
+     AMENDED v4 (2026-12-10): see Appendix C; it replaces the rules below where they conflict.
      interpretation of DC-05 §7.3 - OPEN O7)
 
      DC-05 §7.3 says: "Change records whose producing device_id is
@@ -702,6 +715,7 @@ conflicts_ui.ts); code is cited by function name, not line number.
         (§4.17) or by hand, which is not required.
 
 4.17 RETIRED IDENTITY AND COMBINING RULE FOR CUTOFFS
+     AMENDED v4 (2026-12-10): see Appendix C; it replaces the rules below where they conflict.
      (Amendment 2026-11-27, owner-approved design A2)
 
      a) When a device pairs whose announced name (DC-28) equals the
@@ -1249,3 +1263,86 @@ B.7  ABOVE-CUTOFF STATE ON A PEER THAT APPLIED IT (TD-045)
      Evidence: tests/dc27_unpair.test.ts, "TD-045 (i)" (direct apply
      and session engine) and the four "TD-045 (ii)" tests.
      See also TD-052.
+
+==================================================================
+APPENDIX C — UNPAIR CUTS ONLY THE DIRECT LINK (v4, owner 2026-12-10)
+==================================================================
+
+Owner decision (2026-12-10, confirming 2026-11-27): unpairing on device L
+removes device W from L only. A third device M that is still paired with
+W keeps syncing with W, and W's changes still reach L through M. To remove
+a device completely the user unpairs it on every one of their devices.
+
+C.1  MEANING. An unpair is a local fact on the unpairing device: "this
+     device opens no sync session with W, in either direction, and does
+     not pair W again under the same id." It is stored as
+     peers.status = 'revoked' and peers.revoked_at (epoch ms, from the
+     device's one HLC clock). Nothing else changes on any other device.
+
+C.2  WHAT IS REMOVED (replaces §4.3 signing, §4.4 cutoff, §4.6, §4.7,
+     §4.14, §4.17 c, P5, P12, TR-8, TR-10 to TR-12, Appendix A.2/B):
+       - no revocation record is signed, stored, sent or verified;
+       - no acknowledgement (REVOCATIONS_ACK) and no ACK store;
+       - no urgent push after an unpair;
+       - no history cutoff: every change of W is accepted from any route,
+         at any sequence number, including changes W made before the
+         unpair that this device had not yet received; changes held for a
+         missing prerequisite stay and may drain;
+       - no snapshot refusal or clamp (snapshots stay off, TD-052);
+       - the retired-identity distinction: a removal answered Yes to the
+         same-device question is an ordinary local unpair of the old id.
+     The tables revocation_records and revocation_acks are dropped.
+
+C.3  WHAT STAYS. The unpair transaction (one transaction: status flip,
+     revoked_at, endpoint forgotten; ERR_CONFIRM and ERR_NOT_PAIRED
+     remain; idempotent); the gate on every session path (DENY_REVOKED,
+     §4.5); a session with W that is running when the user unpairs ends
+     at its next message boundary with the reason "removed"; refusal to
+     pair a revoked id again (P10); calendar data, history, conflicts and
+     quarantine are kept (P3); the misbehavior block, the invalid-change
+     tally and the Tier-1 throttle of W are NOT cleared by an unpair,
+     because W's changes still arrive through other devices (DC-16 §2.4
+     as amended); the Removed devices list (label and date; the date is
+     left out when unknown); the same-device question (asked only while
+     both entries are still trusted here).
+
+C.4  WHAT W SEES. Unchanged from §4.8 and TD-058: W is not told; after
+     repeated refusals W shows the owner-approved line, and a re-pair
+     attempt shows the owner-approved refusal text.
+
+C.5  PREREQUISITE RULE. The permanent rule of owner log 2026-11-19 item 1
+     now holds without exception: a removed device's sequence numbers are
+     full prerequisites; they are no longer lowered to a cutoff.
+
+C.6  MIGRATION (schema 15 to 16, one transaction, idempotent). Adds
+     peers.revoked_at. For each peer row: a valid record signed by this
+     device keeps or makes the peer revoked, revoked_at = the earliest such
+     record time; a revoked peer with at least one valid record and none
+     signed by this device becomes trusted again (only another device
+     flipped it; the user never unpaired it here); a revoked peer with no
+     record stays revoked with revoked_at = 0; a trusted peer named only by
+     other devices' records stays trusted. Only records in state 'valid'
+     count. Then both record tables are dropped. A database stamped 16 is
+     repaired the same way on open.
+
+C.7  USER TEXTS (owner-approved 2026-12-10): Unpair panel: "X will stop
+     syncing with this device." / "Appointments already received from X
+     stay here." / "Your other devices that are still paired with X keep
+     syncing with it, and X's changes can still reach this device through
+     them. To remove X completely, unpair it on every one of your
+     devices." / "You cannot undo this. To pair X with this device again,
+     X must start fresh first." Hint when X refused this device: "X may
+     already have unpaired this device." Removed devices note: "Removed on
+     this device only. Devices that are still paired with them keep
+     syncing with them."
+
+C.8  CONSEQUENCES RECORDED. (a) A thief device that is still trusted by
+     any of the user's devices keeps syncing with that device until it is
+     unpaired there too (owner-accepted; the panel says so). (b) A change
+     of W that another device received before that device's own unpair
+     still reaches L afterwards. (c) A Tier-2 block on a removed device
+     cannot be lifted from the interface (Unblock exists only on a paired
+     row); Start fresh gives the device a new id. (d) Old builds are
+     treated as preview releases (owner 2026-12-10): no handling of
+     revocation messages from them; to be reconsidered after v0.2.
+     (e) Appendix B.7 and TD-045 are closed as superseded.

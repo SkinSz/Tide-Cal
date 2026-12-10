@@ -4,9 +4,8 @@
 // name: the backend holds its own name in memory only (DC-28 P9), so the test pushes `set_device_name` at every start,
 // BEFORE pairing, exactly as the shell does. Pairing announces that saved name (DC-28 P3).
 //
-// Not observable at this level (said, not invented): test 13b (the retired unpair performs no `readCutoff` retry while
-// `applied_upto` moves) and the pure combining-rule matrix of test 14 (finite+finite, order of arrival) have no
-// surface in a real process; they belong to the in-process unit tests (tests/a2_retired_cutoffs.test.ts).
+// Batch C (owner 2026-12-10): a retired removal is an ordinary local unpair of the old id; no record, no cutoff,
+// no clamp. Test 13b and the cutoff combining rule are gone with the cutoff (design C r2 section 5, R5).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { buildSidecar, removeBuild, pairDevices, type RealSidecar } from "./real_sidecar.ts";
 import {
@@ -29,8 +28,7 @@ interface Question { old_device_id: string; new_device_id: string; name: string 
 const questions = async (d: RealSidecar): Promise<Question[]> => (await d.rpc("list_same_device_questions", {})).questions;
 const errOf = async (p: Promise<unknown>): Promise<string> => { try { await p; return ""; } catch (e) { return e instanceof Error ? e.message : String(e); } };
 const peerStatus = (d: RealSidecar, id: string): string | undefined => q<{ status: string }>(d, "SELECT status FROM peers WHERE device_id = ?", id)[0]?.status;
-const cutoffs = (d: RealSidecar, id: string): Array<number | null> =>
-  q<{ c: number | null }>(d, "SELECT revoked_after_seq AS c FROM revocation_records WHERE revoked_device_id = ? AND verification_state = 'valid' ORDER BY revoked_after_seq", id).map((r) => r.c);
+const noRecordTables = (d: RealSidecar): boolean => q(d, "SELECT name FROM sqlite_master WHERE name IN ('revocation_records', 'revocation_acks')").length === 0;
 
 /** The shell restarts the process; it then pushes the saved name again. */
 async function restartNamed(d: RealSidecar, name: string): Promise<void> {
@@ -98,7 +96,7 @@ describe("13/1.5: when the question is asked", () => {
 });
 
 describe("13/1.5: the answers", () => {
-  test("Yes removes the old entry (a retired identity); the old entry's appointments stay; the question closes", async () => {
+  test("Yes removes the old entry (an ordinary local unpair); the old entry's appointments stay; the question closes", async () => {
     const { a, b } = await trio(4);
     const oldId = await startFresh(a, "Laptop");
     await pairDevices(a, b);
@@ -114,7 +112,8 @@ describe("13/1.5: the answers", () => {
     expect(paired).toContain(a.deviceId);
     expect(eventCount(b), "the old entry's appointments stay").toBe(eventsBefore);
     expect(changeIds(b), "no change was removed").toEqual(changesBefore);
-    expect(cutoffs(b, oldId), "the record is signed with the never-clamp cutoff").toEqual([Number.MAX_SAFE_INTEGER]);
+    expect(noRecordTables(b), "no record store: nothing is signed or sent").toBe(true);
+    expect(q<{ t: number }>(b, "SELECT revoked_at AS t FROM peers WHERE device_id = ?", oldId)[0]!.t, "revoked_at stamped").toBeGreaterThan(0);
     expect(await questions(b), "the question is closed").toEqual([]);
     expect(await errOf(b.rpc("answer_same_device_question", { old_device_id: oldId, new_device_id: a.deviceId, answer: "yes" })))
       .toBe("That question is no longer open.");
@@ -180,61 +179,51 @@ describe("13a: Yes loses nothing of the old tail", () => {
     for (let i = 0; i < 3; i++) { await tryBoth(a, b); await tryBoth(a, c); await tryBoth(b, c); }
     expect(ownMax(a, oldId), "the fresh device has the old id's whole history").toBe(total);
     expect(q(a, "SELECT COUNT(*) AS n FROM changes WHERE device_id = ?", oldId)[0].n).toBe(total);
-    expect(ownMax(b, oldId), "Bravo itself also reaches the whole history (a retired identity is not clamped)").toBe(total);
+    expect(ownMax(b, oldId), "Bravo itself also reaches the whole history (no clamp exists)").toBe(total);
     expect(peerStatus(b, oldId), "direct link cut on Bravo").toBe("revoked");
   }, T);
 });
 
-describe("14: a stolen laptop already unpaired is never asked about and stays clamped", () => {
-  test("unpaired at 50 on Bravo; a later Yes on Charlie (which never heard of that) does not lift Bravo's clamp: 51..60 are not accepted", async () => {
-    const a = dev("Laptop"), b = dev("Bravo"), c = dev("Charlie"), f = dev("Fresh");
-    await readyAllNamed([a, b, c]);
-    await readyNamed(f, "Laptop"); // the new device carries the same name as the stolen one
+describe("14 (batch C): Yes on one device does not cut the others; an entry unpaired on purpose is never asked about", () => {
+  test("Yes on Bravo alone: Charlie keeps trusting the old id and still asks; answering there cuts only Charlie's link", async () => {
+    const { a, b, c } = await trio(5);
+    const oldId = await startFresh(a, "Laptop");
     await pairDevices(a, b);
     await pairDevices(a, c);
-    await pairDevices(b, c);
-    await writeEvents(a, 50, "Lap");
+    await b.rpc("answer_same_device_question", { old_device_id: oldId, new_device_id: a.deviceId, answer: "yes" });
+    expect(peerStatus(b, oldId)).toBe("revoked");
+    expect(peerStatus(c, oldId), "Charlie was told nothing: still trusts the old id (iii)").toBe("trusted");
+    expect(await questions(c), "Charlie still asks").toHaveLength(1);
+    expect(noRecordTables(b) && noRecordTables(c)).toBe(true);
+    await c.rpc("answer_same_device_question", { old_device_id: oldId, new_device_id: a.deviceId, answer: "yes" });
+    expect(peerStatus(c, oldId)).toBe("revoked");
+    expect([peerStatus(b, a.deviceId), peerStatus(c, a.deviceId)]).toEqual(["trusted", "trusted"]);
+  }, T);
+
+  test("a stolen laptop unpaired on Bravo on purpose is never asked about there; its later changes still reach Bravo through Charlie, no clamp", async () => {
+    const a = dev("Laptop"), b = dev("Bravo"), c = dev("Charlie"), f = dev("Fresh");
+    await readyAllNamed([a, b, c]);
+    await readyNamed(f, "Laptop");
+    await pairDevices(a, b); await pairDevices(a, c); await pairDevices(b, c);
+    await writeEvents(a, 20, "Lap");
     await tryBoth(a, b); await tryBoth(a, c); await tryBoth(b, c);
     const stolen = a.deviceId;
-    const cut = ownMax(a); // the "50" of the design: everything the laptop had written when it was stolen
-    expect(ownMax(b, stolen), "setup: Bravo holds 1..cut").toBe(cut);
-    expect(ownMax(c, stolen), "setup: Charlie holds 1..cut").toBe(cut);
-
-    // Charlie is offline while Bravo unpairs, so Bravo's "told" push cannot reach it: Charlie has not heard of the unpair
-    // (a revocation record travels to the devices the unpairing device tells; DC-27).
-    await stopKeep(c);
+    const cut = ownMax(a);
     await b.rpc("unpair_device", { device_id: stolen, confirm: true });
     expect(peerStatus(b, stolen)).toBe("revoked");
-    expect(cutoffs(b, stolen), "the ordinary unpair is clamped at what Bravo held (documented R3)").toEqual([cut]);
-    await startAgain(c);
-    await c.rpc("set_device_name", { name: "Charlie" });
-    expect(peerStatus(c, stolen), "setup: Charlie still trusts the stolen laptop").toBe("trusted");
-
-    // the thief keeps writing and syncs with Charlie, which trusts it and takes the tail
+    await sleep(2000); // an urgent push, if one still existed, would have reached Charlie by now
+    expect(peerStatus(c, stolen), "Charlie was told nothing and still trusts the stolen laptop").toBe("trusted");
     await writeEvents(a, 10, "Thief");
     await tryBoth(a, c);
-    expect(ownMax(c, stolen), "setup: Charlie took the thief's tail").toBeGreaterThanOrEqual(cut + 10);
     const thiefTop = ownMax(c, stolen);
-    expect(cutoffs(c, stolen), "setup: Charlie holds no record about the stolen laptop").toEqual([]);
-
-    // a new device with the same name pairs with Bravo (never asked: the entry was unpaired on purpose) and Charlie (asked)
-    await sleep(1100); // paired_at has whole-second resolution
+    expect(thiefTop, "setup: Charlie took the thief's tail").toBeGreaterThan(cut);
+    await sleep(1100);
     await pairDevices(f, b);
     await pairDevices(f, c);
-    expect(await questions(b), "Bravo never asks about an entry it unpaired on purpose").toEqual([]);
-    expect(await questions(c), "Charlie, which still trusts the old entry, asks").toEqual([{ old_device_id: stolen, new_device_id: f.deviceId, name: "Laptop" }]);
-
-    // a (mistaken) Yes on Charlie, then Bravo meets Charlie (Bravo dials first: Charlie still offers the tail)
-    const r = await c.rpc("answer_same_device_question", { old_device_id: stolen, new_device_id: f.deviceId, answer: "yes" });
-    expect(r.answered).toBe("yes");
-    expect(cutoffs(c, stolen), "Charlie holds a never-clamp record for the old id").toEqual([Number.MAX_SAFE_INTEGER]);
-    await tryDial(b, c);
+    expect(await questions(b), "Bravo never asks about an entry it unpaired on purpose (iv)").toEqual([]);
+    expect(await questions(c)).toEqual([{ old_device_id: stolen, new_device_id: f.deviceId, name: "Laptop" }]);
     for (let i = 0; i < 3; i++) { await tryBoth(b, c); await tryBoth(f, b); await tryBoth(f, c); }
-
-    expect(cutoffs(b, stolen), "Bravo now holds BOTH records: its own cut and Charlie's never-clamp").toEqual([cut, Number.MAX_SAFE_INTEGER]);
-    expect(thiefTop, "setup: the thief's tail is real").toBeGreaterThan(cut);
-    expect(ownMax(b, stolen), "Bravo is still clamped: the thief's tail is not accepted").toBe(cut);
-    expect(q(b, "SELECT COUNT(*) AS n FROM changes WHERE device_id = ?", stolen)[0].n).toBe(cut);
+    expect(ownMax(b, stolen), "no cutoff anywhere: the tail reaches Bravo through Charlie").toBe(thiefTop);
     expect(peerStatus(b, stolen)).toBe("revoked");
   }, T);
 });

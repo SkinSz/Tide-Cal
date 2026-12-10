@@ -22,7 +22,9 @@ const { EventCore } = await import("../src/persistence/bridges/event_core.ts");
 const db = await import("../src/persistence/database.ts");
 const cr = await import("../src/sync/change_record.ts");
 
-const core = new EventCore(process.env.TIDE_DB_PATH);
+// Same identity the sidecar uses (key file in the data dir); the v16 migration needs it to tell our own unpairs.
+const { loadOrCreateIdentity } = await import("../src/network/sync_runtime.ts");
+const core = new EventCore(process.env.TIDE_DB_PATH, loadOrCreateIdentity(process.env.TIDE_DATA_DIR).deviceId);
 const deviceId = core.selfDeviceId;
 const run = core.db;
 

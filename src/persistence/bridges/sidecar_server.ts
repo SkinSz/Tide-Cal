@@ -109,10 +109,9 @@ import {
   ConflictsViewModel,
   type ResolutionOption,
 } from "../../application/conflicts_ui.ts";
-// DC-27: unpair (local revocation), persisted record/ACK store, trust gate.
+// DC-27 v4: local unpair (direct link only), Removed devices list.
 import {
   isKnownRevoked,
-  makeDbRevocationChannel,
   unpairLocal,
   UnpairError,
   listRemovedDevices,
@@ -300,12 +299,6 @@ export class SyncManager {
   onSessionEnded:
     | ((stats: { receivedApplied: number; receivedQuarantined: number }) => void)
     | undefined;
-  /**
-   * DC-27 §4.6 urgent push (DC-10 §2.3): started once after a local unpair
-   * commits. Installed by makeSyncDispatcher (it owns endpoint resolution);
-   * tests may install a spy. Fire-and-forget: never awaited by the RPC.
-   */
-  urgentPush: (() => void) | undefined;
   /** DC-27 §4.3: live engine sessions per remote device (to end on unpair). */
   private readonly liveSessions = new Map<string, Set<InboundSession>>();
 
@@ -334,8 +327,7 @@ export class SyncManager {
   }
 
   /**
-   * A2 (design 1.5): answer one open question. "yes" removes the old entry as a RETIRED identity (no history is
-   * clamped); "no" keeps both and is remembered, so the question is asked once per pair.
+   * A2 (design 1.5): answer one open question. "yes" unpairs the old entry here (an ordinary local unpair); "no" keeps both and is remembered, so the question is asked once per pair.
    */
   async answerSameDevice(oldId: unknown, newId: unknown, answer: unknown) {
     if (typeof oldId !== "string" || typeof newId !== "string") throw new Error("old_device_id and new_device_id required");
@@ -347,7 +339,7 @@ export class SyncManager {
       this.answers().addNo(oldId, newId);
       return { ok: true as const, answered: "no" as const };
     }
-    const out = await this.unpairDevice(oldId, true, { retired: true });
+    const out = await this.unpairDevice(oldId, true);
     return { ok: true as const, answered: "yes" as const, already: out.already };
   }
 
@@ -714,19 +706,18 @@ export class SyncManager {
   /** The user-facing form of a pull outcome (completion rule O1-O3, A1). */
   private describePull(stats: SessionStats, peerId: string): SyncOutcome | undefined {
     const o = stats.outcome;
-    if (o === undefined) {
-      if (stats.peerRevoked === true) {
-        // A mid-session revocation stopped the session: one honest result on every surface.
-        return {
-          state: "incomplete",
-          needed: 0,
-          received: 0,
-          reason: "removed",
-          message: `The sync with ${this.labelOf(peerId)} was stopped: the device was removed.`,
-        };
-      }
-      return undefined;
+    // An unpair during the session stopped it (the engine's own check, or afterPeerRevoked closing the connection
+    // under a running pull): one honest result on every surface.
+    if ((stats.peerRevoked === true && (o === undefined || o.state !== "complete")) || (o !== undefined && o.state !== "complete" && isKnownRevoked(this.core.db, peerId))) {
+      return {
+        state: "incomplete",
+        needed: o?.needed ?? 0,
+        received: o?.received ?? 0,
+        reason: "removed",
+        message: `The sync with ${this.labelOf(peerId)} was stopped: the device was removed.`,
+      };
     }
+    if (o === undefined) return undefined;
     const out: SyncOutcome = { state: o.state, needed: o.needed, received: o.received };
     if (o.reason === undefined) return out;
     out.reason = o.reason;
@@ -906,23 +897,16 @@ export class SyncManager {
         this.inboundActive++;
         slotHeld = true;
       }
-      const revocations = makeDbRevocationChannel(this.core.db, {
-        selfDeviceId: this.identity.deviceId,
-        selfPublicKey: this.identity.publicKey,
-        hlcNow: () => this.core.hlcNow(),
-        onPeerRevoked: (id) => this.afterPeerRevoked(id),
-      });
       if (typeof __TIDE_DEBUG_SEAMS__ !== "undefined" && __TIDE_DEBUG_SEAMS__ === true) engineCreateFault(inbound);
       const engine = createSyncEngine({
         db: this.core.db,
         selfDeviceId: this.identity.deviceId,
         mutateEntity: makeEntityMutator(),
         misbehavior: this.misbehavior,
-        // DC-27 V2: the gate-resolved id keys revocation bookkeeping; DC-09
-        // trigger state is per engine (per session), so keying is unchanged
+        // DC-27 V2: the gate-resolved id; DC-09 trigger state is per engine (per session), so keying is unchanged
         // across sessions.
         peerDeviceId: trustedRemoteId,
-        revocations,
+        isPeerRevoked: (id) => isKnownRevoked(this.core.db, id),
         onRestoreSuspected: (s) => {
           // A2 (design 2.1/2.2): marker first (the pause must survive a crash), then end every live session.
           if (this.restore?.raise({ ...s, source: "session", at: Date.now() }) === true) {
@@ -1071,11 +1055,8 @@ export class SyncManager {
       if (x25519.toString("hex") === remoteHex) matches.push(row);
     }
     if (matches.length === 0) throw new SyncRefusedError("DENY_UNPAIRED");
-    // DC-05 §7.3: known-revoked by row status OR by a stored valid record
-    // naming the id (a device that learned the revocation by gossip).
-    const revoked = matches.find(
-      (m) => m.status === "revoked" || isKnownRevoked(this.core.db, m.device_id),
-    );
+    // DC-05 §7.3: known-revoked = the user unpaired it on this device (row status).
+    const revoked = matches.find((m) => m.status === "revoked");
     if (revoked !== undefined) throw new SyncRefusedError("DENY_REVOKED", revoked.device_id);
     const m = matches[0]!;
     // DC-05 §3.3 with the handshake as proof of possession: the remote
@@ -1131,12 +1112,11 @@ export class SyncManager {
   }
 
   /**
-   * DC-27 §4.3 / DC-08 §3.7: once a peer is revoked (locally or by an
-   * accepted record) its live sessions end. The engine itself also stops at
-   * its next message boundary (it sees the peer in the revoked cutoffs).
+   * DC-27 §4.3 / DC-08 §3.7: once a peer is unpaired here its live sessions end. The engine itself also stops at
+   * its next message boundary (isPeerRevoked). The Tier-1 throttle is kept: the device's changes still arrive through
+   * other devices (DC-16 §2.4 as amended).
    */
   private afterPeerRevoked(deviceId: string): void {
-    this.misbehavior.forget(deviceId); // Tier-1 state dropped (DC-27 §4.3, DC-16 §2.4)
     this.refusedBy.delete(deviceId);
     // DC-07 C.3: the stored last outcome goes with the pairing.
     this.lastSync.delete(deviceId);
@@ -1155,50 +1135,31 @@ export class SyncManager {
   }
 
   /**
-   * DC-27 §4.3: Unpair. Server-side confirmation (P2): refuses unless
-   * confirm === true. Signs with the identity key this process already
-   * holds (P7). Idempotent (§4.15): an already revoked peer is a no-op.
+   * DC-27 §4.3: Unpair = cut the direct link only. Server-side confirmation (P2): refuses unless confirm === true.
+   * Idempotent (§4.15): an already revoked peer is a no-op.
    */
   async unpairDevice(
     deviceId: unknown,
     confirm: unknown,
-    opts: { beforeCommit?: () => void; retired?: boolean } = {},
-  ): Promise<
-    | { ok: true; already: true }
-    | {
-        ok: true;
-        already: false;
-        triple: { revoked_device_id: string; revoked_at_hlc: number; revoked_by_device_id: string };
-        peers_to_tell: number;
-      }
-  > {
+    opts: { beforeCommit?: () => void } = {},
+  ): Promise<{ ok: true; already: boolean }> {
     if (confirm !== true) throw new UnpairError("ERR_CONFIRM", "confirm:true required");
     if (typeof deviceId !== "string" || deviceId.length === 0) {
       throw new UnpairError("ERR_NOT_PAIRED", "device_id required");
     }
-    const out = await unpairLocal(this.core.db, {
+    const out = unpairLocal(this.core.db, {
       deviceId,
       selfDeviceId: this.identity.deviceId,
-      privateKey: this.identity.privateKey,
       hlcNow: () => this.core.hlcNow(),
       beforeCommit: opts.beforeCommit,
-      retired: opts.retired === true,
     });
     if (out.already) {
       console.error(`[tide] unpair: ${shortDeviceId(deviceId)} already revoked; no-op`);
       return { ok: true, already: true };
     }
     this.afterPeerRevoked(deviceId);
-    const peersToTell = listTrustedPeers(this.core.db).length;
-    console.error(
-      `[tide] unpair: ${shortDeviceId(deviceId)} revoked; record stored; telling ${peersToTell} peers`,
-    );
-    try {
-      this.urgentPush?.();
-    } catch {
-      /* the push is best-effort; the record already rides the next session */
-    }
-    return { ok: true, already: false, triple: out.triple, peers_to_tell: peersToTell };
+    console.error(`[tide] unpair: ${shortDeviceId(deviceId)} revoked`);
+    return { ok: true, already: false };
   }
 
   /** DC-27 P8: the Removed devices section. */
@@ -1986,28 +1947,6 @@ export function makeSyncDispatcher(
       candidates: candidatesForPeer(endpoints.endpointCache, p),
     }));
   };
-  // DC-27 §4.6 / DC-10 §2.3 urgent push (V7: run in the sidecar, not the
-  // shell): one session to every reachable trusted peer, sequentially,
-  // through the scheduler-style attributed path (D3 identity check + gate).
-  // Immediate, not debounced; every failure is caught and logged by short
-  // id. Unreachable peers get the record in their next ordinary session.
-  sync.urgentPush ??= () => {
-    void (async () => {
-      for (const t of trustedEndpoints()) {
-        if (t.candidates.length === 0) continue;
-        try {
-          await dialCandidates(sync, t.device_id, t.candidates);
-        } catch (err) {
-          const code =
-            err instanceof NoCandidateSyncedError
-              ? err.attempts.map((x) => x.outcome).join("+") || "no_address"
-            : err instanceof SyncRefusedError ? err.decision
-            : err instanceof Error ? err.name : "error";
-          console.error(`[tide] unpair: urgent push to ${shortDeviceId(t.device_id)} failed (${code})`);
-        }
-      }
-    })().catch(() => {});
-  };
   return (op, args) => {
     switch (op) {
       // TD-104: which commit this backend was built from (About screen).
@@ -2261,7 +2200,6 @@ export function makeSyncDispatcher(
       // DC-27 §4.2/§4.3: Unpair. The sidecar refuses without confirm:true
       // (P2) — the UI's two-step confirmation is not the only guard.
       case "unpair_device": {
-        // `retired` is NOT accepted here (design 4.17a): a retired removal only comes from the answered question.
         return sync.unpairDevice(args.device_id, args.confirm);
       }
       // A2 (design 1.5): the open "same device starting fresh?" questions and their answers.
@@ -2275,7 +2213,7 @@ export function makeSyncDispatcher(
       case "start_fresh": {
         return sync.startFresh(args.confirmed);
       }
-      // DC-27 §4.11 / P8: Removed devices + per-peer "told" state.
+      // DC-27 §4.11 / P8: Removed devices.
       case "list_removed_devices": {
         return { removed: sync.removedDevices() };
       }

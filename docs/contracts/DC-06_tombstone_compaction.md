@@ -139,8 +139,16 @@ owns only the semantic boundary above.
 
 2.6  Revoked peers
 
-Revoked devices (Spec [26], [27]) can never synchronize again — INVARIANT 6
-blocks them. Since a revoked peer can never perform replay of any kind, it
+AMENDED (DC-27 v4, project owner 2026-12-10): unpairing cuts only the direct
+link. A device that was unpaired on one device can still sync with the
+user's other devices that still pair with it. The constraint set is local:
+a peer leaves THIS device's constraint set when the user unpairs it on THIS
+device, and not before. Compaction on a device must therefore keep waiting
+for peers that device still pairs with; the text below describes the
+unpairing device.
+
+Revoked devices (Spec [26], [27]) can never synchronize again with the
+device that unpaired them — INVARIANT 6 blocks them there. Since a revoked peer can never perform replay of any kind, it
 can never reintroduce a deleted entity, so:
 
     Revoked peers are removed from CONSTRAINT_SET entirely.

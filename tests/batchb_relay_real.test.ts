@@ -201,24 +201,23 @@ describe("TD-118: relay of stored originals", () => {
     expect(aSeqs(c, a.deviceId), "and flow to C").toEqual([1, 2, 3, 4, 5]);
   }, T);
 
-  test("B39 cutoff: X unpaired at C; X's numbers above the cutoff arriving through B are dropped before any gate: no row, no counter change", async () => {
+  test("B39 (inverted, batch C): X unpaired at C only; X's numbers above the old cutoff arriving through B are NOW accepted: rows stored, counters exact", async () => {
     const x = dev("co-x"), b = dev("co-b"), c = dev("co-c");
     await readyAll([x, b, c]);
     await pairDevices(x, b); await pairDevices(b, c); await pairDevices(x, c);
     for (let i = 0; i < 5; i++) await x.rpc("create_event", { input: ev(`x${i}`) });
     await rounds([[b, x], [c, x], [c, b]], 2);
-    const cut = countOrigin(c, x.deviceId);
+    const before = countOrigin(c, x.deviceId);
     for (let i = 0; i < 5; i++) await x.rpc("create_event", { input: ev(`later${i}`) });
     await dial(b, x); // B holds the later numbers; C has not been in contact with anyone since
-    expect(countOrigin(b, x.deviceId), "setup: B holds the later numbers").toBeGreaterThan(cut);
+    expect(countOrigin(b, x.deviceId), "setup: B holds the later numbers").toBeGreaterThan(before);
     await c.rpc("unpair_device", { device_id: x.deviceId, confirm: true });
-    const bytesBefore = hasTable(c, "producer_bytes") ? storedBytes(c).get(x.deviceId) : undefined;
     await rounds([[c, b]], 2);
-    expect(countOrigin(c, x.deviceId), "nothing above the cutoff is stored at C").toBe(cut);
-    expect(count(c, "pending_changes", "device_id = ?", x.deviceId)).toBe(0);
+    expect(countOrigin(c, x.deviceId), "everything B holds of X reaches C: no cutoff").toBe(countOrigin(b, x.deviceId));
     expect(count(c, "quarantine", "raw_record LIKE ?", `%${x.deviceId}%`)).toBe(0);
-    expect(hasTable(c, "producer_bytes"), "schema v15 counters exist").toBe(true);
-    expect(storedBytes(c).get(x.deviceId), "no counter change").toBe(bytesBefore);
+    expect(hasTable(c, "producer_bytes"), "schema counters exist").toBe(true);
+    expect(expectCountersExact(c), "producer counters stay exact").toEqual([]);
+    expect(storedBytes(c).get(x.deviceId), "X's bytes are counted").toBeGreaterThan(0);
   }, T);
 });
 

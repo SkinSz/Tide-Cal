@@ -322,6 +322,13 @@ Rules:
 --------------------------------------------------
 3.7  REVOCATION_RECORDS
 --------------------------------------------------
+WITHDRAWN (DC-27 v4, project owner 2026-12-10): REVOCATION_RECORDS and
+REVOCATIONS_ACK are no longer sent, handled or acknowledged. Unpairing is a
+local fact and nothing travels. A session ends "revoked during session" only
+when the user unpairs the current peer on this device (the engine notices at
+its next message boundary and the session ends with the reason "removed").
+The text below is history. Older builds are not handled (owner decision
+2026-12-10: preview releases; to be reconsidered after v0.2).
 
 Signed trust-revocation records per DC-05 §7, propagated through the
 mesh (deferred #8 propagation strategy rides THIS message type).
@@ -574,7 +581,8 @@ TR-6  HELLO FEEDS lastKnownClock: after a session, receiver's
       advertised HELLO clock + peer's ACKs) exactly — no other input
       path can move it (DC-06 §2.1 exclusivity asserted negatively).
 
-TR-7  MID-SESSION REVOCATION CUTOFF: delivering a valid
+TR-7  MID-SESSION REVOCATION CUTOFF (v4: fires only on a local unpair of
+      the current peer; no record is delivered): a valid
       REVOCATION_RECORDS naming the current peer stops all further
       exchange with that peer immediately (no subsequent
       requests/batches/ACKs observed on the wire); future sessions

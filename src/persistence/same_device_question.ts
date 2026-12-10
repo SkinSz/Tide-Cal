@@ -1,10 +1,10 @@
 // A2 (design r3 1.5, N2 option 1): "Is this the same laptop starting fresh?"
 //
-// A question is OPEN for a pair (old entry, new entry) when both are still trusted with no valid revocation record,
+// A question is OPEN for a pair (old entry, new entry) when both are still trusted here,
 // both announced the same name, and the new one was paired later. It is derived from the peers table, so a pending
 // question survives a restart by itself. Only the answer "No, keep both" has to be remembered (a file in the data
-// folder): "Yes" revokes the old entry, which closes the question by itself. Never asked for an entry that was
-// already unpaired (it has a revocation record, so a later "yes, same laptop" can never undo that decision).
+// folder): "Yes" unpairs the old entry, which closes the question by itself. Never asked for an entry that was
+// already unpaired (it is revoked here, so a later "yes, same laptop" can never undo that decision).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type Database from "better-sqlite3";

@@ -1,5 +1,6 @@
 // Runtime proof: the v7 migration adds the missing columns to an existing DB.
 // Runs the REAL openDatabase migration against a COPY of the production DB.
+import { SCHEMA_VERSION } from "../src/persistence/schema.ts";
 import { describe, expect, test } from "vitest";
 import { openDatabase } from "../src/persistence/database.ts";
 import Database from "better-sqlite3";
@@ -34,7 +35,7 @@ describe("smoke round 5: v7 migration repairs existing DBs (reminders.enabled, e
     expect(remCols).toContain("enabled");
     const evCols = db.prepare("PRAGMA table_info(events)").all().map((c: any) => c.name);
     expect(evCols).toContain("all_day_reminder_time");
-    expect(db.prepare("SELECT version FROM schema_version").get() as { version: number }).toEqual({ version: 15 }); // v12 = local-only tables (v10 = DC-28)
+    expect(db.prepare("SELECT version FROM schema_version").get() as { version: number }).toEqual({ version: SCHEMA_VERSION }); // v12 = local-only tables (v10 = DC-28)
     db.close();
   });
 

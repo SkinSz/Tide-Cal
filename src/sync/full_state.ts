@@ -7,7 +7,6 @@ import type Database from "better-sqlite3";
 import { merge, dominates } from "../sync/vector_clock.ts";
 import type { VectorClock } from "../sync/change_record.ts";
 import type { KnowledgeState } from "../sync/knowledge_state.ts";
-import { revokedCutoffs } from "../security/revocation_store.ts";
 
 export interface SnapshotEntry {
   entity_id: string;
@@ -366,54 +365,6 @@ export function readAppliedUpto(db: Database.Database): VectorClock {
   return out;
 }
 
-/**
- * DC-27 Appendix B / DC-09 Appendix A: the revocation cutoffs this device
- * holds. A database without the revocation_records table cannot hold a
- * record, so it holds no cutoff.
- */
-export function heldCutoffs(db: Database.Database): Map<string, number> {
-  const hasTable = db
-    .prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revocation_records'",
-    )
-    .get();
-  return hasTable === undefined ? new Map() : revokedCutoffs(db);
-}
-
-/**
- * DC-09 Appendix A.2: true when a receiver holding `cutoffs` must decline a
- * full-state offer or snapshot with this declared applied frontier. Fails
- * closed: a missing or malformed declaration is refused; a producer missing
- * from the declaration counts as 0 (DC-02 §2.4 comparison, §5 applied_upto).
- */
-export function refusesDeclaredFrontier(
-  declared: unknown,
-  cutoffs: Map<string, number>,
-): boolean {
-  if (cutoffs.size === 0) return false;
-  if (typeof declared !== "object" || declared === null || Array.isArray(declared)) {
-    return true;
-  }
-  for (const [producer, cutoff] of cutoffs) {
-    if (!Object.prototype.hasOwnProperty.call(declared, producer)) continue;
-    const v = (declared as Record<string, unknown>)[producer];
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return true;
-    if (v > cutoff) return true;
-  }
-  return false;
-}
-
-/**
- * DC-09 Appendix A.3: the sender's declared applied frontier for one
- * producer; a producer missing from the declaration counts as 0. Only
- * called after refusesDeclaredFrontier() accepted the declaration.
- */
-function declaredFrontier(declared: VectorClock | undefined, producer: string): number {
-  if (declared === undefined) return 0;
-  if (!Object.prototype.hasOwnProperty.call(declared, producer)) return 0;
-  return declared[producer] ?? 0;
-}
-
 // ---------------------------------------------------------------------------
 // Application (receiver side). Staged-then-committed atomically.
 // ---------------------------------------------------------------------------
@@ -431,9 +382,8 @@ export interface ApplyResult {
    */
   conflictPreserved: number;
   /**
-   * DC-09 Appendix A.2: the snapshot was declined as a whole (nothing
-   * written) because its declared applied frontier is missing, malformed
-   * or above a held revocation cutoff.
+   * The snapshot was refused as a whole (nothing written) because its
+   * messages disagree on snapshot_clock or applied_upto.
    */
   declined: boolean;
 }
@@ -453,8 +403,6 @@ export interface ApplyResult {
 export type StageOutcome =
   /** staged; more messages or commit() may follow */
   | "staged"
-  /** DC-09 Appendix A.2: declined; the stream was discarded */
-  | "declined"
   /**
    * The message disagrees with the stream's first message on snapshot_clock
    * (DC-09 §4.4, TR-11) or applied_upto (DC-08 Appendix B.1); the stream
@@ -490,11 +438,6 @@ export class SnapshotStream {
 
   /** Check and stage one message of the stream. */
   add(snapshot: Snapshot): StageOutcome {
-    // DC-09 Appendix A.2: judged per message with the cutoffs held now.
-    if (refusesDeclaredFrontier(snapshot.applied_upto, heldCutoffs(this.db))) {
-      this.discard();
-      return "declined";
-    }
     const clockKey = canonicalJson(snapshot.snapshot_clock);
     const declaredKey =
       snapshot.applied_upto === undefined ? "" : canonicalJson(snapshot.applied_upto);
@@ -614,12 +557,6 @@ export class SnapshotStream {
 
     // Stage in a temp table, then commit atomically (DC-07 T-boundary style).
     const tx = db.transaction(() => {
-      // DC-09 Appendix A.3 with the cutoffs held at commit time: a cutoff
-      // that arrived after earlier messages were staged clamps the whole
-      // stream. (A.2 needs no second check here: add() judged the `final`
-      // message against these same cutoffs just before commit(), and every
-      // message carries the same declaration.)
-      const cutoffs = heldCutoffs(db);
 
       db.exec(`
         CREATE TEMP TABLE IF NOT EXISTS stage_entities (
@@ -796,16 +733,7 @@ export class SnapshotStream {
       }
 
       // DC-06 §3.4 step 2: applied_upto := dominated merge with snapshot_clock
-      for (const [d, raw] of Object.entries(snapshotClock)) {
-        // DC-09 Appendix A.3: never raise applied_upto above a held cutoff
-        // from a snapshot (snapshot_clock may cite causal context only), nor
-        // above the sender's declared frontier for that producer (absent
-        // counts as 0): seqs the sender never applied stay pullable.
-        const cutoff = cutoffs.get(d);
-        const s =
-          cutoff === undefined
-            ? raw
-            : Math.min(raw, cutoff, declaredFrontier(head.applied_upto, d));
+      for (const [d, s] of Object.entries(snapshotClock)) {
         const current =
           (
             db

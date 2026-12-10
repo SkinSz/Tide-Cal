@@ -1,6 +1,7 @@
 // Runtime proof: a DB stamped version=6 (no new columns) gains them via the
 // openDatabase() migration. The prod-copy simulation lives at /tmp/tide-v6-copy.db
 // (created by the test itself: copies the real prod DB, downgrades to v6).
+import { SCHEMA_VERSION } from "../src/persistence/schema.ts";
 import { expect, test } from "vitest";
 import { openDatabase } from "../src/persistence/database.ts";
 import Database from "better-sqlite3";
@@ -29,7 +30,7 @@ test("v6-stamped prod copy migrates: reminders.enabled + events.all_day_reminder
     const evCols = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
     expect(evCols).toContain("all_day_reminder_time");
     const v = db.prepare("SELECT version FROM schema_version").get() as { version: number };
-    expect(v.version).toBe(15); // v10 = DC-28
+    expect(v.version).toBe(SCHEMA_VERSION); // v10 = DC-28
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

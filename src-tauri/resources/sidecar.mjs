@@ -265,36 +265,9 @@ CREATE TABLE peers (
     -- DC-28 \xA74.9: what the peer called itself at pairing (validated, or
     -- NULL). display_name keeps its DC-05 \xA73.1 meaning: the label the
     -- user assigned on THIS device (the nickname); "" = none.
-    announced_name   TEXT
-);
-
-CREATE TABLE revocation_records (
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    reason               TEXT,
-    record_bytes         BLOB NOT NULL,
-    signature            BLOB NOT NULL,
-    verification_state   TEXT NOT NULL CHECK
-                         (verification_state IN ('pending','valid','invalid')),
-    received_at_hlc      INTEGER NOT NULL,
-    -- DC-27 P12 / DC-05 Appendix A: history cutoff carried in the signed
-    -- record (NULL for records signed without the field).
-    revoked_after_seq    INTEGER,
-    PRIMARY KEY (revoked_device_id, revoked_by_device_id, revoked_at_hlc)
-);
-
--- DC-27 P5 / DC-07 Appendix X.1: which revocation records each peer has
--- ACKed (DC-10 \xA72.5 revocation_ack[peer][triple]). Never reset except by
--- local data loss. Knowledge only: never feeds enforcement.
-CREATE TABLE revocation_acks (
-    peer_device_id       TEXT NOT NULL,
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    acked_at             INTEGER NOT NULL,
-    PRIMARY KEY (peer_device_id, revoked_device_id, revoked_by_device_id,
-                 revoked_at_hlc)
+    announced_name   TEXT,
+    -- DC-27 v4: when the user unpaired this device on THIS device (ms); NULL while trusted.
+    revoked_at       INTEGER
 );
 
 CREATE TABLE quarantine (
@@ -922,1171 +895,6 @@ function applyWithFirstSeen(db, record, apply) {
     }
     throw err2;
   }
-}
-
-// src/security/identity.ts
-import { randomBytes as randomBytes2 } from "node:crypto";
-
-// node_modules/@noble/ed25519/index.js
-var ed25519_CURVE = Object.freeze({
-  p: 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffedn,
-  n: 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3edn,
-  h: 8n,
-  a: 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffecn,
-  d: 0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3n,
-  Gx: 0x216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51an,
-  Gy: 0x6666666666666666666666666666666666666666666666666666666666666658n
-}), { p: P, n: N, Gx, Gy, a: _a, d: _d, h } = ed25519_CURVE, L = 32, captureTrace = (...args) => {
-  "captureStackTrace" in Error && typeof Error.captureStackTrace == "function" && Error.captureStackTrace(...args);
-}, err = (message = "") => {
-  let e = new Error(message);
-  throw captureTrace(e, err), e;
-}, isBig = (n2) => typeof n2 == "bigint", isStr = (s) => typeof s == "string", isBytes = (a) => a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1, abytes = (value, length, title = "") => {
-  let bytes = isBytes(value), len = value?.length, needsLen = length !== void 0;
-  if (!bytes || needsLen && len !== length) {
-    let prefix = title && `"${title}" `, ofLen = needsLen ? ` of length ${length}` : "", got = bytes ? `length=${len}` : `type=${typeof value}`, msg = prefix + "expected Uint8Array" + ofLen + ", got " + got;
-    throw bytes ? new RangeError(msg) : new TypeError(msg);
-  }
-  return value;
-}, u8n = (len) => new Uint8Array(len), u8fr = (buf) => Uint8Array.from(buf), padh = (n2, pad4) => n2.toString(16).padStart(pad4, "0"), bytesToHex = (b) => Array.from(abytes(b)).map((e) => padh(e, 2)).join(""), C = { _0: 48, _9: 57, A: 65, F: 70, a: 97, f: 102 }, _ch = (ch) => {
-  if (ch >= C._0 && ch <= C._9)
-    return ch - C._0;
-  if (ch >= C.A && ch <= C.F)
-    return ch - (C.A - 10);
-  if (ch >= C.a && ch <= C.f)
-    return ch - (C.a - 10);
-}, hexToBytes = (hex) => {
-  let e = "hex invalid";
-  if (!isStr(hex))
-    return err(e);
-  let hl = hex.length, al = hl / 2;
-  if (hl % 2)
-    return err(e);
-  let array = u8n(al);
-  for (let ai = 0, hi = 0; ai < al; ai++, hi += 2) {
-    let n1 = _ch(hex.charCodeAt(hi)), n2 = _ch(hex.charCodeAt(hi + 1));
-    if (n1 === void 0 || n2 === void 0)
-      return err(e);
-    array[ai] = n1 * 16 + n2;
-  }
-  return array;
-}, cr = () => globalThis?.crypto, subtle = () => cr()?.subtle ?? err("crypto.subtle must be defined, consider polyfill"), concatBytes = (...arrs) => {
-  let len = 0;
-  for (let a of arrs)
-    len += abytes(a).length;
-  let r = u8n(len), pad4 = 0;
-  return arrs.forEach((a) => {
-    r.set(a, pad4), pad4 += a.length;
-  }), r;
-};
-var big = BigInt, assertRange = (n2, min, max, msg = "bad number: out of range") => {
-  if (!isBig(n2))
-    throw new TypeError(msg);
-  if (min <= n2 && n2 < max)
-    return n2;
-  throw new RangeError(msg);
-}, M = (a, b = P) => {
-  let r = a % b;
-  return r >= 0n ? r : b + r;
-}, P_MASK = (1n << 255n) - 1n, modP = (num) => {
-  num < 0n && err("negative coordinate");
-  let r = (num >> 255n) * 19n + (num & P_MASK);
-  return r = (r >> 255n) * 19n + (r & P_MASK), r % P;
-}, modN = (a) => M(a, N), invert = (num, md) => {
-  (num === 0n || md <= 0n) && err("no inverse n=" + num + " mod=" + md);
-  let a = M(num, md), b = md, x = 0n, y = 1n, u = 1n, v = 0n;
-  for (; a !== 0n; ) {
-    let q = b / a, r = b % a, m = x - u * q, n2 = y - v * q;
-    b = a, a = r, x = u, y = v, u = m, v = n2;
-  }
-  return b === 1n ? M(x, md) : err("no inverse");
-}, callHash = (name) => {
-  let fn = hashes[name];
-  return typeof fn != "function" && err("hashes." + name + " not set"), fn;
-}, checkDigest = (value) => abytes(value, 64, "digest");
-var apoint = (p) => p instanceof Point ? p : err("Point expected"), B256 = 2n ** 256n, Point = class _Point {
-  static BASE;
-  static ZERO;
-  X;
-  Y;
-  Z;
-  T;
-  // Constructor only bounds-checks and freezes XYZT coordinates; it does not prove the point is
-  // on-curve or that T matches X*Y/Z.
-  constructor(X, Y, Z, T) {
-    let max = B256;
-    this.X = assertRange(X, 0n, max), this.Y = assertRange(Y, 0n, max), this.Z = assertRange(Z, 1n, max), this.T = assertRange(T, 0n, max), Object.freeze(this);
-  }
-  static CURVE() {
-    return ed25519_CURVE;
-  }
-  static fromAffine(p) {
-    return new _Point(p.x, p.y, 1n, modP(p.x * p.y));
-  }
-  /** RFC8032 5.1.3: Bytes to Point. */
-  static fromBytes(hex, zip215 = !1) {
-    let d = _d, normed = u8fr(abytes(hex, L)), lastByte = hex[31];
-    normed[31] = lastByte & -129;
-    let y = bytesToNumberLE(normed);
-    assertRange(y, 0n, zip215 ? B256 : P);
-    let y2 = modP(y * y), u = M(y2 - 1n), v = modP(d * y2 + 1n), { isValid, value: x } = uvRatio(u, v);
-    isValid || err("bad point: y not sqrt");
-    let isXOdd = (x & 1n) === 1n, isLastByteOdd = (lastByte & 128) !== 0;
-    return !zip215 && x === 0n && isLastByteOdd && err("bad point: x==0, isLastByteOdd"), isLastByteOdd !== isXOdd && (x = M(-x)), new _Point(x, y, 1n, modP(x * y));
-  }
-  static fromHex(hex, zip215) {
-    return _Point.fromBytes(hexToBytes(hex), zip215);
-  }
-  get x() {
-    return this.toAffine().x;
-  }
-  get y() {
-    return this.toAffine().y;
-  }
-  /** Checks if the point is valid and on-curve. */
-  assertValidity() {
-    let a = _a, d = _d, p = this;
-    if (p.is0())
-      return err("bad point: ZERO");
-    let { X, Y, Z, T } = p, X2 = modP(X * X), Y2 = modP(Y * Y), Z2 = modP(Z * Z), Z4 = modP(Z2 * Z2), aX2 = modP(X2 * a), left = modP(Z2 * (aX2 + Y2)), right = M(Z4 + modP(d * modP(X2 * Y2)));
-    if (left !== right)
-      return err("bad point: equation left != right (1)");
-    let XY = modP(X * Y), ZT = modP(Z * T);
-    return XY !== ZT ? err("bad point: equation left != right (2)") : this;
-  }
-  /** Equality check: compare points P&Q. */
-  equals(other) {
-    let { X: X1, Y: Y1, Z: Z1 } = this, { X: X2, Y: Y2, Z: Z2 } = apoint(other), X1Z2 = modP(X1 * Z2), X2Z1 = modP(X2 * Z1), Y1Z2 = modP(Y1 * Z2), Y2Z1 = modP(Y2 * Z1);
-    return X1Z2 === X2Z1 && Y1Z2 === Y2Z1;
-  }
-  is0() {
-    return this.equals(I);
-  }
-  /** Flip point over y coordinate. */
-  negate() {
-    return new _Point(M(-this.X), this.Y, this.Z, M(-this.T));
-  }
-  /** Point doubling. Complete formula. Cost: `4M + 4S + 1*a + 6add + 1*2`. */
-  double() {
-    let { X: X1, Y: Y1, Z: Z1 } = this, a = _a, A = modP(X1 * X1), B = modP(Y1 * Y1), C2 = modP(2n * Z1 * Z1), D = modP(a * A), x1y1 = M(X1 + Y1), E = M(modP(x1y1 * x1y1) - A - B), G2 = M(D + B), F = M(G2 - C2), H = M(D - B), X3 = modP(E * F), Y3 = modP(G2 * H), T3 = modP(E * H), Z3 = modP(F * G2);
-    return new _Point(X3, Y3, Z3, T3);
-  }
-  /** Point addition. Complete formula. Cost: `8M + 1*k + 8add + 1*2`. */
-  add(other) {
-    let { X: X1, Y: Y1, Z: Z1, T: T1 } = this, { X: X2, Y: Y2, Z: Z2, T: T2 } = apoint(other), a = _a, d = _d, A = modP(X1 * X2), B = modP(Y1 * Y2), C2 = modP(modP(T1 * d) * T2), D = modP(Z1 * Z2), E = M(modP(M(X1 + Y1) * M(X2 + Y2)) - A - B), F = M(D - C2), G2 = M(D + C2), H = M(B - modP(a * A)), X3 = modP(E * F), Y3 = modP(G2 * H), T3 = modP(E * H), Z3 = modP(F * G2);
-    return new _Point(X3, Y3, Z3, T3);
-  }
-  subtract(other) {
-    return this.add(apoint(other).negate());
-  }
-  /**
-   * Point-by-scalar multiplication. Safe mode requires `1 <= n < CURVE.n`.
-   * Unsafe mode additionally permits `n = 0` and returns the identity point for that case.
-   * Uses {@link wNAF} for base point.
-   * Uses fake point to mitigate side-channel leakage.
-   * @param n - scalar by which point is multiplied
-   * @param safe - safe mode guards against timing attacks; unsafe mode is faster
-   */
-  multiply(n2, safe = !0) {
-    if (!safe && n2 === 0n || (assertRange(n2, 1n, N), !safe && this.is0()))
-      return I;
-    if (n2 === 1n)
-      return this;
-    if (this.equals(G))
-      return wNAF(n2).p;
-    let p = I, f = G;
-    for (let d = this; n2 > 0n; d = d.double(), n2 >>= 1n)
-      n2 & 1n ? p = p.add(d) : safe && (f = f.add(d));
-    return p;
-  }
-  multiplyUnsafe(scalar) {
-    return this.multiply(scalar, !1);
-  }
-  /** Convert point to 2d xy affine point. (X, Y, Z) ∋ (x=X/Z, y=Y/Z) */
-  toAffine() {
-    let { X, Y, Z } = this;
-    if (this.equals(I))
-      return { x: 0n, y: 1n };
-    let iz = invert(Z, P);
-    modP(Z * iz) !== 1n && err("invalid inverse");
-    let x = modP(X * iz), y = modP(Y * iz);
-    return { x, y };
-  }
-  toBytes() {
-    let { x, y } = this.toAffine(), b = numTo32bLE(y);
-    return b[31] |= x & 1n ? 128 : 0, b;
-  }
-  toHex() {
-    return bytesToHex(this.toBytes());
-  }
-  clearCofactor() {
-    return this.multiply(big(h), !1);
-  }
-  isSmallOrder() {
-    return this.clearCofactor().is0();
-  }
-  isTorsionFree() {
-    let p = this.multiply(N / 2n, !1).double();
-    return N % 2n && (p = p.add(this)), p.is0();
-  }
-}, G = new Point(Gx, Gy, 1n, M(Gx * Gy)), I = new Point(0n, 1n, 1n, 0n);
-Point.BASE = G;
-Point.ZERO = I;
-var numTo32bLE = (num) => hexToBytes(padh(assertRange(num, 0n, B256), 64)).reverse(), bytesToNumberLE = (b) => big("0x" + bytesToHex(u8fr(abytes(b)).reverse())), pow2 = (x, power) => {
-  let r = x;
-  for (; power-- > 0n; )
-    r = modP(r * r);
-  return r;
-}, pow_2_252_3 = (x) => {
-  let x2 = modP(x * x), b2 = modP(x2 * x), b4 = modP(pow2(b2, 2n) * b2), b5 = modP(pow2(b4, 1n) * x), b10 = modP(pow2(b5, 5n) * b5), b20 = modP(pow2(b10, 10n) * b10), b40 = modP(pow2(b20, 20n) * b20), b80 = modP(pow2(b40, 40n) * b40), b160 = modP(pow2(b80, 80n) * b80), b240 = modP(pow2(b160, 80n) * b80), b250 = modP(pow2(b240, 10n) * b10);
-  return { pow_p_5_8: modP(pow2(b250, 2n) * x), b2 };
-}, RM1 = 0x2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0n, uvRatio = (u, v) => {
-  let v3 = modP(v * modP(v * v)), v7 = modP(modP(v3 * v3) * v), pow3 = pow_2_252_3(modP(u * v7)).pow_p_5_8, x = modP(u * modP(v3 * pow3)), vx2 = modP(v * modP(x * x)), root1 = x, root2 = modP(x * RM1), useRoot1 = vx2 === u, useRoot2 = vx2 === M(-u), noRoot = vx2 === M(-u * RM1);
-  return useRoot1 && (x = root1), (useRoot2 || noRoot) && (x = root2), (M(x) & 1n) === 1n && (x = M(-x)), { isValid: useRoot1 || useRoot2, value: x };
-}, modL_LE = (hash) => modN(bytesToNumberLE(hash)), sha512a = (...m) => Promise.resolve(callHash("sha512Async")(concatBytes(...m))).then(checkDigest), sha512s = (...m) => checkDigest(callHash("sha512")(concatBytes(...m))), hash2extK = (hashed) => {
-  let copy = u8fr(hashed), head = copy.slice(0, 32);
-  head[0] &= 248, head[31] &= 127, head[31] |= 64;
-  let prefix = copy.slice(32, 64), scalar = modL_LE(head), point = G.multiply(scalar), pointBytes = point.toBytes();
-  return { head, prefix, scalar, point, pointBytes };
-}, getExtendedPublicKeyAsync = (secretKey) => sha512a(abytes(secretKey, L)).then(hash2extK), getExtendedPublicKey = (secretKey) => hash2extK(sha512s(abytes(secretKey, L)));
-var getPublicKey = (priv) => getExtendedPublicKey(priv).pointBytes, hashFinishA = (res) => sha512a(res.hashable).then(res.finish);
-var _sign = (e, rBytes, msg) => {
-  let { pointBytes: P2, scalar: s } = e, r = modL_LE(rBytes), R = G.multiply(r).toBytes();
-  return { hashable: concatBytes(R, P2, msg), finish: (hashed) => {
-    let S = modN(r + modL_LE(hashed) * s);
-    return abytes(concatBytes(R, numTo32bLE(S)), 64);
-  } };
-}, signAsync = async (message, secretKey) => {
-  let m = abytes(message), e = await getExtendedPublicKeyAsync(secretKey), rBytes = await sha512a(e.prefix, m);
-  return hashFinishA(_sign(e, rBytes, m));
-};
-var defaultVerifyOpts = { zip215: !0 }, _verify = (sig, msg, publicKey, options = defaultVerifyOpts) => {
-  sig = abytes(sig, 64), msg = abytes(msg), publicKey = abytes(publicKey, L);
-  let { zip215 = !0 } = options, r = sig.subarray(0, L), s = bytesToNumberLE(sig.subarray(L, L * 2)), A, R, SB, hashable = Uint8Array.of(), finished = !1;
-  try {
-    A = Point.fromBytes(publicKey, zip215), R = Point.fromBytes(r, zip215), SB = G.multiply(s, !1), hashable = concatBytes(r, publicKey, msg), finished = !0;
-  } catch {
-  }
-  return { hashable, finish: (hashed) => {
-    if (!finished || !zip215 && A.isSmallOrder())
-      return !1;
-    let k = modL_LE(hashed);
-    return R.add(A.multiply(k, !1)).subtract(SB).clearCofactor().is0();
-  } };
-}, verifyAsync = async (signature, message, publicKey, opts = defaultVerifyOpts) => hashFinishA(_verify(signature, message, publicKey, opts));
-var hashes = {
-  sha512Async: async (message) => {
-    let s = subtle(), m = concatBytes(message);
-    return u8n(await s.digest("SHA-512", m.buffer));
-  },
-  sha512: void 0
-};
-var W = 8, scalarBits = 256, pwindows = Math.ceil(scalarBits / W) + 1, pwindowSize = 2 ** (W - 1), precompute = () => {
-  let points = [], p = G, b = p;
-  for (let w = 0; w < pwindows; w++) {
-    b = p, points.push(b);
-    for (let i = 1; i < pwindowSize; i++)
-      b = b.add(p), points.push(b);
-    p = b.double();
-  }
-  return points;
-}, Gpows, ctneg = (cnd, p) => {
-  let n2 = p.negate();
-  return cnd ? n2 : p;
-}, wNAF = (n2) => {
-  let comp = Gpows || (Gpows = precompute()), p = I, f = G, pow_2_w = 2 ** W, maxNum = pow_2_w, mask = big(pow_2_w - 1), shiftBy = big(W);
-  for (let w = 0; w < pwindows; w++) {
-    let wbits = Number(n2 & mask);
-    n2 >>= shiftBy, wbits > pwindowSize && (wbits -= maxNum, n2 += 1n);
-    let off = w * pwindowSize, offF = off, offP = off + Math.abs(wbits) - 1, isEven = w % 2 !== 0, isNeg = wbits < 0;
-    wbits === 0 ? f = f.add(ctneg(isEven, comp[offF])) : p = p.add(ctneg(isNeg, comp[offP]));
-  }
-  return n2 !== 0n && err("invalid wnaf"), { p, f };
-};
-
-// node_modules/@noble/hashes/_u64.js
-var U32_MASK64 = BigInt(4294967295), _32n = /* @__PURE__ */ BigInt(32);
-function fromBig(n2, le = !1) {
-  return le ? { h: Number(n2 & U32_MASK64), l: Number(n2 >> _32n & U32_MASK64) } : { h: Number(n2 >> _32n & U32_MASK64) | 0, l: Number(n2 & U32_MASK64) | 0 };
-}
-function split(lst, le = !1) {
-  let len = lst.length, Ah = new Uint32Array(len), Al = new Uint32Array(len);
-  for (let i = 0; i < len; i++) {
-    let { h: h2, l } = fromBig(lst[i], le);
-    [Ah[i], Al[i]] = [h2, l];
-  }
-  return [Ah, Al];
-}
-var fromNumH = (n2) => n2 / 2 ** 32 | 0, fromNumL = (n2) => n2 >>> 0;
-function setU64FromNum(view, byteOffset, n2, isLE) {
-  let h2 = fromNumH(n2), l = fromNumL(n2);
-  view.setUint32(byteOffset, isLE ? l : h2, isLE), view.setUint32(byteOffset + 4, isLE ? h2 : l, isLE);
-}
-var shrSH = (h2, _l, s) => h2 >>> s, shrSL = (h2, l, s) => h2 << 32 - s | l >>> s, rotrSH = (h2, l, s) => h2 >>> s | l << 32 - s, rotrSL = (h2, l, s) => h2 << 32 - s | l >>> s, rotrBH = (h2, l, s) => h2 << 64 - s | l >>> s - 32, rotrBL = (h2, l, s) => h2 >>> s - 32 | l << 64 - s;
-function add(Ah, Al, Bh, Bl) {
-  let l = (Al >>> 0) + (Bl >>> 0);
-  return { h: Ah + Bh + (l / 2 ** 32 | 0) | 0, l: l | 0 };
-}
-var add3L = (Al, Bl, Cl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0), add3H = (low, Ah, Bh, Ch) => Ah + Bh + Ch + (low / 2 ** 32 | 0) | 0, add4L = (Al, Bl, Cl, Dl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0), add4H = (low, Ah, Bh, Ch, Dh) => Ah + Bh + Ch + Dh + (low / 2 ** 32 | 0) | 0, add5L = (Al, Bl, Cl, Dl, El) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0) + (El >>> 0), add5H = (low, Ah, Bh, Ch, Dh, Eh) => Ah + Bh + Ch + Dh + Eh + (low / 2 ** 32 | 0) | 0;
-
-// node_modules/@noble/hashes/utils.js
-function isBytes2(a) {
-  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1;
-}
-var atitle = (title) => title ? `"${title}" ` : "";
-function anumber(n2, title = "") {
-  if (typeof n2 != "number")
-    throw new TypeError(atitle(title) + "expected number, got " + typeof n2);
-  if (!Number.isSafeInteger(n2) || n2 < 0)
-    throw new RangeError(atitle(title) + "expected integer >= 0, got " + n2);
-  return n2;
-}
-function abytes2(value, length, title = "") {
-  if (isBytes2(value) && (length === void 0 || value.length === length))
-    return value;
-  length !== void 0 && anumber(length, "length");
-  let bytes = isBytes2(value), ofLen = length !== void 0 ? ` of length ${length}` : "", got = bytes ? `length=${value.length}` : `type=${typeof value}`, message = atitle(title) + "expected Uint8Array" + ofLen + ", got " + got;
-  throw bytes ? new RangeError(message) : new TypeError(message);
-}
-var aobject = (value, label) => {
-  if (value === null || typeof value != "object" || Array.isArray(value))
-    throw new TypeError((label === "object" ? "" : `"${label}" `) + "expected object, got type=" + typeof value);
-};
-function aexists(instance, checkFinished = !0) {
-  if (instance.destroyed)
-    throw new Error("hash was destroyed");
-  if (checkFinished && instance.finished)
-    throw new Error("digest() was already called");
-}
-function aoutput(out, instance) {
-  abytes2(out, void 0, "output");
-  let min = instance.outputLen;
-  if (!(out.length >= min))
-    throw new RangeError('"output" expected length >= ' + min);
-}
-function clean(...arrays) {
-  for (let i = 0; i < arrays.length; i++)
-    arrays[i].fill(0);
-}
-function createView(arr) {
-  return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
-}
-function rotr(word, shift) {
-  return word << 32 - shift | word >>> shift;
-}
-var hasHexBuiltin = /* @ts-ignore */ typeof Uint8Array.from([]).toHex == "function" && typeof Uint8Array.fromHex == "function", hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
-function bytesToHex2(bytes) {
-  if (abytes2(bytes), hasHexBuiltin)
-    return bytes.toHex();
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++)
-    hex += hexes[bytes[i]];
-  return hex;
-}
-function asciiToBase16(ch) {
-  return ch >= 48 && ch <= 57 ? ch - 48 : ch >= 65 && ch <= 70 ? ch - 55 : ch >= 97 && ch <= 102 ? ch - 87 : void 0;
-}
-function hexToBytes2(hex) {
-  if (typeof hex != "string")
-    throw new TypeError("hex string expected, got " + typeof hex);
-  if (hasHexBuiltin)
-    try {
-      return Uint8Array.fromHex(hex);
-    } catch (error) {
-      throw error instanceof SyntaxError ? new RangeError(error.message) : error;
-    }
-  let hl = hex.length, al = hl / 2;
-  if (hl % 2)
-    throw new RangeError("hex string expected, got unpadded hex of length " + hl);
-  let array = new Uint8Array(al);
-  for (let ai = 0, hi = 0; ai < al; ai++, hi += 2) {
-    let n1 = asciiToBase16(hex.charCodeAt(hi)), n2 = asciiToBase16(hex.charCodeAt(hi + 1));
-    if (n1 === void 0 || n2 === void 0) {
-      let char = hex[hi] + hex[hi + 1];
-      throw new RangeError('hex string expected, got non-hex character "' + char + '" at index ' + hi);
-    }
-    array[ai] = n1 * 16 + n2;
-  }
-  return array;
-}
-function concatBytes2(...arrays) {
-  let sum = 0;
-  for (let i = 0; i < arrays.length; i++) {
-    let a = arrays[i];
-    abytes2(a), sum += a.length;
-  }
-  let res = new Uint8Array(sum);
-  for (let i = 0, pad4 = 0; i < arrays.length; i++) {
-    let a = arrays[i];
-    res.set(a, pad4), pad4 += a.length;
-  }
-  return res;
-}
-function checkOpts(defaults, opts, title = "opts") {
-  return aobject(defaults, "defaults"), opts !== void 0 && aobject(opts, title), Object.assign(defaults, opts);
-}
-function createHasher(hashCons, info = {}) {
-  if (typeof hashCons != "function")
-    throw new TypeError('"hashCons" expected function, got type=' + typeof hashCons);
-  info = checkOpts({}, info, "info");
-  let hashC = (msg, opts) => hashCons(opts).update(msg).digest(), tmp = hashCons(void 0);
-  return hashC.outputLen = tmp.outputLen, hashC.blockLen = tmp.blockLen, hashC.canXOF = tmp.canXOF, hashC.create = (opts) => hashCons(opts), Object.assign(hashC, info), Object.freeze(hashC);
-}
-function randomBytes(bytesLength = 32) {
-  anumber(bytesLength, "bytesLength");
-  let cr2 = typeof globalThis == "object" ? globalThis.crypto : null;
-  if (typeof cr2?.getRandomValues != "function")
-    throw new Error("crypto.getRandomValues must be defined");
-  if (bytesLength > 65536)
-    throw new RangeError(`"bytesLength" expected <= 65536, got ${bytesLength}`);
-  return cr2.getRandomValues(new Uint8Array(bytesLength));
-}
-var oidNist = (suffix) => ({
-  // Current NIST hashAlgs suffixes used here fit in one DER subidentifier octet.
-  // Larger suffix values would need base-128 OID encoding and a different length byte.
-  oid: Uint8Array.from([6, 9, 96, 134, 72, 1, 101, 3, 4, 2, suffix])
-});
-
-// node_modules/@noble/hashes/_md.js
-function Chi(a, b, c) {
-  return a & b ^ ~a & c;
-}
-function Maj(a, b, c) {
-  return a & b ^ a & c ^ b & c;
-}
-var HashMD = class {
-  blockLen;
-  outputLen;
-  canXOF = !1;
-  padOffset;
-  isLE;
-  // For partial updates less than block size
-  buffer;
-  view;
-  finished = !1;
-  length = 0;
-  pos = 0;
-  destroyed = !1;
-  constructor(blockLen, outputLen, padOffset, isLE) {
-    this.blockLen = blockLen, this.outputLen = outputLen, this.padOffset = padOffset, this.isLE = isLE, this.buffer = new Uint8Array(blockLen), this.view = createView(this.buffer);
-  }
-  update(data) {
-    aexists(this), abytes2(data);
-    let { view, buffer, blockLen } = this, len = data.length, processed = !1;
-    for (let pos = 0; pos < len; ) {
-      let take = Math.min(blockLen - this.pos, len - pos);
-      if (take === blockLen) {
-        let dataView = createView(data);
-        for (; blockLen <= len - pos; pos += blockLen)
-          this.process(dataView, pos);
-        processed = !0;
-        continue;
-      }
-      buffer.set(pos === 0 && take === len ? data : data.subarray(pos, pos + take), this.pos), this.pos += take, pos += take, this.pos === blockLen && (this.process(view, 0), this.pos = 0, processed = !0);
-    }
-    return this.length += data.length, processed && this.roundClean(), this;
-  }
-  digestInto(out) {
-    aexists(this), aoutput(out, this), this.finished = !0;
-    let { buffer, view, blockLen, isLE } = this, { pos } = this;
-    buffer[pos++] = 128, buffer.fill(0, pos), this.padOffset > blockLen - pos && (this.process(view, 0), buffer.fill(0)), setU64FromNum(view, blockLen - 8, this.length * 8, isLE), this.process(view, 0), this.roundClean();
-    let oview = out === buffer ? view : createView(out), len = this.outputLen, outLen = len / 4, state = this.get();
-    if (len % 4 || outLen > state.length)
-      throw new Error("invalid outputLen");
-    for (let i = 0; i < outLen; i++)
-      oview.setUint32(4 * i, state[i], isLE);
-  }
-  digest() {
-    let { buffer, outputLen } = this;
-    this.digestInto(buffer);
-    let res = buffer.slice(0, outputLen);
-    return this.destroy(), res;
-  }
-  _cloneIntoMeta(to) {
-    let { buffer, length, finished, destroyed, pos } = this;
-    return to.destroyed = destroyed, to.finished = finished, to.length = length, to.pos = pos, pos && to.buffer.set(buffer), to;
-  }
-  clone() {
-    return this._cloneInto();
-  }
-}, SHA256_IV = /* @__PURE__ */ Uint32Array.from([
-  1779033703,
-  3144134277,
-  1013904242,
-  2773480762,
-  1359893119,
-  2600822924,
-  528734635,
-  1541459225
-]);
-var SHA512_IV = /* @__PURE__ */ Uint32Array.from([
-  1779033703,
-  4089235720,
-  3144134277,
-  2227873595,
-  1013904242,
-  4271175723,
-  2773480762,
-  1595750129,
-  1359893119,
-  2917565137,
-  2600822924,
-  725511199,
-  528734635,
-  4215389547,
-  1541459225,
-  327033209
-]);
-
-// node_modules/@noble/hashes/sha2.js
-var SHA256_K = /* @__PURE__ */ Uint32Array.from([
-  1116352408,
-  1899447441,
-  3049323471,
-  3921009573,
-  961987163,
-  1508970993,
-  2453635748,
-  2870763221,
-  3624381080,
-  310598401,
-  607225278,
-  1426881987,
-  1925078388,
-  2162078206,
-  2614888103,
-  3248222580,
-  3835390401,
-  4022224774,
-  264347078,
-  604807628,
-  770255983,
-  1249150122,
-  1555081692,
-  1996064986,
-  2554220882,
-  2821834349,
-  2952996808,
-  3210313671,
-  3336571891,
-  3584528711,
-  113926993,
-  338241895,
-  666307205,
-  773529912,
-  1294757372,
-  1396182291,
-  1695183700,
-  1986661051,
-  2177026350,
-  2456956037,
-  2730485921,
-  2820302411,
-  3259730800,
-  3345764771,
-  3516065817,
-  3600352804,
-  4094571909,
-  275423344,
-  430227734,
-  506948616,
-  659060556,
-  883997877,
-  958139571,
-  1322822218,
-  1537002063,
-  1747873779,
-  1955562222,
-  2024104815,
-  2227730452,
-  2361852424,
-  2428436474,
-  2756734187,
-  3204031479,
-  3329325298
-]), SHA256_W = /* @__PURE__ */ new Uint32Array(64), SHA2_32B = class extends HashMD {
-  // We cannot use array here since array allows indexing by variable
-  // which means optimizer/compiler cannot use registers.
-  // Numeric initializers matter: starting the fields as `undefined` changes
-  // V8's field representation and makes sha256 3x slower (measured).
-  A = 0;
-  B = 0;
-  C = 0;
-  D = 0;
-  E = 0;
-  F = 0;
-  G = 0;
-  H = 0;
-  constructor(outputLen, IV) {
-    super(64, outputLen, 8, !1), this.A = IV[0] | 0, this.B = IV[1] | 0, this.C = IV[2] | 0, this.D = IV[3] | 0, this.E = IV[4] | 0, this.F = IV[5] | 0, this.G = IV[6] | 0, this.H = IV[7] | 0;
-  }
-  get() {
-    let { A, B, C: C2, D, E, F, G: G2, H } = this;
-    return [A, B, C2, D, E, F, G2, H];
-  }
-  // prettier-ignore
-  set(A, B, C2, D, E, F, G2, H) {
-    this.A = A | 0, this.B = B | 0, this.C = C2 | 0, this.D = D | 0, this.E = E | 0, this.F = F | 0, this.G = G2 | 0, this.H = H | 0;
-  }
-  _cloneInto(to) {
-    return (to ||= new this.constructor()).set(...this.get()), this._cloneIntoMeta(to);
-  }
-  process(view, offset) {
-    for (let i = 0; i < 16; i++, offset += 4)
-      SHA256_W[i] = view.getUint32(offset, !1);
-    for (let i = 16; i < 64; i++) {
-      let W15 = SHA256_W[i - 15], W2 = SHA256_W[i - 2], s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ W15 >>> 3, s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ W2 >>> 10;
-      SHA256_W[i] = s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16] | 0;
-    }
-    let { A, B, C: C2, D, E, F, G: G2, H } = this;
-    for (let i = 0; i < 64; i++) {
-      let sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25), T1 = H + sigma1 + Chi(E, F, G2) + SHA256_K[i] + SHA256_W[i] | 0, T2 = (rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22)) + Maj(A, B, C2) | 0;
-      H = G2, G2 = F, F = E, E = D + T1 | 0, D = C2, C2 = B, B = A, A = T1 + T2 | 0;
-    }
-    A = A + this.A | 0, B = B + this.B | 0, C2 = C2 + this.C | 0, D = D + this.D | 0, E = E + this.E | 0, F = F + this.F | 0, G2 = G2 + this.G | 0, H = H + this.H | 0, this.set(A, B, C2, D, E, F, G2, H);
-  }
-  roundClean() {
-    clean(SHA256_W);
-  }
-  destroy() {
-    this.destroyed = !0, this.set(0, 0, 0, 0, 0, 0, 0, 0), clean(this.buffer);
-  }
-}, _SHA256 = class extends SHA2_32B {
-  constructor() {
-    super(32, SHA256_IV);
-  }
-};
-var K512 = split([
-  "0x428a2f98d728ae22",
-  "0x7137449123ef65cd",
-  "0xb5c0fbcfec4d3b2f",
-  "0xe9b5dba58189dbbc",
-  "0x3956c25bf348b538",
-  "0x59f111f1b605d019",
-  "0x923f82a4af194f9b",
-  "0xab1c5ed5da6d8118",
-  "0xd807aa98a3030242",
-  "0x12835b0145706fbe",
-  "0x243185be4ee4b28c",
-  "0x550c7dc3d5ffb4e2",
-  "0x72be5d74f27b896f",
-  "0x80deb1fe3b1696b1",
-  "0x9bdc06a725c71235",
-  "0xc19bf174cf692694",
-  "0xe49b69c19ef14ad2",
-  "0xefbe4786384f25e3",
-  "0x0fc19dc68b8cd5b5",
-  "0x240ca1cc77ac9c65",
-  "0x2de92c6f592b0275",
-  "0x4a7484aa6ea6e483",
-  "0x5cb0a9dcbd41fbd4",
-  "0x76f988da831153b5",
-  "0x983e5152ee66dfab",
-  "0xa831c66d2db43210",
-  "0xb00327c898fb213f",
-  "0xbf597fc7beef0ee4",
-  "0xc6e00bf33da88fc2",
-  "0xd5a79147930aa725",
-  "0x06ca6351e003826f",
-  "0x142929670a0e6e70",
-  "0x27b70a8546d22ffc",
-  "0x2e1b21385c26c926",
-  "0x4d2c6dfc5ac42aed",
-  "0x53380d139d95b3df",
-  "0x650a73548baf63de",
-  "0x766a0abb3c77b2a8",
-  "0x81c2c92e47edaee6",
-  "0x92722c851482353b",
-  "0xa2bfe8a14cf10364",
-  "0xa81a664bbc423001",
-  "0xc24b8b70d0f89791",
-  "0xc76c51a30654be30",
-  "0xd192e819d6ef5218",
-  "0xd69906245565a910",
-  "0xf40e35855771202a",
-  "0x106aa07032bbd1b8",
-  "0x19a4c116b8d2d0c8",
-  "0x1e376c085141ab53",
-  "0x2748774cdf8eeb99",
-  "0x34b0bcb5e19b48a8",
-  "0x391c0cb3c5c95a63",
-  "0x4ed8aa4ae3418acb",
-  "0x5b9cca4f7763e373",
-  "0x682e6ff3d6b2b8a3",
-  "0x748f82ee5defb2fc",
-  "0x78a5636f43172f60",
-  "0x84c87814a1f0ab72",
-  "0x8cc702081a6439ec",
-  "0x90befffa23631e28",
-  "0xa4506cebde82bde9",
-  "0xbef9a3f7b2c67915",
-  "0xc67178f2e372532b",
-  "0xca273eceea26619c",
-  "0xd186b8c721c0c207",
-  "0xeada7dd6cde0eb1e",
-  "0xf57d4f7fee6ed178",
-  "0x06f067aa72176fba",
-  "0x0a637dc5a2c898a6",
-  "0x113f9804bef90dae",
-  "0x1b710b35131c471b",
-  "0x28db77f523047d84",
-  "0x32caab7b40c72493",
-  "0x3c9ebe0a15c9bebc",
-  "0x431d67c49c100d4c",
-  "0x4cc5d4becb3e42b6",
-  "0x597f299cfc657e2a",
-  "0x5fcb6fab3ad6faec",
-  "0x6c44198c4a475817"
-].map((n2) => BigInt(n2))), SHA512_Kh = K512[0], SHA512_Kl = K512[1], SHA512_W_H = /* @__PURE__ */ new Uint32Array(80), SHA512_W_L = /* @__PURE__ */ new Uint32Array(80), SHA2_64B = class extends HashMD {
-  // We cannot use array here since array allows indexing by variable
-  // which means optimizer/compiler cannot use registers.
-  // h -- high 32 bits, l -- low 32 bits
-  // Numeric initializers matter: starting the fields as `undefined` changes
-  // V8's field representation and slows hashing down (measured on sha256).
-  Ah = 0;
-  Al = 0;
-  Bh = 0;
-  Bl = 0;
-  Ch = 0;
-  Cl = 0;
-  Dh = 0;
-  Dl = 0;
-  Eh = 0;
-  El = 0;
-  Fh = 0;
-  Fl = 0;
-  Gh = 0;
-  Gl = 0;
-  Hh = 0;
-  Hl = 0;
-  constructor(outputLen, IV) {
-    super(128, outputLen, 16, !1), this.Ah = IV[0] | 0, this.Al = IV[1] | 0, this.Bh = IV[2] | 0, this.Bl = IV[3] | 0, this.Ch = IV[4] | 0, this.Cl = IV[5] | 0, this.Dh = IV[6] | 0, this.Dl = IV[7] | 0, this.Eh = IV[8] | 0, this.El = IV[9] | 0, this.Fh = IV[10] | 0, this.Fl = IV[11] | 0, this.Gh = IV[12] | 0, this.Gl = IV[13] | 0, this.Hh = IV[14] | 0, this.Hl = IV[15] | 0;
-  }
-  // prettier-ignore
-  get() {
-    let { Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl } = this;
-    return [Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl];
-  }
-  // prettier-ignore
-  set(Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl) {
-    this.Ah = Ah | 0, this.Al = Al | 0, this.Bh = Bh | 0, this.Bl = Bl | 0, this.Ch = Ch | 0, this.Cl = Cl | 0, this.Dh = Dh | 0, this.Dl = Dl | 0, this.Eh = Eh | 0, this.El = El | 0, this.Fh = Fh | 0, this.Fl = Fl | 0, this.Gh = Gh | 0, this.Gl = Gl | 0, this.Hh = Hh | 0, this.Hl = Hl | 0;
-  }
-  _cloneInto(to) {
-    return (to ||= new this.constructor()).set(...this.get()), this._cloneIntoMeta(to);
-  }
-  process(view, offset) {
-    for (let i = 0; i < 16; i++, offset += 4)
-      SHA512_W_H[i] = view.getUint32(offset), SHA512_W_L[i] = view.getUint32(offset += 4);
-    for (let i = 16; i < 80; i++) {
-      let W15h = SHA512_W_H[i - 15] | 0, W15l = SHA512_W_L[i - 15] | 0, s0h = rotrSH(W15h, W15l, 1) ^ rotrSH(W15h, W15l, 8) ^ shrSH(W15h, W15l, 7), s0l = rotrSL(W15h, W15l, 1) ^ rotrSL(W15h, W15l, 8) ^ shrSL(W15h, W15l, 7), W2h = SHA512_W_H[i - 2] | 0, W2l = SHA512_W_L[i - 2] | 0, s1h = rotrSH(W2h, W2l, 19) ^ rotrBH(W2h, W2l, 61) ^ shrSH(W2h, W2l, 6), s1l = rotrSL(W2h, W2l, 19) ^ rotrBL(W2h, W2l, 61) ^ shrSL(W2h, W2l, 6), SUMl = add4L(s0l, s1l, SHA512_W_L[i - 7], SHA512_W_L[i - 16]), SUMh = add4H(SUMl, s0h, s1h, SHA512_W_H[i - 7], SHA512_W_H[i - 16]);
-      SHA512_W_H[i] = SUMh | 0, SHA512_W_L[i] = SUMl | 0;
-    }
-    let { Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl } = this;
-    for (let i = 0; i < 80; i++) {
-      let sigma1h = rotrSH(Eh, El, 14) ^ rotrSH(Eh, El, 18) ^ rotrBH(Eh, El, 41), sigma1l = rotrSL(Eh, El, 14) ^ rotrSL(Eh, El, 18) ^ rotrBL(Eh, El, 41), CHIh = Eh & Fh ^ ~Eh & Gh, CHIl = El & Fl ^ ~El & Gl, T1ll = add5L(Hl, sigma1l, CHIl, SHA512_Kl[i], SHA512_W_L[i]), T1h = add5H(T1ll, Hh, sigma1h, CHIh, SHA512_Kh[i], SHA512_W_H[i]), T1l = T1ll | 0, sigma0h = rotrSH(Ah, Al, 28) ^ rotrBH(Ah, Al, 34) ^ rotrBH(Ah, Al, 39), sigma0l = rotrSL(Ah, Al, 28) ^ rotrBL(Ah, Al, 34) ^ rotrBL(Ah, Al, 39), MAJh = Ah & Bh ^ Ah & Ch ^ Bh & Ch, MAJl = Al & Bl ^ Al & Cl ^ Bl & Cl;
-      Hh = Gh | 0, Hl = Gl | 0, Gh = Fh | 0, Gl = Fl | 0, Fh = Eh | 0, Fl = El | 0, { h: Eh, l: El } = add(Dh | 0, Dl | 0, T1h | 0, T1l | 0), Dh = Ch | 0, Dl = Cl | 0, Ch = Bh | 0, Cl = Bl | 0, Bh = Ah | 0, Bl = Al | 0;
-      let All = add3L(T1l, sigma0l, MAJl);
-      Ah = add3H(All, T1h, sigma0h, MAJh), Al = All | 0;
-    }
-    ({ h: Ah, l: Al } = add(this.Ah | 0, this.Al | 0, Ah | 0, Al | 0)), { h: Bh, l: Bl } = add(this.Bh | 0, this.Bl | 0, Bh | 0, Bl | 0), { h: Ch, l: Cl } = add(this.Ch | 0, this.Cl | 0, Ch | 0, Cl | 0), { h: Dh, l: Dl } = add(this.Dh | 0, this.Dl | 0, Dh | 0, Dl | 0), { h: Eh, l: El } = add(this.Eh | 0, this.El | 0, Eh | 0, El | 0), { h: Fh, l: Fl } = add(this.Fh | 0, this.Fl | 0, Fh | 0, Fl | 0), { h: Gh, l: Gl } = add(this.Gh | 0, this.Gl | 0, Gh | 0, Gl | 0), { h: Hh, l: Hl } = add(this.Hh | 0, this.Hl | 0, Hh | 0, Hl | 0), this.set(Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl);
-  }
-  roundClean() {
-    clean(SHA512_W_H, SHA512_W_L);
-  }
-  destroy() {
-    this.destroyed = !0, clean(this.buffer), this.set(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-  }
-}, _SHA512 = class extends SHA2_64B {
-  constructor() {
-    super(64, SHA512_IV);
-  }
-};
-var sha256 = /* @__PURE__ */ createHasher(
-  () => new _SHA256(),
-  /* @__PURE__ */ oidNist(1)
-);
-var sha512 = /* @__PURE__ */ createHasher(
-  () => new _SHA512(),
-  /* @__PURE__ */ oidNist(3)
-);
-
-// src/security/identity.ts
-function concat(...arrs) {
-  let total = arrs.reduce((n2, a) => n2 + a.length, 0), out = new Uint8Array(total), off = 0;
-  for (let a of arrs)
-    out.set(a, off), off += a.length;
-  return out;
-}
-function toHex(bytes) {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-function deriveDeviceId(publicKey) {
-  return "d-" + toHex(sha256(publicKey));
-}
-hashes.sha512 = sha512;
-function generateIdentity() {
-  let privateKey = randomBytes2(32), publicKey = getPublicKey(privateKey);
-  return { deviceId: deriveDeviceId(publicKey), publicKey, privateKey };
-}
-function identityFromPrivateKey(privateKey) {
-  let publicKey = getPublicKey(privateKey);
-  return { deviceId: deriveDeviceId(publicKey), publicKey, privateKey };
-}
-async function signAsync2(message, privateKey) {
-  return signAsync(message, privateKey);
-}
-async function verifyAsync2(message, signature, publicKey) {
-  try {
-    return await verifyAsync(signature, message, publicKey);
-  } catch {
-    return !1;
-  }
-}
-
-// src/security/revocation.ts
-var RevocationError = class extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-    this.name = "RevocationError";
-  }
-  code;
-}, encoder = new TextEncoder();
-function isNonEmptyString(v) {
-  return typeof v == "string" && v.length > 0;
-}
-function validateRevocationRecord(r) {
-  if (typeof r != "object" || r === null)
-    throw new RevocationError("missing_field", "record is not an object");
-  let rec = r;
-  if (rec.v !== 1)
-    throw new RevocationError("bad_version", `unsupported version ${String(rec.v)}`);
-  for (let key2 of [
-    "revoked_device_id",
-    "revoked_by_device_id"
-  ])
-    if (!isNonEmptyString(rec[key2]))
-      throw new RevocationError("missing_field", `invalid ${key2}`);
-  if (typeof rec.revoked_at_hlc != "number" || !Number.isInteger(rec.revoked_at_hlc) || rec.revoked_at_hlc < 0)
-    throw new RevocationError("bad_hlc", "revoked_at_hlc must be a non-negative integer");
-  if (rec.reason !== void 0 && !isNonEmptyString(rec.reason))
-    throw new RevocationError("missing_field", "invalid reason");
-  if (rec.revoked_after_seq !== void 0 && (typeof rec.revoked_after_seq != "number" || !Number.isInteger(rec.revoked_after_seq) || rec.revoked_after_seq < 0))
-    throw new RevocationError("bad_hlc", "revoked_after_seq must be a non-negative integer");
-  let out = {
-    v: 1,
-    revoked_device_id: rec.revoked_device_id,
-    revoked_by_device_id: rec.revoked_by_device_id,
-    revoked_at_hlc: rec.revoked_at_hlc
-  };
-  return rec.reason !== void 0 && (out.reason = rec.reason), rec.revoked_after_seq !== void 0 && (out.revoked_after_seq = rec.revoked_after_seq), out;
-}
-function canonicalRevocationBytes(record) {
-  let obj = record, parts = Object.keys(obj).filter((k) => obj[k] !== void 0).sort().map(
-    (k) => `${JSON.stringify(k)}:${JSON.stringify(obj[k])}`
-  );
-  return encoder.encode(`{${parts.join(",")}}`);
-}
-async function createRevocation(fields, privateKey) {
-  let record = validateRevocationRecord({ ...fields, v: 1 }), signature = await signAsync2(canonicalRevocationBytes(record), privateKey);
-  return { record, signature };
-}
-async function verifyRevocation(signed, trustStoreLookup) {
-  try {
-    let record;
-    try {
-      record = validateRevocationRecord(signed.record);
-    } catch {
-      return { valid: !1, reason: "malformed" };
-    }
-    if (!(signed.signature instanceof Uint8Array) || signed.signature.length === 0)
-      return { valid: !1, reason: "malformed" };
-    if (record.revoked_by_device_id === record.revoked_device_id)
-      return { valid: !1, reason: "self_signed" };
-    let entry = trustStoreLookup(record.revoked_by_device_id);
-    return entry === void 0 ? { valid: !1, reason: "unknown_revoker" } : entry.status !== "trusted" ? { valid: !1, reason: "revoker_not_trusted" } : await verifyAsync2(
-      canonicalRevocationBytes(record),
-      signed.signature,
-      entry.publicKey
-    ) ? { valid: !0 } : { valid: !1, reason: "bad_signature" };
-  } catch {
-    return { valid: !1, reason: "malformed" };
-  }
-}
-function recordTriple(record) {
-  return {
-    revoked_device_id: record.revoked_device_id,
-    revoked_at_hlc: record.revoked_at_hlc,
-    revoked_by_device_id: record.revoked_by_device_id
-  };
-}
-function shortDeviceId(deviceId) {
-  return deviceId.length > 16 ? deviceId.slice(0, 16) + "\u2026" : deviceId;
-}
-function keysEqual(a, b) {
-  if (a.length !== b.length) return !1;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
-  return diff === 0;
-}
-function canSynchronize(trustStore, peerId, claimedPublicKey) {
-  let entry = trustStore.get(peerId);
-  return entry === void 0 ? "DENY_UNPAIRED" : claimedPublicKey !== void 0 && (deriveDeviceId(claimedPublicKey) !== peerId || !keysEqual(entry.publicKey, claimedPublicKey)) ? "DENY_KEY_MISMATCH" : entry.status === "revoked" ? "DENY_REVOKED" : "ALLOW";
-}
-
-// src/security/revocation_store.ts
-var defaultLog = (line) => console.error(`[tide] ${line}`);
-function bytesEqual(a, b) {
-  if (a.length !== b.length) return !1;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return !1;
-  return !0;
-}
-function dbTrustLookup(db, self2) {
-  let stmt = db.prepare(
-    "SELECT public_key, status FROM peers WHERE device_id = ?"
-  );
-  return (deviceId) => {
-    if (self2 !== void 0 && deviceId === self2.deviceId)
-      return { publicKey: self2.publicKey, status: "trusted" };
-    let row = stmt.get(deviceId);
-    if (row !== void 0)
-      return { publicKey: new Uint8Array(row.public_key), status: row.status };
-  };
-}
-function rowToSigned(row) {
-  try {
-    return { record: validateRevocationRecord(
-      JSON.parse(Buffer.from(row.record_bytes).toString("utf8"))
-    ), signature: new Uint8Array(row.signature) };
-  } catch {
-    return;
-  }
-}
-var RETIRED_CUTOFF = Number.MAX_SAFE_INTEGER;
-function revokedCutoffs(db) {
-  let rows = db.prepare(
-    `SELECT revoked_device_id AS d,
-              COUNT(*) AS total,
-              SUM(CASE WHEN revoked_after_seq >= ${RETIRED_CUTOFF} THEN 1 ELSE 0 END) AS retired,
-              MAX(CASE WHEN revoked_after_seq >= ${RETIRED_CUTOFF} THEN 0 ELSE COALESCE(revoked_after_seq, 0) END) AS finite
-       FROM revocation_records WHERE verification_state = 'valid'
-       GROUP BY revoked_device_id`
-  ).all();
-  return new Map(rows.map((r) => [r.d, r.retired === r.total ? RETIRED_CUTOFF : r.finite]));
-}
-function isKnownRevoked(db, deviceId) {
-  return db.prepare(
-    `SELECT 1 FROM peers WHERE device_id = @id AND status = 'revoked'
-       UNION ALL
-       SELECT 1 FROM revocation_records
-        WHERE revoked_device_id = @id AND verification_state = 'valid'
-       LIMIT 1`
-  ).get({ id: deviceId }) !== void 0;
-}
-function insertRecordStmt(db) {
-  return db.prepare(
-    `INSERT INTO revocation_records
-       (revoked_device_id, revoked_by_device_id, revoked_at_hlc, reason,
-        record_bytes, signature, verification_state, received_at_hlc,
-        revoked_after_seq)
-     VALUES (?, ?, ?, NULL, ?, ?, 'valid', ?, ?)`
-  );
-}
-function deletePendingAboveCutoff(db, producer) {
-  let cutoff = revokedCutoffs(db).get(producer) ?? 0;
-  db.prepare(
-    "DELETE FROM pending_changes WHERE device_id = ? AND local_seq > ?"
-  ).run(producer, cutoff);
-}
-function clearRevokedPeerState(db, deviceId) {
-  db.prepare(
-    `UPDATE peers SET last_endpoint_host = NULL, last_endpoint_port = NULL,
-            last_endpoint_seen = NULL
-     WHERE device_id = ?`
-  ).run(deviceId), db.prepare("DELETE FROM hard_blocks WHERE producer_device_id = ?").run(deviceId), db.prepare("DELETE FROM peer_invalid_tally WHERE producer_device_id = ?").run(deviceId);
-}
-function makeDbRevocationChannel(db, opts) {
-  let log = opts.log ?? defaultLog, lookup = dbTrustLookup(db, {
-    deviceId: opts.selfDeviceId,
-    publicKey: opts.selfPublicKey
-  }), findStored = db.prepare(
-    `SELECT signature FROM revocation_records
-     WHERE revoked_device_id = ? AND revoked_by_device_id = ? AND revoked_at_hlc = ?
-       AND verification_state = 'valid'`
-  );
-  return {
-    queueFor(peer) {
-      let rows = db.prepare(
-        `SELECT r.record_bytes, r.signature FROM revocation_records r
-           WHERE r.verification_state = 'valid'
-             AND r.revoked_device_id != ?
-             AND NOT EXISTS (
-               SELECT 1 FROM revocation_acks a
-               WHERE a.peer_device_id = ?
-                 AND a.revoked_device_id = r.revoked_device_id
-                 AND a.revoked_by_device_id = r.revoked_by_device_id
-                 AND a.revoked_at_hlc = r.revoked_at_hlc)
-           ORDER BY r.received_at_hlc`
-      ).all(peer, peer), out = [];
-      for (let r of rows) {
-        let s = rowToSigned(r);
-        s !== void 0 && out.push(s);
-      }
-      return out;
-    },
-    async acceptInbound(signed, fromPeer) {
-      let from = shortDeviceId(fromPeer), record;
-      try {
-        record = validateRevocationRecord(signed.record);
-      } catch {
-        return log(`revocation: rejected record (malformed) from ${from}`), !1;
-      }
-      let existing = findStored.get(
-        record.revoked_device_id,
-        record.revoked_by_device_id,
-        record.revoked_at_hlc
-      );
-      if (existing !== void 0)
-        return bytesEqual(new Uint8Array(existing.signature), signed.signature) || log(`revocation: rejected record (conflicting_triple) from ${from}`), !1;
-      let verdict = await verifyRevocation({ record, signature: signed.signature }, lookup);
-      if (!verdict.valid)
-        return log(`revocation: rejected record (${verdict.reason}) from ${from}`), !1;
-      let flipped = !1, stored = db.transaction(() => {
-        let revoker = lookup(record.revoked_by_device_id);
-        return revoker === void 0 || revoker.status !== "trusted" ? "untrusted" : findStored.get(
-          record.revoked_device_id,
-          record.revoked_by_device_id,
-          record.revoked_at_hlc
-        ) !== void 0 ? "duplicate" : (insertRecordStmt(db).run(
-          record.revoked_device_id,
-          record.revoked_by_device_id,
-          record.revoked_at_hlc,
-          Buffer.from(canonicalRevocationBytes(record)),
-          Buffer.from(signed.signature),
-          opts.hlcNow(),
-          record.revoked_after_seq ?? null
-        ), flipped = db.prepare(
-          "UPDATE peers SET status = 'revoked' WHERE device_id = ? AND status = 'trusted'"
-        ).run(record.revoked_device_id).changes > 0, clearRevokedPeerState(db, record.revoked_device_id), deletePendingAboveCutoff(db, record.revoked_device_id), "stored");
-      })();
-      if (stored === "duplicate") return !1;
-      if (stored === "untrusted")
-        return log(`revocation: rejected record (revoker_not_trusted) from ${from}`), !1;
-      if (log(
-        `revocation: accepted record for ${shortDeviceId(record.revoked_device_id)} from ${from}`
-      ), flipped)
-        try {
-          opts.onPeerRevoked?.(record.revoked_device_id);
-        } catch {
-        }
-      return !0;
-    },
-    acceptedTriples() {
-      return db.prepare(
-        `SELECT revoked_device_id, revoked_at_hlc, revoked_by_device_id
-             FROM revocation_records WHERE verification_state = 'valid'`
-      ).all().map((t) => ({
-        revoked_device_id: t.revoked_device_id,
-        revoked_at_hlc: t.revoked_at_hlc,
-        revoked_by_device_id: t.revoked_by_device_id
-      }));
-    },
-    recordAck(fromPeer, triples) {
-      if (!Array.isArray(triples)) return;
-      let ins = db.prepare(
-        `INSERT OR IGNORE INTO revocation_acks
-           (peer_device_id, revoked_device_id, revoked_by_device_id, revoked_at_hlc, acked_at)
-         SELECT ?, revoked_device_id, revoked_by_device_id, revoked_at_hlc, ?
-         FROM revocation_records
-         WHERE revoked_device_id = ? AND revoked_by_device_id = ? AND revoked_at_hlc = ?
-           AND verification_state = 'valid'`
-      ), now = Date.now();
-      db.transaction(() => {
-        for (let t of triples)
-          t === null || typeof t != "object" || typeof t.revoked_device_id != "string" || typeof t.revoked_by_device_id != "string" || typeof t.revoked_at_hlc != "number" || ins.run(fromPeer, now, t.revoked_device_id, t.revoked_by_device_id, t.revoked_at_hlc);
-      })();
-    },
-    revokedCutoffs() {
-      return revokedCutoffs(db);
-    }
-  };
-}
-var UnpairError = class extends Error {
-  constructor(code, message) {
-    super(`${code}: ${message}`);
-    this.code = code;
-    this.name = "UnpairError";
-  }
-  code;
-};
-async function unpairLocal(db, opts) {
-  let statusOf = db.prepare("SELECT status FROM peers WHERE device_id = ?"), cutoffOf = db.prepare(
-    "SELECT applied_through FROM applied_upto WHERE producer_device_id = ?"
-  ), readCutoff = () => opts.retired === !0 ? RETIRED_CUTOFF : cutoffOf.get(opts.deviceId)?.applied_through ?? 0;
-  if (opts.deviceId === opts.selfDeviceId)
-    throw new UnpairError("ERR_NOT_PAIRED", "this device cannot unpair itself");
-  for (let attempt = 0; attempt < 5; attempt++) {
-    let pre = statusOf.get(opts.deviceId);
-    if (pre === void 0) throw new UnpairError("ERR_NOT_PAIRED", "device is not paired");
-    if (pre.status === "revoked") return { already: !0 };
-    let hlc = opts.hlcNow(), cutoff = readCutoff(), signed = await createRevocation(
-      {
-        revoked_device_id: opts.deviceId,
-        revoked_by_device_id: opts.selfDeviceId,
-        revoked_at_hlc: hlc,
-        revoked_after_seq: cutoff
-      },
-      opts.privateKey
-    ), result = db.transaction(() => {
-      let row = statusOf.get(opts.deviceId);
-      if (row === void 0) throw new UnpairError("ERR_NOT_PAIRED", "device is not paired");
-      return row.status === "revoked" ? { already: !0 } : readCutoff() !== cutoff ? "retry" : (db.prepare("UPDATE peers SET status = 'revoked' WHERE device_id = ?").run(opts.deviceId), insertRecordStmt(db).run(
-        signed.record.revoked_device_id,
-        signed.record.revoked_by_device_id,
-        signed.record.revoked_at_hlc,
-        Buffer.from(canonicalRevocationBytes(signed.record)),
-        Buffer.from(signed.signature),
-        hlc,
-        cutoff
-      ), clearRevokedPeerState(db, opts.deviceId), db.prepare(
-        "DELETE FROM pending_changes WHERE device_id = ? AND local_seq > ?"
-      ).run(opts.deviceId, cutoff), opts.beforeCommit?.(), { already: !1, triple: recordTriple(signed.record), cutoff });
-    })();
-    if (result !== "retry") return result;
-  }
-  throw new UnpairError("ERR_BUSY", "the device is still syncing; try again");
-}
-function listRemovedDevices(db, selfDeviceId) {
-  let revoked = db.prepare(
-    "SELECT device_id, display_name, announced_name FROM peers WHERE status = 'revoked' ORDER BY device_id"
-  ).all(), trusted = db.prepare(
-    "SELECT device_id, display_name, announced_name FROM peers WHERE status = 'trusted' ORDER BY paired_at, device_id"
-  ).all(), removedLabels = deviceNameViews(revoked, selfDeviceId), toldLabels = new Map(
-    deviceNameViews(trusted, selfDeviceId).map((v) => [v.device_id, v.label])
-  ), removedAt = db.prepare(
-    `SELECT COALESCE(
-        (SELECT MIN(revoked_at_hlc) FROM revocation_records
-          WHERE revoked_device_id = @d AND revoked_by_device_id = @self
-            AND verification_state = 'valid'),
-        (SELECT MIN(received_at_hlc) FROM revocation_records
-          WHERE revoked_device_id = @d AND verification_state = 'valid')) AS t`
-  ), acked = db.prepare(
-    `SELECT 1 FROM revocation_acks a JOIN revocation_records r
-       ON r.revoked_device_id = a.revoked_device_id
-      AND r.revoked_by_device_id = a.revoked_by_device_id
-      AND r.revoked_at_hlc = a.revoked_at_hlc
-     WHERE a.peer_device_id = ? AND r.revoked_device_id = ? LIMIT 1`
-  );
-  return revoked.map((p, i) => ({
-    device_id: p.device_id,
-    label: removedLabels[i].label,
-    removed_at: removedAt.get({ d: p.device_id, self: selfDeviceId })?.t ?? 0,
-    told: trusted.filter((t) => t.device_id !== p.device_id).map((t) => ({
-      device_id: t.device_id,
-      label: toldLabels.get(t.device_id),
-      done: acked.get(t.device_id, p.device_id) !== void 0
-    }))
-  }));
 }
 
 // src/sync/record_limits.ts
@@ -3329,9 +2137,9 @@ function neededRanges(k, advertised, selfDeviceId) {
 // src/persistence/database.ts
 function openDatabase(opts) {
   let db = new Database(opts.path);
-  return db.pragma("journal_mode = WAL"), db.pragma("synchronous = FULL"), db.pragma("foreign_keys = ON"), initializeSchema(db), db;
+  return db.pragma("journal_mode = WAL"), db.pragma("synchronous = FULL"), db.pragma("foreign_keys = ON"), initializeSchema(db, opts.selfDeviceId), db;
 }
-function initializeSchema(db) {
+function initializeSchema(db, selfDeviceId) {
   let row;
   try {
     row = db.prepare("SELECT version FROM schema_version").get();
@@ -3342,14 +2150,14 @@ function initializeSchema(db) {
     db.transaction(() => {
       db.exec(DDL), db.prepare(
         "INSERT INTO schema_version (version, applied_at_hlc) VALUES (?, ?)"
-      ).run(15, Date.now());
+      ).run(16, Date.now());
     })();
   else {
-    if (row.version > 15)
+    if (row.version > 16)
       throw new Error(
-        `database schema_version ${row.version} newer than supported ${15}`
+        `database schema_version ${row.version} newer than supported ${16}`
       );
-    row.version === 15 ? (db.transaction(() => ensureReminderColumnsV7(db))(), db.transaction(() => ensureRevocationSchemaV9(db))(), db.transaction(() => ensurePeerNamesSchemaV10(db))(), db.transaction(() => ensureHeldChangesSchema(db))(), db.transaction(() => ensureLocalOnlyTablesV12(db))(), db.transaction(() => ensureReminderTimeSchemaV13(db))(), db.transaction(() => ensureLocalNoticesV14(db))(), db.transaction(() => ensureStorageSchemaV15(db))()) : row.version < 15 && db.transaction(() => {
+    row.version === 16 ? (db.transaction(() => ensureReminderColumnsV7(db))(), db.transaction(() => ensurePeerNamesSchemaV10(db))(), db.transaction(() => ensureHeldChangesSchema(db))(), db.transaction(() => ensureLocalOnlyTablesV12(db))(), db.transaction(() => ensureReminderTimeSchemaV13(db))(), db.transaction(() => ensureLocalNoticesV14(db))(), db.transaction(() => ensureStorageSchemaV15(db))(), db.transaction(() => ensureDirectLinkV16(db, selfDeviceId))()) : row.version < 16 && db.transaction(() => {
       if (row.version < 2 && db.exec(`CREATE TABLE IF NOT EXISTS skipped_seqs (
           producer_device_id TEXT NOT NULL,
           local_seq          INTEGER NOT NULL CHECK (local_seq > 0),
@@ -3389,7 +2197,7 @@ function initializeSchema(db) {
               -- start_date (legacy shell-store rows carry utc_* = 0 and their
               -- truth lives in the date columns themselves).
               AND strftime('%Y-%m-%d', (utc_end_ms - 1) / 1000, 'unixepoch', 'localtime') >= start_date;
-          `), ensureReminderColumnsV7(db), row.version <= 9 && ensureRevocationSchemaV9(db), row.version < 10 && ensurePeerNamesSchemaV10(db), row.version < 11 && ensureHeldChangesSchema(db), row.version < 12 && ensureLocalOnlyTablesV12(db), row.version <= 13 && ensureReminderTimeSchemaV13(db), row.version < 14 && ensureLocalNoticesV14(db), row.version < 15 && ensureStorageSchemaV15(db), db.prepare("UPDATE schema_version SET version = ?").run(15);
+          `), ensureReminderColumnsV7(db), row.version < 10 && ensurePeerNamesSchemaV10(db), row.version < 11 && ensureHeldChangesSchema(db), row.version < 12 && ensureLocalOnlyTablesV12(db), row.version <= 13 && ensureReminderTimeSchemaV13(db), row.version < 14 && ensureLocalNoticesV14(db), row.version < 15 && ensureStorageSchemaV15(db), ensureDirectLinkV16(db, selfDeviceId), db.prepare("UPDATE schema_version SET version = ?").run(16);
     })();
   }
 }
@@ -3462,26 +2270,26 @@ function ensureReminderColumnsV7(db) {
   let evCols = colsOf("events");
   evCols.length > 0 && !evCols.includes("all_day_reminder_time") && db.exec("ALTER TABLE events ADD COLUMN all_day_reminder_time TEXT");
 }
-function ensureRevocationSchemaV9(db) {
-  db.exec(`CREATE TABLE IF NOT EXISTS revocation_records (
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    reason               TEXT,
-    record_bytes         BLOB NOT NULL,
-    signature            BLOB NOT NULL,
-    verification_state   TEXT NOT NULL CHECK
-                         (verification_state IN ('pending','valid','invalid')),
-    received_at_hlc      INTEGER NOT NULL,
-    revoked_after_seq    INTEGER,
-    PRIMARY KEY (revoked_device_id, revoked_by_device_id, revoked_at_hlc))`), db.prepare("PRAGMA table_info(revocation_records)").all().map((c) => c.name).includes("revoked_after_seq") || db.exec("ALTER TABLE revocation_records ADD COLUMN revoked_after_seq INTEGER"), db.exec(`CREATE TABLE IF NOT EXISTS revocation_acks (
-    peer_device_id       TEXT NOT NULL,
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    acked_at             INTEGER NOT NULL,
-    PRIMARY KEY (peer_device_id, revoked_device_id, revoked_by_device_id,
-                 revoked_at_hlc))`);
+function ensureDirectLinkV16(db, selfDeviceId) {
+  let has = (t) => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t) !== void 0;
+  if (has("peers")) {
+    if (db.prepare("PRAGMA table_info(peers)").all().map((c) => c.name).includes("revoked_at") || db.exec("ALTER TABLE peers ADD COLUMN revoked_at INTEGER"), has("revocation_records")) {
+      if (selfDeviceId === void 0 && db.prepare("SELECT COUNT(*) AS n FROM revocation_records").get().n > 0)
+        throw new Error("schema 16 upgrade refused: this database holds revocation records and no device id was given");
+      let rows = db.prepare("SELECT device_id, status FROM peers").all(), own = db.prepare(
+        `SELECT MIN(revoked_at_hlc) AS t FROM revocation_records
+          WHERE revoked_device_id = ? AND revoked_by_device_id = ? AND verification_state = 'valid'`
+      ), any = db.prepare(
+        "SELECT COUNT(*) AS n FROM revocation_records WHERE revoked_device_id = ? AND verification_state = 'valid'"
+      ), set = db.prepare("UPDATE peers SET status = ?, revoked_at = ? WHERE device_id = ?");
+      for (let r of rows) {
+        let t = selfDeviceId === void 0 ? null : own.get(r.device_id, selfDeviceId).t;
+        t !== null ? set.run("revoked", t, r.device_id) : r.status === "revoked" && any.get(r.device_id).n >= 1 && set.run("trusted", null, r.device_id);
+      }
+    }
+    db.exec("UPDATE peers SET revoked_at = 0 WHERE status = 'revoked' AND revoked_at IS NULL");
+  }
+  db.exec("DROP TABLE IF EXISTS revocation_records; DROP TABLE IF EXISTS revocation_acks;");
 }
 function ensurePeerNamesSchemaV10(db) {
   if (!(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peers'").get() !== void 0) || db.prepare("PRAGMA table_info(peers)").all().map(
@@ -3647,14 +2455,14 @@ var NotApplicableYet = class extends Error {
   reason;
 }, DUPLICATE_DIFFERENT_CONTENT_REASON = "duplicate_seq_different_content", DEPENDS_ON_QUARANTINED_REASON = "depends_on_quarantined_change", WAITING_ON_CHANGE_REASON = "waiting_on_change";
 function prerequisiteState(db, record, opts = {}) {
-  let cutoffs = revokedCutoffs(db), appliedRow = db.prepare(
+  let appliedRow = db.prepare(
     "SELECT applied_through AS v FROM applied_upto WHERE producer_device_id = ?"
   ), heldRow = db.prepare("SELECT MAX(local_seq) AS v FROM changes WHERE device_id = ?"), skippedRow = db.prepare(
     "SELECT 1 FROM skipped_seqs WHERE producer_device_id = ? AND local_seq = ?"
   ), missingOrigin = null, need = /* @__PURE__ */ new Map();
   for (let [origin, seq] of Object.entries(record.causality_clock)) {
-    let n2 = origin === record.device_id ? record.local_seq - 1 : seq, cutoff = cutoffs.get(origin);
-    cutoff !== void 0 && (n2 = Math.min(n2, cutoff)), n2 > 0 && need.set(origin, n2);
+    let n2 = origin === record.device_id ? record.local_seq - 1 : seq;
+    n2 > 0 && need.set(origin, n2);
   }
   !need.has(record.device_id) && record.local_seq > 1 && need.set(record.device_id, record.local_seq - 1);
   for (let [origin, n2] of need) {
@@ -4472,25 +3280,6 @@ function readAppliedUpto(db) {
   for (let r of rows) out[r.d] = r.a;
   return out;
 }
-function heldCutoffs(db) {
-  return db.prepare(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revocation_records'"
-  ).get() === void 0 ? /* @__PURE__ */ new Map() : revokedCutoffs(db);
-}
-function refusesDeclaredFrontier(declared, cutoffs) {
-  if (cutoffs.size === 0) return !1;
-  if (typeof declared != "object" || declared === null || Array.isArray(declared))
-    return !0;
-  for (let [producer, cutoff] of cutoffs) {
-    if (!Object.prototype.hasOwnProperty.call(declared, producer)) continue;
-    let v = declared[producer];
-    if (typeof v != "number" || !Number.isInteger(v) || v < 0 || v > cutoff) return !0;
-  }
-  return !1;
-}
-function declaredFrontier(declared, producer) {
-  return declared === void 0 || !Object.prototype.hasOwnProperty.call(declared, producer) ? 0 : declared[producer] ?? 0;
-}
 var COMMIT_PAGE = 256, nextStreamId = 1, SnapshotStream = class {
   constructor(db) {
     this.db = db;
@@ -4513,8 +3302,6 @@ var COMMIT_PAGE = 256, nextStreamId = 1, SnapshotStream = class {
   head;
   /** Check and stage one message of the stream. */
   add(snapshot2) {
-    if (refusesDeclaredFrontier(snapshot2.applied_upto, heldCutoffs(this.db)))
-      return this.discard(), "declined";
     let clockKey = canonicalJson2(snapshot2.snapshot_clock), declaredKey = snapshot2.applied_upto === void 0 ? "" : canonicalJson2(snapshot2.applied_upto);
     if (this.head === void 0)
       this.head = {
@@ -4608,7 +3395,6 @@ var COMMIT_PAGE = 256, nextStreamId = 1, SnapshotStream = class {
       VALUES (@entity_id, @entity_type, @producer_device_id, @seq, @causality_clock, @deleted_at_hlc)
       ON CONFLICT(entity_id, producer_device_id, seq) DO NOTHING`), deleteEvent = db.prepare("DELETE FROM events WHERE event_id = ?"), advances = [];
     db.transaction(() => {
-      let cutoffs = heldCutoffs(db);
       db.exec(`
         CREATE TEMP TABLE IF NOT EXISTS stage_entities (
           entity_id TEXT PRIMARY KEY, entity_type TEXT, data TEXT)`);
@@ -4705,8 +3491,8 @@ var COMMIT_PAGE = 256, nextStreamId = 1, SnapshotStream = class {
           insertTombstone.run(t), result.inheritedTombstones++;
         after = rows[rows.length - 1].rowid;
       }
-      for (let [d, raw] of Object.entries(snapshotClock)) {
-        let cutoff = cutoffs.get(d), s = cutoff === void 0 ? raw : Math.min(raw, cutoff, declaredFrontier(head.applied_upto, d)), current = db.prepare("SELECT applied_through FROM applied_upto WHERE producer_device_id = ?").get(d)?.applied_through ?? 0;
+      for (let [d, s] of Object.entries(snapshotClock)) {
+        let current = db.prepare("SELECT applied_through FROM applied_upto WHERE producer_device_id = ?").get(d)?.applied_through ?? 0;
         db.prepare(`
           INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?)
           ON CONFLICT(producer_device_id) DO UPDATE SET applied_through = excluded.applied_through`).run(
@@ -4839,9 +3625,6 @@ function resolveOfferRace(myDeviceId, peerDeviceId) {
 }
 
 // src/sync/sync_engine.ts
-function sigToHex(sig) {
-  return Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
-}
 var SYNC_IDLE_TIMEOUT_MS = 15e3, DRAIN_POST_ACK_POLLS = 10, IDLE_TICK = /* @__PURE__ */ Symbol("pkg4-idle-timeout"), SyncIdleTimeoutError = class extends Error {
   constructor(phase, idleMs) {
     super(
@@ -4853,14 +3636,7 @@ var SYNC_IDLE_TIMEOUT_MS = 15e3, DRAIN_POST_ACK_POLLS = 10, IDLE_TICK = /* @__PU
   }
   phase;
   idleMs;
-};
-function sigFromHex(hex) {
-  let out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++)
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return out;
-}
-var PeerRevokedCutoff = class extends Error {
+}, PeerRevokedCutoff = class extends Error {
   constructor() {
     super("session ended: the peer was revoked during this session"), this.name = "PeerRevokedCutoff";
   }
@@ -4997,7 +3773,7 @@ function createSyncEngine(deps) {
     }
   }
   async function runSessionInner(transport, stats) {
-    sessionDedup = new OfferDedup(), gapRounds = 0, stashed.length = 0, peerAckSeen = !1, revocationAckDue = !1, snapshotStreamDeclined = !1, seedSelfAppliedFrontier(), gcZombiePending(), clearBudgetMarks(deps.db, deps.selfDeviceId);
+    sessionDedup = new OfferDedup(), gapRounds = 0, stashed.length = 0, peerAckSeen = !1, snapshotStreamDeclined = !1, seedSelfAppliedFrontier(), gcZombiePending(), clearBudgetMarks(deps.db, deps.selfDeviceId);
     let hello = {
       v: 1,
       type: "HELLO",
@@ -5011,10 +3787,10 @@ function createSyncEngine(deps) {
     );
     assertServableUpto(peerHello.servable_upto), checkRestoreRule(peerHello), advancePeerKnowledge(peerHello.device_clock);
     let peerKey = deps.peerDeviceId ?? derivePeerKey(peerHello.device_clock);
-    triggers.resetStreak(peerKey), noteHelloClockAnomaly(peerHello.device_clock, peerKey, stats), await pushRevocationQueue(transport, stats);
+    triggers.resetStreak(peerKey), noteHelloClockAnomaly(peerHello.device_clock, peerKey, stats);
     let target = pullTarget(peerHello.servable_upto), neededTotal = missingNumbers(target), unservable = 0, interrupted, missingBefore = neededTotal;
     for (; ; ) {
-      let ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId)).filter(
+      let ranges = neededRanges(holder.knowledge, target, deps.selfDeviceId).filter(
         (r) => r.device_id === deps.selfDeviceId || isExcludedFromPull(deps.db, r.device_id) === void 0
       );
       if (ranges.length === 0) break;
@@ -5145,22 +3921,18 @@ function createSyncEngine(deps) {
         return noteAck(msg, stats), barrierMode ? (await drainPostAck(nextMessage2, transport, stats), !0) : !1;
       case "HELLO":
         return advancePeerKnowledge(msg.device_clock), !1;
-      case "REVOCATION_RECORDS":
-        return await handleRevocationRecords(msg, transport, stats), !1;
-      case "REVOCATIONS_ACK":
-        return handleRevocationsAck(msg), !1;
       default:
         return !1;
     }
   }
   async function drainPostAck(nextMessage2, transport, stats) {
     for (let poll = 0; poll < DRAIN_POST_ACK_POLLS; poll++) {
-      let msg = revocationAckDue ? await receiveIdleBounded(() => nextMessage2(transport), "serve/barrier") : await receiveWithTimeout(() => nextMessage2(transport), 5);
+      let msg = await receiveWithTimeout(() => nextMessage2(transport), 5);
       if (msg === null) return;
-      msg.type === "CHANGES_REQUEST" ? await answerRequest(transport, msg, stats, !0) : msg.type === "CHANGES_BATCH" ? (applyBatch(msg.changes, stats), await yieldToEventLoop()) : msg.type === "CHANGES_ACK" ? noteAck(msg, stats) : msg.type === "HELLO" ? advancePeerKnowledge(msg.device_clock) : msg.type === "REVOCATION_RECORDS" ? await handleRevocationRecords(msg, transport, stats) : msg.type === "REVOCATIONS_ACK" ? handleRevocationsAck(msg) : msg.type === "FULL_STATE_SNAPSHOT" ? applyIncomingSnapshot(msg, stats) : msg.type;
+      msg.type === "CHANGES_REQUEST" ? await answerRequest(transport, msg, stats, !0) : msg.type === "CHANGES_BATCH" ? (applyBatch(msg.changes, stats), await yieldToEventLoop()) : msg.type === "CHANGES_ACK" ? noteAck(msg, stats) : msg.type === "HELLO" ? advancePeerKnowledge(msg.device_clock) : msg.type === "FULL_STATE_SNAPSHOT" ? applyIncomingSnapshot(msg, stats) : msg.type;
     }
   }
-  let peerAckSeen = !1, revocationAckDue = !1, stashed = [], snapshotStreamDeclined = !1, snapshotStream;
+  let peerAckSeen = !1, stashed = [], snapshotStreamDeclined = !1, snapshotStream;
   function dropSnapshotStream() {
     snapshotStream?.discard(), snapshotStream = void 0;
   }
@@ -5189,7 +3961,7 @@ function createSyncEngine(deps) {
         if (msg.request_id !== requestId)
           throw new Error("protocol violation: CHANGES_END does not belong to the open request");
         return { kind: "end", unservable: checkEnd(msg, asked, batchRecords) };
-      } else msg.type === "CHANGES_REQUEST" ? await answerRequest(transport, msg, stats, !1) : msg.type === "HELLO" ? advancePeerKnowledge(msg.device_clock) : msg.type === "CHANGES_ACK" ? noteAck(msg, stats) : msg.type === "FULL_STATE_OFFER" ? await handleIncomingOffer(msg, nextMessage2, transport, stats) : msg.type === "FULL_STATE_SNAPSHOT" ? applyIncomingSnapshot(msg, stats) : msg.type === "REVOCATION_RECORDS" ? await handleRevocationRecords(msg, transport, stats) : msg.type === "REVOCATIONS_ACK" && handleRevocationsAck(msg);
+      } else msg.type === "CHANGES_REQUEST" ? await answerRequest(transport, msg, stats, !1) : msg.type === "HELLO" ? advancePeerKnowledge(msg.device_clock) : msg.type === "CHANGES_ACK" ? noteAck(msg, stats) : msg.type === "FULL_STATE_OFFER" ? await handleIncomingOffer(msg, nextMessage2, transport, stats) : msg.type === "FULL_STATE_SNAPSHOT" && applyIncomingSnapshot(msg, stats);
     }
   }
   function checkEnd(end, asked, batchRecords) {
@@ -5285,12 +4057,9 @@ function createSyncEngine(deps) {
     return found;
   }
   function pullTarget(servable) {
-    let cutoffs = currentCutoffs(), out = {};
-    for (let [d, n2] of Object.entries(servable)) {
-      if (d !== deps.selfDeviceId && isExcludedFromPull(deps.db, d) !== void 0) continue;
-      let c = cutoffs.get(d);
-      out[d] = c === void 0 ? n2 : Math.min(n2, c);
-    }
+    let out = {};
+    for (let [d, n2] of Object.entries(servable))
+      d !== deps.selfDeviceId && isExcludedFromPull(deps.db, d) !== void 0 || (out[d] = n2);
     return out;
   }
   function missingNumbers(target) {
@@ -5304,46 +4073,6 @@ function createSyncEngine(deps) {
       total += n2;
     }
     return total;
-  }
-  function revocations() {
-    return deps.revocations;
-  }
-  async function pushRevocationQueue(transport, stats) {
-    let ch = revocations();
-    if (ch === void 0) return;
-    let peer = deps.peerDeviceId ?? "unknown", queued = ch.queueFor(peer);
-    queued.length !== 0 && (await transport.send({
-      v: 1,
-      type: "REVOCATION_RECORDS",
-      records: queued.map((s) => ({
-        record: s.record,
-        signature_hex: sigToHex(s.signature)
-      }))
-    }), revocationAckDue = !0, stats.sent++);
-  }
-  async function handleRevocationRecords(msg, transport, stats) {
-    let ch = revocations();
-    if (ch === void 0) return;
-    let peer = deps.peerDeviceId ?? "unknown", namesPeer = !1;
-    for (let wire of Array.isArray(msg.records) ? msg.records : []) {
-      if (wire === null || typeof wire != "object" || typeof wire.signature_hex != "string")
-        continue;
-      await ch.acceptInbound(
-        { record: wire.record, signature: sigFromHex(wire.signature_hex) },
-        peer
-      ) && deps.peerDeviceId !== void 0 && wire.record?.revoked_device_id === deps.peerDeviceId && (namesPeer = !0);
-    }
-    if (namesPeer) throw new PeerRevokedCutoff();
-    await transport.send({
-      v: 1,
-      type: "REVOCATIONS_ACK",
-      accepted: ch.acceptedTriples()
-    }), stats.sent++;
-  }
-  function handleRevocationsAck(msg) {
-    revocationAckDue = !1;
-    let ch = revocations();
-    ch !== void 0 && ch.recordAck(deps.peerDeviceId ?? "unknown", msg.accepted);
   }
   async function emitFullStateOffer(transport, stats, userInitiated = !1, reason) {
     await transport.send({
@@ -5389,15 +4118,13 @@ function createSyncEngine(deps) {
       stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1, msg.final && (snapshotStreamDeclined = !1);
       return;
     }
-    snapshotStream ??= new SnapshotStream(deps.db);
-    let outcome = snapshotStream.add({
+    if (snapshotStream ??= new SnapshotStream(deps.db), snapshotStream.add({
       snapshot_clock: msg.snapshot_clock,
       applied_upto: msg.applied_upto,
       entities: msg.entities,
       tombstones: msg.tombstones ?? []
-    });
-    if (outcome !== "staged") {
-      snapshotStream = void 0, outcome === "declined" && (stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1), snapshotStreamDeclined = msg.final !== !0;
+    }) !== "staged") {
+      snapshotStream = void 0, snapshotStreamDeclined = msg.final !== !0;
       return;
     }
     if (msg.final !== !0) return;
@@ -5407,10 +4134,6 @@ function createSyncEngine(deps) {
     stats.receivedApplied += result.appliedEntities, stats.snapshotDeletions = (stats.snapshotDeletions ?? 0) + result.absenceTombstones + result.inheritedTombstones;
   }
   async function acceptOffer(offer, getNext, transport, stats) {
-    if (refusesDeclaredFrontier(offer.applied_upto, heldCutoffs(deps.db))) {
-      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      return;
-    }
     await transport.send({
       v: 1,
       type: "FULL_STATE_ACCEPT",
@@ -5504,26 +4227,8 @@ function createSyncEngine(deps) {
     }
     return null;
   }
-  function currentCutoffs() {
-    return deps.revocations?.revokedCutoffs?.() ?? /* @__PURE__ */ new Map();
-  }
-  function clampRevoked(ranges) {
-    let cutoffs = currentCutoffs();
-    if (cutoffs.size === 0) return ranges;
-    let out = [];
-    for (let r of ranges) {
-      let c = cutoffs.get(r.device_id);
-      if (c === void 0) {
-        out.push(r);
-        continue;
-      }
-      let hi = Math.min(r.hi, c);
-      r.lo <= hi && out.push({ device_id: r.device_id, lo: r.lo, hi });
-    }
-    return out;
-  }
-  function assertPeerNotRevoked(cutoffs = currentCutoffs()) {
-    if (deps.peerDeviceId !== void 0 && cutoffs.has(deps.peerDeviceId))
+  function assertPeerNotRevoked() {
+    if (deps.peerDeviceId !== void 0 && deps.isPeerRevoked?.(deps.peerDeviceId) === !0)
       throw new PeerRevokedCutoff();
   }
   function storageRefusal(usable2, charge) {
@@ -5539,29 +4244,20 @@ function createSyncEngine(deps) {
     return raw.change_id === `${usable2.origin}:${usable2.seq}` && (stub.change_id = `${usable2.origin}:${usable2.seq}`), stub;
   }
   function applyBatch(changes, stats) {
-    let cutoffs = currentCutoffs();
-    assertPeerNotRevoked(cutoffs);
+    assertPeerNotRevoked();
     let refusedPerOrigin = /* @__PURE__ */ new Map();
     try {
-      applyBatchRecords(changes, stats, cutoffs, refusedPerOrigin);
+      applyBatchRecords(changes, stats, refusedPerOrigin);
     } finally {
       for (let [origin, n2] of refusedPerOrigin) countRefused(deps.db, origin, n2);
     }
   }
-  function applyBatchRecords(changes, stats, cutoffs, refusedPerOrigin) {
+  function applyBatchRecords(changes, stats, refusedPerOrigin) {
     for (let raw of changes) {
       let rawDevice = raw?.device_id, producer = typeof rawDevice == "string" && rawDevice.length > 0 ? rawDevice : deps.peerDeviceId ?? "unknown";
       if (isHardBlocked(producer)) {
         stats.receivedDroppedBlocked = (stats.receivedDroppedBlocked ?? 0) + 1;
         continue;
-      }
-      let revokedCutoff = cutoffs.get(producer);
-      if (revokedCutoff !== void 0) {
-        let seq = raw?.local_seq;
-        if (typeof seq == "number" && Number.isInteger(seq) && seq > revokedCutoff) {
-          stats.receivedRejectedRevoked = (stats.receivedRejectedRevoked ?? 0) + 1;
-          continue;
-        }
       }
       if (misbehavior.isIntakeDropped(producer)) {
         misbehavior.recordDropped(producer), stats.receivedDroppedIntake++;
@@ -5625,12 +4321,9 @@ function createSyncEngine(deps) {
     retryHeld(stats);
   }
   function retryHeld(stats) {
-    let cutoffs = currentCutoffs();
     for (; ; ) {
       let progress = !1;
       for (let record of [...sessionHeld.values()]) {
-        let cutoff = cutoffs.get(record.device_id);
-        if (cutoff !== void 0 && record.local_seq > cutoff) continue;
         let outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity, { self: deps.selfDeviceId });
         outcome !== "not_applicable" && (sessionHeld.delete(heldKey(record)), progress = !0, outcome === "applied" ? stats.receivedApplied++ : outcome === "buffered" ? stats.receivedBuffered++ : outcome === "quarantined" ? stats.receivedQuarantined++ : outcome === "target_gone" ? stats.receivedTargetGone = (stats.receivedTargetGone ?? 0) + 1 : stats.receivedDuplicate++);
       }
@@ -6231,7 +4924,7 @@ var EventCore = class {
     return this.hlc.now();
   }
   constructor(dbPath, deviceId, opts = {}) {
-    this.dbPath = dbPath, this.db = openDatabase({ path: dbPath }), this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath), registerSelfDevice(this.db, this.deviceId), opts.silentDefaultCalendar === !0 ? this.ensureDefaultCalendarSilently() : this.ensureDefaultCalendar();
+    this.dbPath = dbPath, this.db = openDatabase({ path: dbPath, selfDeviceId: deviceId }), this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath), registerSelfDevice(this.db, this.deviceId), opts.silentDefaultCalendar === !0 ? this.ensureDefaultCalendarSilently() : this.ensureDefaultCalendar();
   }
   /**
    * A2 (Start fresh): the first start of a NEW identity writes no change at all (its calendar must hold exactly what
@@ -6992,6 +5685,793 @@ import { createServer, connect } from "node:net";
 import { existsSync as existsSync2, readFileSync as readFileSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { join } from "node:path";
 import { networkInterfaces } from "node:os";
+
+// src/security/identity.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+
+// node_modules/@noble/ed25519/index.js
+var ed25519_CURVE = Object.freeze({
+  p: 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffedn,
+  n: 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3edn,
+  h: 8n,
+  a: 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffecn,
+  d: 0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3n,
+  Gx: 0x216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51an,
+  Gy: 0x6666666666666666666666666666666666666666666666666666666666666658n
+}), { p: P, n: N, Gx, Gy, a: _a, d: _d, h } = ed25519_CURVE, L = 32, captureTrace = (...args) => {
+  "captureStackTrace" in Error && typeof Error.captureStackTrace == "function" && Error.captureStackTrace(...args);
+}, err = (message = "") => {
+  let e = new Error(message);
+  throw captureTrace(e, err), e;
+}, isBig = (n2) => typeof n2 == "bigint", isStr = (s) => typeof s == "string", isBytes = (a) => a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1, abytes = (value, length, title = "") => {
+  let bytes = isBytes(value), len = value?.length, needsLen = length !== void 0;
+  if (!bytes || needsLen && len !== length) {
+    let prefix = title && `"${title}" `, ofLen = needsLen ? ` of length ${length}` : "", got = bytes ? `length=${len}` : `type=${typeof value}`, msg = prefix + "expected Uint8Array" + ofLen + ", got " + got;
+    throw bytes ? new RangeError(msg) : new TypeError(msg);
+  }
+  return value;
+}, u8n = (len) => new Uint8Array(len), u8fr = (buf) => Uint8Array.from(buf), padh = (n2, pad4) => n2.toString(16).padStart(pad4, "0"), bytesToHex = (b) => Array.from(abytes(b)).map((e) => padh(e, 2)).join(""), C = { _0: 48, _9: 57, A: 65, F: 70, a: 97, f: 102 }, _ch = (ch) => {
+  if (ch >= C._0 && ch <= C._9)
+    return ch - C._0;
+  if (ch >= C.A && ch <= C.F)
+    return ch - (C.A - 10);
+  if (ch >= C.a && ch <= C.f)
+    return ch - (C.a - 10);
+}, hexToBytes = (hex) => {
+  let e = "hex invalid";
+  if (!isStr(hex))
+    return err(e);
+  let hl = hex.length, al = hl / 2;
+  if (hl % 2)
+    return err(e);
+  let array = u8n(al);
+  for (let ai = 0, hi = 0; ai < al; ai++, hi += 2) {
+    let n1 = _ch(hex.charCodeAt(hi)), n2 = _ch(hex.charCodeAt(hi + 1));
+    if (n1 === void 0 || n2 === void 0)
+      return err(e);
+    array[ai] = n1 * 16 + n2;
+  }
+  return array;
+}, cr = () => globalThis?.crypto, subtle = () => cr()?.subtle ?? err("crypto.subtle must be defined, consider polyfill"), concatBytes = (...arrs) => {
+  let len = 0;
+  for (let a of arrs)
+    len += abytes(a).length;
+  let r = u8n(len), pad4 = 0;
+  return arrs.forEach((a) => {
+    r.set(a, pad4), pad4 += a.length;
+  }), r;
+};
+var big = BigInt, assertRange = (n2, min, max, msg = "bad number: out of range") => {
+  if (!isBig(n2))
+    throw new TypeError(msg);
+  if (min <= n2 && n2 < max)
+    return n2;
+  throw new RangeError(msg);
+}, M = (a, b = P) => {
+  let r = a % b;
+  return r >= 0n ? r : b + r;
+}, P_MASK = (1n << 255n) - 1n, modP = (num) => {
+  num < 0n && err("negative coordinate");
+  let r = (num >> 255n) * 19n + (num & P_MASK);
+  return r = (r >> 255n) * 19n + (r & P_MASK), r % P;
+}, modN = (a) => M(a, N), invert = (num, md) => {
+  (num === 0n || md <= 0n) && err("no inverse n=" + num + " mod=" + md);
+  let a = M(num, md), b = md, x = 0n, y = 1n, u = 1n, v = 0n;
+  for (; a !== 0n; ) {
+    let q = b / a, r = b % a, m = x - u * q, n2 = y - v * q;
+    b = a, a = r, x = u, y = v, u = m, v = n2;
+  }
+  return b === 1n ? M(x, md) : err("no inverse");
+}, callHash = (name) => {
+  let fn = hashes[name];
+  return typeof fn != "function" && err("hashes." + name + " not set"), fn;
+}, checkDigest = (value) => abytes(value, 64, "digest");
+var apoint = (p) => p instanceof Point ? p : err("Point expected"), B256 = 2n ** 256n, Point = class _Point {
+  static BASE;
+  static ZERO;
+  X;
+  Y;
+  Z;
+  T;
+  // Constructor only bounds-checks and freezes XYZT coordinates; it does not prove the point is
+  // on-curve or that T matches X*Y/Z.
+  constructor(X, Y, Z, T) {
+    let max = B256;
+    this.X = assertRange(X, 0n, max), this.Y = assertRange(Y, 0n, max), this.Z = assertRange(Z, 1n, max), this.T = assertRange(T, 0n, max), Object.freeze(this);
+  }
+  static CURVE() {
+    return ed25519_CURVE;
+  }
+  static fromAffine(p) {
+    return new _Point(p.x, p.y, 1n, modP(p.x * p.y));
+  }
+  /** RFC8032 5.1.3: Bytes to Point. */
+  static fromBytes(hex, zip215 = !1) {
+    let d = _d, normed = u8fr(abytes(hex, L)), lastByte = hex[31];
+    normed[31] = lastByte & -129;
+    let y = bytesToNumberLE(normed);
+    assertRange(y, 0n, zip215 ? B256 : P);
+    let y2 = modP(y * y), u = M(y2 - 1n), v = modP(d * y2 + 1n), { isValid, value: x } = uvRatio(u, v);
+    isValid || err("bad point: y not sqrt");
+    let isXOdd = (x & 1n) === 1n, isLastByteOdd = (lastByte & 128) !== 0;
+    return !zip215 && x === 0n && isLastByteOdd && err("bad point: x==0, isLastByteOdd"), isLastByteOdd !== isXOdd && (x = M(-x)), new _Point(x, y, 1n, modP(x * y));
+  }
+  static fromHex(hex, zip215) {
+    return _Point.fromBytes(hexToBytes(hex), zip215);
+  }
+  get x() {
+    return this.toAffine().x;
+  }
+  get y() {
+    return this.toAffine().y;
+  }
+  /** Checks if the point is valid and on-curve. */
+  assertValidity() {
+    let a = _a, d = _d, p = this;
+    if (p.is0())
+      return err("bad point: ZERO");
+    let { X, Y, Z, T } = p, X2 = modP(X * X), Y2 = modP(Y * Y), Z2 = modP(Z * Z), Z4 = modP(Z2 * Z2), aX2 = modP(X2 * a), left = modP(Z2 * (aX2 + Y2)), right = M(Z4 + modP(d * modP(X2 * Y2)));
+    if (left !== right)
+      return err("bad point: equation left != right (1)");
+    let XY = modP(X * Y), ZT = modP(Z * T);
+    return XY !== ZT ? err("bad point: equation left != right (2)") : this;
+  }
+  /** Equality check: compare points P&Q. */
+  equals(other) {
+    let { X: X1, Y: Y1, Z: Z1 } = this, { X: X2, Y: Y2, Z: Z2 } = apoint(other), X1Z2 = modP(X1 * Z2), X2Z1 = modP(X2 * Z1), Y1Z2 = modP(Y1 * Z2), Y2Z1 = modP(Y2 * Z1);
+    return X1Z2 === X2Z1 && Y1Z2 === Y2Z1;
+  }
+  is0() {
+    return this.equals(I);
+  }
+  /** Flip point over y coordinate. */
+  negate() {
+    return new _Point(M(-this.X), this.Y, this.Z, M(-this.T));
+  }
+  /** Point doubling. Complete formula. Cost: `4M + 4S + 1*a + 6add + 1*2`. */
+  double() {
+    let { X: X1, Y: Y1, Z: Z1 } = this, a = _a, A = modP(X1 * X1), B = modP(Y1 * Y1), C2 = modP(2n * Z1 * Z1), D = modP(a * A), x1y1 = M(X1 + Y1), E = M(modP(x1y1 * x1y1) - A - B), G2 = M(D + B), F = M(G2 - C2), H = M(D - B), X3 = modP(E * F), Y3 = modP(G2 * H), T3 = modP(E * H), Z3 = modP(F * G2);
+    return new _Point(X3, Y3, Z3, T3);
+  }
+  /** Point addition. Complete formula. Cost: `8M + 1*k + 8add + 1*2`. */
+  add(other) {
+    let { X: X1, Y: Y1, Z: Z1, T: T1 } = this, { X: X2, Y: Y2, Z: Z2, T: T2 } = apoint(other), a = _a, d = _d, A = modP(X1 * X2), B = modP(Y1 * Y2), C2 = modP(modP(T1 * d) * T2), D = modP(Z1 * Z2), E = M(modP(M(X1 + Y1) * M(X2 + Y2)) - A - B), F = M(D - C2), G2 = M(D + C2), H = M(B - modP(a * A)), X3 = modP(E * F), Y3 = modP(G2 * H), T3 = modP(E * H), Z3 = modP(F * G2);
+    return new _Point(X3, Y3, Z3, T3);
+  }
+  subtract(other) {
+    return this.add(apoint(other).negate());
+  }
+  /**
+   * Point-by-scalar multiplication. Safe mode requires `1 <= n < CURVE.n`.
+   * Unsafe mode additionally permits `n = 0` and returns the identity point for that case.
+   * Uses {@link wNAF} for base point.
+   * Uses fake point to mitigate side-channel leakage.
+   * @param n - scalar by which point is multiplied
+   * @param safe - safe mode guards against timing attacks; unsafe mode is faster
+   */
+  multiply(n2, safe = !0) {
+    if (!safe && n2 === 0n || (assertRange(n2, 1n, N), !safe && this.is0()))
+      return I;
+    if (n2 === 1n)
+      return this;
+    if (this.equals(G))
+      return wNAF(n2).p;
+    let p = I, f = G;
+    for (let d = this; n2 > 0n; d = d.double(), n2 >>= 1n)
+      n2 & 1n ? p = p.add(d) : safe && (f = f.add(d));
+    return p;
+  }
+  multiplyUnsafe(scalar) {
+    return this.multiply(scalar, !1);
+  }
+  /** Convert point to 2d xy affine point. (X, Y, Z) ∋ (x=X/Z, y=Y/Z) */
+  toAffine() {
+    let { X, Y, Z } = this;
+    if (this.equals(I))
+      return { x: 0n, y: 1n };
+    let iz = invert(Z, P);
+    modP(Z * iz) !== 1n && err("invalid inverse");
+    let x = modP(X * iz), y = modP(Y * iz);
+    return { x, y };
+  }
+  toBytes() {
+    let { x, y } = this.toAffine(), b = numTo32bLE(y);
+    return b[31] |= x & 1n ? 128 : 0, b;
+  }
+  toHex() {
+    return bytesToHex(this.toBytes());
+  }
+  clearCofactor() {
+    return this.multiply(big(h), !1);
+  }
+  isSmallOrder() {
+    return this.clearCofactor().is0();
+  }
+  isTorsionFree() {
+    let p = this.multiply(N / 2n, !1).double();
+    return N % 2n && (p = p.add(this)), p.is0();
+  }
+}, G = new Point(Gx, Gy, 1n, M(Gx * Gy)), I = new Point(0n, 1n, 1n, 0n);
+Point.BASE = G;
+Point.ZERO = I;
+var numTo32bLE = (num) => hexToBytes(padh(assertRange(num, 0n, B256), 64)).reverse(), bytesToNumberLE = (b) => big("0x" + bytesToHex(u8fr(abytes(b)).reverse())), pow2 = (x, power) => {
+  let r = x;
+  for (; power-- > 0n; )
+    r = modP(r * r);
+  return r;
+}, pow_2_252_3 = (x) => {
+  let x2 = modP(x * x), b2 = modP(x2 * x), b4 = modP(pow2(b2, 2n) * b2), b5 = modP(pow2(b4, 1n) * x), b10 = modP(pow2(b5, 5n) * b5), b20 = modP(pow2(b10, 10n) * b10), b40 = modP(pow2(b20, 20n) * b20), b80 = modP(pow2(b40, 40n) * b40), b160 = modP(pow2(b80, 80n) * b80), b240 = modP(pow2(b160, 80n) * b80), b250 = modP(pow2(b240, 10n) * b10);
+  return { pow_p_5_8: modP(pow2(b250, 2n) * x), b2 };
+}, RM1 = 0x2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0n, uvRatio = (u, v) => {
+  let v3 = modP(v * modP(v * v)), v7 = modP(modP(v3 * v3) * v), pow3 = pow_2_252_3(modP(u * v7)).pow_p_5_8, x = modP(u * modP(v3 * pow3)), vx2 = modP(v * modP(x * x)), root1 = x, root2 = modP(x * RM1), useRoot1 = vx2 === u, useRoot2 = vx2 === M(-u), noRoot = vx2 === M(-u * RM1);
+  return useRoot1 && (x = root1), (useRoot2 || noRoot) && (x = root2), (M(x) & 1n) === 1n && (x = M(-x)), { isValid: useRoot1 || useRoot2, value: x };
+}, modL_LE = (hash) => modN(bytesToNumberLE(hash));
+var sha512s = (...m) => checkDigest(callHash("sha512")(concatBytes(...m))), hash2extK = (hashed) => {
+  let copy = u8fr(hashed), head = copy.slice(0, 32);
+  head[0] &= 248, head[31] &= 127, head[31] |= 64;
+  let prefix = copy.slice(32, 64), scalar = modL_LE(head), point = G.multiply(scalar), pointBytes = point.toBytes();
+  return { head, prefix, scalar, point, pointBytes };
+};
+var getExtendedPublicKey = (secretKey) => hash2extK(sha512s(abytes(secretKey, L)));
+var getPublicKey = (priv) => getExtendedPublicKey(priv).pointBytes;
+var hashes = {
+  sha512Async: async (message) => {
+    let s = subtle(), m = concatBytes(message);
+    return u8n(await s.digest("SHA-512", m.buffer));
+  },
+  sha512: void 0
+};
+var W = 8, scalarBits = 256, pwindows = Math.ceil(scalarBits / W) + 1, pwindowSize = 2 ** (W - 1), precompute = () => {
+  let points = [], p = G, b = p;
+  for (let w = 0; w < pwindows; w++) {
+    b = p, points.push(b);
+    for (let i = 1; i < pwindowSize; i++)
+      b = b.add(p), points.push(b);
+    p = b.double();
+  }
+  return points;
+}, Gpows, ctneg = (cnd, p) => {
+  let n2 = p.negate();
+  return cnd ? n2 : p;
+}, wNAF = (n2) => {
+  let comp = Gpows || (Gpows = precompute()), p = I, f = G, pow_2_w = 2 ** W, maxNum = pow_2_w, mask = big(pow_2_w - 1), shiftBy = big(W);
+  for (let w = 0; w < pwindows; w++) {
+    let wbits = Number(n2 & mask);
+    n2 >>= shiftBy, wbits > pwindowSize && (wbits -= maxNum, n2 += 1n);
+    let off = w * pwindowSize, offF = off, offP = off + Math.abs(wbits) - 1, isEven = w % 2 !== 0, isNeg = wbits < 0;
+    wbits === 0 ? f = f.add(ctneg(isEven, comp[offF])) : p = p.add(ctneg(isNeg, comp[offP]));
+  }
+  return n2 !== 0n && err("invalid wnaf"), { p, f };
+};
+
+// node_modules/@noble/hashes/_u64.js
+var U32_MASK64 = BigInt(4294967295), _32n = /* @__PURE__ */ BigInt(32);
+function fromBig(n2, le = !1) {
+  return le ? { h: Number(n2 & U32_MASK64), l: Number(n2 >> _32n & U32_MASK64) } : { h: Number(n2 >> _32n & U32_MASK64) | 0, l: Number(n2 & U32_MASK64) | 0 };
+}
+function split(lst, le = !1) {
+  let len = lst.length, Ah = new Uint32Array(len), Al = new Uint32Array(len);
+  for (let i = 0; i < len; i++) {
+    let { h: h2, l } = fromBig(lst[i], le);
+    [Ah[i], Al[i]] = [h2, l];
+  }
+  return [Ah, Al];
+}
+var fromNumH = (n2) => n2 / 2 ** 32 | 0, fromNumL = (n2) => n2 >>> 0;
+function setU64FromNum(view, byteOffset, n2, isLE) {
+  let h2 = fromNumH(n2), l = fromNumL(n2);
+  view.setUint32(byteOffset, isLE ? l : h2, isLE), view.setUint32(byteOffset + 4, isLE ? h2 : l, isLE);
+}
+var shrSH = (h2, _l, s) => h2 >>> s, shrSL = (h2, l, s) => h2 << 32 - s | l >>> s, rotrSH = (h2, l, s) => h2 >>> s | l << 32 - s, rotrSL = (h2, l, s) => h2 << 32 - s | l >>> s, rotrBH = (h2, l, s) => h2 << 64 - s | l >>> s - 32, rotrBL = (h2, l, s) => h2 >>> s - 32 | l << 64 - s;
+function add(Ah, Al, Bh, Bl) {
+  let l = (Al >>> 0) + (Bl >>> 0);
+  return { h: Ah + Bh + (l / 2 ** 32 | 0) | 0, l: l | 0 };
+}
+var add3L = (Al, Bl, Cl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0), add3H = (low, Ah, Bh, Ch) => Ah + Bh + Ch + (low / 2 ** 32 | 0) | 0, add4L = (Al, Bl, Cl, Dl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0), add4H = (low, Ah, Bh, Ch, Dh) => Ah + Bh + Ch + Dh + (low / 2 ** 32 | 0) | 0, add5L = (Al, Bl, Cl, Dl, El) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0) + (El >>> 0), add5H = (low, Ah, Bh, Ch, Dh, Eh) => Ah + Bh + Ch + Dh + Eh + (low / 2 ** 32 | 0) | 0;
+
+// node_modules/@noble/hashes/utils.js
+function isBytes2(a) {
+  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1;
+}
+var atitle = (title) => title ? `"${title}" ` : "";
+function anumber(n2, title = "") {
+  if (typeof n2 != "number")
+    throw new TypeError(atitle(title) + "expected number, got " + typeof n2);
+  if (!Number.isSafeInteger(n2) || n2 < 0)
+    throw new RangeError(atitle(title) + "expected integer >= 0, got " + n2);
+  return n2;
+}
+function abytes2(value, length, title = "") {
+  if (isBytes2(value) && (length === void 0 || value.length === length))
+    return value;
+  length !== void 0 && anumber(length, "length");
+  let bytes = isBytes2(value), ofLen = length !== void 0 ? ` of length ${length}` : "", got = bytes ? `length=${value.length}` : `type=${typeof value}`, message = atitle(title) + "expected Uint8Array" + ofLen + ", got " + got;
+  throw bytes ? new RangeError(message) : new TypeError(message);
+}
+var aobject = (value, label) => {
+  if (value === null || typeof value != "object" || Array.isArray(value))
+    throw new TypeError((label === "object" ? "" : `"${label}" `) + "expected object, got type=" + typeof value);
+};
+function aexists(instance, checkFinished = !0) {
+  if (instance.destroyed)
+    throw new Error("hash was destroyed");
+  if (checkFinished && instance.finished)
+    throw new Error("digest() was already called");
+}
+function aoutput(out, instance) {
+  abytes2(out, void 0, "output");
+  let min = instance.outputLen;
+  if (!(out.length >= min))
+    throw new RangeError('"output" expected length >= ' + min);
+}
+function clean(...arrays) {
+  for (let i = 0; i < arrays.length; i++)
+    arrays[i].fill(0);
+}
+function createView(arr) {
+  return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+}
+function rotr(word, shift) {
+  return word << 32 - shift | word >>> shift;
+}
+var hasHexBuiltin = /* @ts-ignore */ typeof Uint8Array.from([]).toHex == "function" && typeof Uint8Array.fromHex == "function", hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+function bytesToHex2(bytes) {
+  if (abytes2(bytes), hasHexBuiltin)
+    return bytes.toHex();
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++)
+    hex += hexes[bytes[i]];
+  return hex;
+}
+function asciiToBase16(ch) {
+  return ch >= 48 && ch <= 57 ? ch - 48 : ch >= 65 && ch <= 70 ? ch - 55 : ch >= 97 && ch <= 102 ? ch - 87 : void 0;
+}
+function hexToBytes2(hex) {
+  if (typeof hex != "string")
+    throw new TypeError("hex string expected, got " + typeof hex);
+  if (hasHexBuiltin)
+    try {
+      return Uint8Array.fromHex(hex);
+    } catch (error) {
+      throw error instanceof SyntaxError ? new RangeError(error.message) : error;
+    }
+  let hl = hex.length, al = hl / 2;
+  if (hl % 2)
+    throw new RangeError("hex string expected, got unpadded hex of length " + hl);
+  let array = new Uint8Array(al);
+  for (let ai = 0, hi = 0; ai < al; ai++, hi += 2) {
+    let n1 = asciiToBase16(hex.charCodeAt(hi)), n2 = asciiToBase16(hex.charCodeAt(hi + 1));
+    if (n1 === void 0 || n2 === void 0) {
+      let char = hex[hi] + hex[hi + 1];
+      throw new RangeError('hex string expected, got non-hex character "' + char + '" at index ' + hi);
+    }
+    array[ai] = n1 * 16 + n2;
+  }
+  return array;
+}
+function concatBytes2(...arrays) {
+  let sum = 0;
+  for (let i = 0; i < arrays.length; i++) {
+    let a = arrays[i];
+    abytes2(a), sum += a.length;
+  }
+  let res = new Uint8Array(sum);
+  for (let i = 0, pad4 = 0; i < arrays.length; i++) {
+    let a = arrays[i];
+    res.set(a, pad4), pad4 += a.length;
+  }
+  return res;
+}
+function checkOpts(defaults, opts, title = "opts") {
+  return aobject(defaults, "defaults"), opts !== void 0 && aobject(opts, title), Object.assign(defaults, opts);
+}
+function createHasher(hashCons, info = {}) {
+  if (typeof hashCons != "function")
+    throw new TypeError('"hashCons" expected function, got type=' + typeof hashCons);
+  info = checkOpts({}, info, "info");
+  let hashC = (msg, opts) => hashCons(opts).update(msg).digest(), tmp = hashCons(void 0);
+  return hashC.outputLen = tmp.outputLen, hashC.blockLen = tmp.blockLen, hashC.canXOF = tmp.canXOF, hashC.create = (opts) => hashCons(opts), Object.assign(hashC, info), Object.freeze(hashC);
+}
+function randomBytes(bytesLength = 32) {
+  anumber(bytesLength, "bytesLength");
+  let cr2 = typeof globalThis == "object" ? globalThis.crypto : null;
+  if (typeof cr2?.getRandomValues != "function")
+    throw new Error("crypto.getRandomValues must be defined");
+  if (bytesLength > 65536)
+    throw new RangeError(`"bytesLength" expected <= 65536, got ${bytesLength}`);
+  return cr2.getRandomValues(new Uint8Array(bytesLength));
+}
+var oidNist = (suffix) => ({
+  // Current NIST hashAlgs suffixes used here fit in one DER subidentifier octet.
+  // Larger suffix values would need base-128 OID encoding and a different length byte.
+  oid: Uint8Array.from([6, 9, 96, 134, 72, 1, 101, 3, 4, 2, suffix])
+});
+
+// node_modules/@noble/hashes/_md.js
+function Chi(a, b, c) {
+  return a & b ^ ~a & c;
+}
+function Maj(a, b, c) {
+  return a & b ^ a & c ^ b & c;
+}
+var HashMD = class {
+  blockLen;
+  outputLen;
+  canXOF = !1;
+  padOffset;
+  isLE;
+  // For partial updates less than block size
+  buffer;
+  view;
+  finished = !1;
+  length = 0;
+  pos = 0;
+  destroyed = !1;
+  constructor(blockLen, outputLen, padOffset, isLE) {
+    this.blockLen = blockLen, this.outputLen = outputLen, this.padOffset = padOffset, this.isLE = isLE, this.buffer = new Uint8Array(blockLen), this.view = createView(this.buffer);
+  }
+  update(data) {
+    aexists(this), abytes2(data);
+    let { view, buffer, blockLen } = this, len = data.length, processed = !1;
+    for (let pos = 0; pos < len; ) {
+      let take = Math.min(blockLen - this.pos, len - pos);
+      if (take === blockLen) {
+        let dataView = createView(data);
+        for (; blockLen <= len - pos; pos += blockLen)
+          this.process(dataView, pos);
+        processed = !0;
+        continue;
+      }
+      buffer.set(pos === 0 && take === len ? data : data.subarray(pos, pos + take), this.pos), this.pos += take, pos += take, this.pos === blockLen && (this.process(view, 0), this.pos = 0, processed = !0);
+    }
+    return this.length += data.length, processed && this.roundClean(), this;
+  }
+  digestInto(out) {
+    aexists(this), aoutput(out, this), this.finished = !0;
+    let { buffer, view, blockLen, isLE } = this, { pos } = this;
+    buffer[pos++] = 128, buffer.fill(0, pos), this.padOffset > blockLen - pos && (this.process(view, 0), buffer.fill(0)), setU64FromNum(view, blockLen - 8, this.length * 8, isLE), this.process(view, 0), this.roundClean();
+    let oview = out === buffer ? view : createView(out), len = this.outputLen, outLen = len / 4, state = this.get();
+    if (len % 4 || outLen > state.length)
+      throw new Error("invalid outputLen");
+    for (let i = 0; i < outLen; i++)
+      oview.setUint32(4 * i, state[i], isLE);
+  }
+  digest() {
+    let { buffer, outputLen } = this;
+    this.digestInto(buffer);
+    let res = buffer.slice(0, outputLen);
+    return this.destroy(), res;
+  }
+  _cloneIntoMeta(to) {
+    let { buffer, length, finished, destroyed, pos } = this;
+    return to.destroyed = destroyed, to.finished = finished, to.length = length, to.pos = pos, pos && to.buffer.set(buffer), to;
+  }
+  clone() {
+    return this._cloneInto();
+  }
+}, SHA256_IV = /* @__PURE__ */ Uint32Array.from([
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225
+]);
+var SHA512_IV = /* @__PURE__ */ Uint32Array.from([
+  1779033703,
+  4089235720,
+  3144134277,
+  2227873595,
+  1013904242,
+  4271175723,
+  2773480762,
+  1595750129,
+  1359893119,
+  2917565137,
+  2600822924,
+  725511199,
+  528734635,
+  4215389547,
+  1541459225,
+  327033209
+]);
+
+// node_modules/@noble/hashes/sha2.js
+var SHA256_K = /* @__PURE__ */ Uint32Array.from([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]), SHA256_W = /* @__PURE__ */ new Uint32Array(64), SHA2_32B = class extends HashMD {
+  // We cannot use array here since array allows indexing by variable
+  // which means optimizer/compiler cannot use registers.
+  // Numeric initializers matter: starting the fields as `undefined` changes
+  // V8's field representation and makes sha256 3x slower (measured).
+  A = 0;
+  B = 0;
+  C = 0;
+  D = 0;
+  E = 0;
+  F = 0;
+  G = 0;
+  H = 0;
+  constructor(outputLen, IV) {
+    super(64, outputLen, 8, !1), this.A = IV[0] | 0, this.B = IV[1] | 0, this.C = IV[2] | 0, this.D = IV[3] | 0, this.E = IV[4] | 0, this.F = IV[5] | 0, this.G = IV[6] | 0, this.H = IV[7] | 0;
+  }
+  get() {
+    let { A, B, C: C2, D, E, F, G: G2, H } = this;
+    return [A, B, C2, D, E, F, G2, H];
+  }
+  // prettier-ignore
+  set(A, B, C2, D, E, F, G2, H) {
+    this.A = A | 0, this.B = B | 0, this.C = C2 | 0, this.D = D | 0, this.E = E | 0, this.F = F | 0, this.G = G2 | 0, this.H = H | 0;
+  }
+  _cloneInto(to) {
+    return (to ||= new this.constructor()).set(...this.get()), this._cloneIntoMeta(to);
+  }
+  process(view, offset) {
+    for (let i = 0; i < 16; i++, offset += 4)
+      SHA256_W[i] = view.getUint32(offset, !1);
+    for (let i = 16; i < 64; i++) {
+      let W15 = SHA256_W[i - 15], W2 = SHA256_W[i - 2], s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ W15 >>> 3, s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ W2 >>> 10;
+      SHA256_W[i] = s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16] | 0;
+    }
+    let { A, B, C: C2, D, E, F, G: G2, H } = this;
+    for (let i = 0; i < 64; i++) {
+      let sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25), T1 = H + sigma1 + Chi(E, F, G2) + SHA256_K[i] + SHA256_W[i] | 0, T2 = (rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22)) + Maj(A, B, C2) | 0;
+      H = G2, G2 = F, F = E, E = D + T1 | 0, D = C2, C2 = B, B = A, A = T1 + T2 | 0;
+    }
+    A = A + this.A | 0, B = B + this.B | 0, C2 = C2 + this.C | 0, D = D + this.D | 0, E = E + this.E | 0, F = F + this.F | 0, G2 = G2 + this.G | 0, H = H + this.H | 0, this.set(A, B, C2, D, E, F, G2, H);
+  }
+  roundClean() {
+    clean(SHA256_W);
+  }
+  destroy() {
+    this.destroyed = !0, this.set(0, 0, 0, 0, 0, 0, 0, 0), clean(this.buffer);
+  }
+}, _SHA256 = class extends SHA2_32B {
+  constructor() {
+    super(32, SHA256_IV);
+  }
+};
+var K512 = split([
+  "0x428a2f98d728ae22",
+  "0x7137449123ef65cd",
+  "0xb5c0fbcfec4d3b2f",
+  "0xe9b5dba58189dbbc",
+  "0x3956c25bf348b538",
+  "0x59f111f1b605d019",
+  "0x923f82a4af194f9b",
+  "0xab1c5ed5da6d8118",
+  "0xd807aa98a3030242",
+  "0x12835b0145706fbe",
+  "0x243185be4ee4b28c",
+  "0x550c7dc3d5ffb4e2",
+  "0x72be5d74f27b896f",
+  "0x80deb1fe3b1696b1",
+  "0x9bdc06a725c71235",
+  "0xc19bf174cf692694",
+  "0xe49b69c19ef14ad2",
+  "0xefbe4786384f25e3",
+  "0x0fc19dc68b8cd5b5",
+  "0x240ca1cc77ac9c65",
+  "0x2de92c6f592b0275",
+  "0x4a7484aa6ea6e483",
+  "0x5cb0a9dcbd41fbd4",
+  "0x76f988da831153b5",
+  "0x983e5152ee66dfab",
+  "0xa831c66d2db43210",
+  "0xb00327c898fb213f",
+  "0xbf597fc7beef0ee4",
+  "0xc6e00bf33da88fc2",
+  "0xd5a79147930aa725",
+  "0x06ca6351e003826f",
+  "0x142929670a0e6e70",
+  "0x27b70a8546d22ffc",
+  "0x2e1b21385c26c926",
+  "0x4d2c6dfc5ac42aed",
+  "0x53380d139d95b3df",
+  "0x650a73548baf63de",
+  "0x766a0abb3c77b2a8",
+  "0x81c2c92e47edaee6",
+  "0x92722c851482353b",
+  "0xa2bfe8a14cf10364",
+  "0xa81a664bbc423001",
+  "0xc24b8b70d0f89791",
+  "0xc76c51a30654be30",
+  "0xd192e819d6ef5218",
+  "0xd69906245565a910",
+  "0xf40e35855771202a",
+  "0x106aa07032bbd1b8",
+  "0x19a4c116b8d2d0c8",
+  "0x1e376c085141ab53",
+  "0x2748774cdf8eeb99",
+  "0x34b0bcb5e19b48a8",
+  "0x391c0cb3c5c95a63",
+  "0x4ed8aa4ae3418acb",
+  "0x5b9cca4f7763e373",
+  "0x682e6ff3d6b2b8a3",
+  "0x748f82ee5defb2fc",
+  "0x78a5636f43172f60",
+  "0x84c87814a1f0ab72",
+  "0x8cc702081a6439ec",
+  "0x90befffa23631e28",
+  "0xa4506cebde82bde9",
+  "0xbef9a3f7b2c67915",
+  "0xc67178f2e372532b",
+  "0xca273eceea26619c",
+  "0xd186b8c721c0c207",
+  "0xeada7dd6cde0eb1e",
+  "0xf57d4f7fee6ed178",
+  "0x06f067aa72176fba",
+  "0x0a637dc5a2c898a6",
+  "0x113f9804bef90dae",
+  "0x1b710b35131c471b",
+  "0x28db77f523047d84",
+  "0x32caab7b40c72493",
+  "0x3c9ebe0a15c9bebc",
+  "0x431d67c49c100d4c",
+  "0x4cc5d4becb3e42b6",
+  "0x597f299cfc657e2a",
+  "0x5fcb6fab3ad6faec",
+  "0x6c44198c4a475817"
+].map((n2) => BigInt(n2))), SHA512_Kh = K512[0], SHA512_Kl = K512[1], SHA512_W_H = /* @__PURE__ */ new Uint32Array(80), SHA512_W_L = /* @__PURE__ */ new Uint32Array(80), SHA2_64B = class extends HashMD {
+  // We cannot use array here since array allows indexing by variable
+  // which means optimizer/compiler cannot use registers.
+  // h -- high 32 bits, l -- low 32 bits
+  // Numeric initializers matter: starting the fields as `undefined` changes
+  // V8's field representation and slows hashing down (measured on sha256).
+  Ah = 0;
+  Al = 0;
+  Bh = 0;
+  Bl = 0;
+  Ch = 0;
+  Cl = 0;
+  Dh = 0;
+  Dl = 0;
+  Eh = 0;
+  El = 0;
+  Fh = 0;
+  Fl = 0;
+  Gh = 0;
+  Gl = 0;
+  Hh = 0;
+  Hl = 0;
+  constructor(outputLen, IV) {
+    super(128, outputLen, 16, !1), this.Ah = IV[0] | 0, this.Al = IV[1] | 0, this.Bh = IV[2] | 0, this.Bl = IV[3] | 0, this.Ch = IV[4] | 0, this.Cl = IV[5] | 0, this.Dh = IV[6] | 0, this.Dl = IV[7] | 0, this.Eh = IV[8] | 0, this.El = IV[9] | 0, this.Fh = IV[10] | 0, this.Fl = IV[11] | 0, this.Gh = IV[12] | 0, this.Gl = IV[13] | 0, this.Hh = IV[14] | 0, this.Hl = IV[15] | 0;
+  }
+  // prettier-ignore
+  get() {
+    let { Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl } = this;
+    return [Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl];
+  }
+  // prettier-ignore
+  set(Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl) {
+    this.Ah = Ah | 0, this.Al = Al | 0, this.Bh = Bh | 0, this.Bl = Bl | 0, this.Ch = Ch | 0, this.Cl = Cl | 0, this.Dh = Dh | 0, this.Dl = Dl | 0, this.Eh = Eh | 0, this.El = El | 0, this.Fh = Fh | 0, this.Fl = Fl | 0, this.Gh = Gh | 0, this.Gl = Gl | 0, this.Hh = Hh | 0, this.Hl = Hl | 0;
+  }
+  _cloneInto(to) {
+    return (to ||= new this.constructor()).set(...this.get()), this._cloneIntoMeta(to);
+  }
+  process(view, offset) {
+    for (let i = 0; i < 16; i++, offset += 4)
+      SHA512_W_H[i] = view.getUint32(offset), SHA512_W_L[i] = view.getUint32(offset += 4);
+    for (let i = 16; i < 80; i++) {
+      let W15h = SHA512_W_H[i - 15] | 0, W15l = SHA512_W_L[i - 15] | 0, s0h = rotrSH(W15h, W15l, 1) ^ rotrSH(W15h, W15l, 8) ^ shrSH(W15h, W15l, 7), s0l = rotrSL(W15h, W15l, 1) ^ rotrSL(W15h, W15l, 8) ^ shrSL(W15h, W15l, 7), W2h = SHA512_W_H[i - 2] | 0, W2l = SHA512_W_L[i - 2] | 0, s1h = rotrSH(W2h, W2l, 19) ^ rotrBH(W2h, W2l, 61) ^ shrSH(W2h, W2l, 6), s1l = rotrSL(W2h, W2l, 19) ^ rotrBL(W2h, W2l, 61) ^ shrSL(W2h, W2l, 6), SUMl = add4L(s0l, s1l, SHA512_W_L[i - 7], SHA512_W_L[i - 16]), SUMh = add4H(SUMl, s0h, s1h, SHA512_W_H[i - 7], SHA512_W_H[i - 16]);
+      SHA512_W_H[i] = SUMh | 0, SHA512_W_L[i] = SUMl | 0;
+    }
+    let { Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl } = this;
+    for (let i = 0; i < 80; i++) {
+      let sigma1h = rotrSH(Eh, El, 14) ^ rotrSH(Eh, El, 18) ^ rotrBH(Eh, El, 41), sigma1l = rotrSL(Eh, El, 14) ^ rotrSL(Eh, El, 18) ^ rotrBL(Eh, El, 41), CHIh = Eh & Fh ^ ~Eh & Gh, CHIl = El & Fl ^ ~El & Gl, T1ll = add5L(Hl, sigma1l, CHIl, SHA512_Kl[i], SHA512_W_L[i]), T1h = add5H(T1ll, Hh, sigma1h, CHIh, SHA512_Kh[i], SHA512_W_H[i]), T1l = T1ll | 0, sigma0h = rotrSH(Ah, Al, 28) ^ rotrBH(Ah, Al, 34) ^ rotrBH(Ah, Al, 39), sigma0l = rotrSL(Ah, Al, 28) ^ rotrBL(Ah, Al, 34) ^ rotrBL(Ah, Al, 39), MAJh = Ah & Bh ^ Ah & Ch ^ Bh & Ch, MAJl = Al & Bl ^ Al & Cl ^ Bl & Cl;
+      Hh = Gh | 0, Hl = Gl | 0, Gh = Fh | 0, Gl = Fl | 0, Fh = Eh | 0, Fl = El | 0, { h: Eh, l: El } = add(Dh | 0, Dl | 0, T1h | 0, T1l | 0), Dh = Ch | 0, Dl = Cl | 0, Ch = Bh | 0, Cl = Bl | 0, Bh = Ah | 0, Bl = Al | 0;
+      let All = add3L(T1l, sigma0l, MAJl);
+      Ah = add3H(All, T1h, sigma0h, MAJh), Al = All | 0;
+    }
+    ({ h: Ah, l: Al } = add(this.Ah | 0, this.Al | 0, Ah | 0, Al | 0)), { h: Bh, l: Bl } = add(this.Bh | 0, this.Bl | 0, Bh | 0, Bl | 0), { h: Ch, l: Cl } = add(this.Ch | 0, this.Cl | 0, Ch | 0, Cl | 0), { h: Dh, l: Dl } = add(this.Dh | 0, this.Dl | 0, Dh | 0, Dl | 0), { h: Eh, l: El } = add(this.Eh | 0, this.El | 0, Eh | 0, El | 0), { h: Fh, l: Fl } = add(this.Fh | 0, this.Fl | 0, Fh | 0, Fl | 0), { h: Gh, l: Gl } = add(this.Gh | 0, this.Gl | 0, Gh | 0, Gl | 0), { h: Hh, l: Hl } = add(this.Hh | 0, this.Hl | 0, Hh | 0, Hl | 0), this.set(Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl);
+  }
+  roundClean() {
+    clean(SHA512_W_H, SHA512_W_L);
+  }
+  destroy() {
+    this.destroyed = !0, clean(this.buffer), this.set(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  }
+}, _SHA512 = class extends SHA2_64B {
+  constructor() {
+    super(64, SHA512_IV);
+  }
+};
+var sha256 = /* @__PURE__ */ createHasher(
+  () => new _SHA256(),
+  /* @__PURE__ */ oidNist(1)
+);
+var sha512 = /* @__PURE__ */ createHasher(
+  () => new _SHA512(),
+  /* @__PURE__ */ oidNist(3)
+);
+
+// src/security/identity.ts
+function concat(...arrs) {
+  let total = arrs.reduce((n2, a) => n2 + a.length, 0), out = new Uint8Array(total), off = 0;
+  for (let a of arrs)
+    out.set(a, off), off += a.length;
+  return out;
+}
+function toHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function deriveDeviceId(publicKey) {
+  return "d-" + toHex(sha256(publicKey));
+}
+hashes.sha512 = sha512;
+function generateIdentity() {
+  let privateKey = randomBytes2(32), publicKey = getPublicKey(privateKey);
+  return { deviceId: deriveDeviceId(publicKey), publicKey, privateKey };
+}
+function identityFromPrivateKey(privateKey) {
+  let publicKey = getPublicKey(privateKey);
+  return { deviceId: deriveDeviceId(publicKey), publicKey, privateKey };
+}
 
 // src/network/noise_transport.ts
 import { createRequire } from "node:module";
@@ -10070,6 +9550,48 @@ var PairingSession = class _PairingSession {
   }
 };
 
+// src/security/revocation_store.ts
+function isKnownRevoked(db, deviceId) {
+  return db.prepare("SELECT 1 FROM peers WHERE device_id = ? AND status = 'revoked'").get(deviceId) !== void 0;
+}
+function clearRevokedPeerState(db, deviceId) {
+  db.prepare(
+    `UPDATE peers SET last_endpoint_host = NULL, last_endpoint_port = NULL,
+            last_endpoint_seen = NULL
+     WHERE device_id = ?`
+  ).run(deviceId);
+}
+var UnpairError = class extends Error {
+  constructor(code, message) {
+    super(`${code}: ${message}`);
+    this.code = code;
+    this.name = "UnpairError";
+  }
+  code;
+};
+function unpairLocal(db, opts) {
+  if (opts.deviceId === opts.selfDeviceId)
+    throw new UnpairError("ERR_NOT_PAIRED", "this device cannot unpair itself");
+  return db.transaction(() => {
+    let row = db.prepare("SELECT status FROM peers WHERE device_id = ?").get(opts.deviceId);
+    if (row === void 0) throw new UnpairError("ERR_NOT_PAIRED", "device is not paired");
+    return row.status === "revoked" ? { already: !0 } : (db.prepare("UPDATE peers SET status = 'revoked', revoked_at = ? WHERE device_id = ?").run(
+      opts.hlcNow(),
+      opts.deviceId
+    ), clearRevokedPeerState(db, opts.deviceId), opts.beforeCommit?.(), { already: !1 });
+  })();
+}
+function listRemovedDevices(db, selfDeviceId) {
+  let revoked = db.prepare(
+    "SELECT device_id, display_name, announced_name, revoked_at FROM peers WHERE status = 'revoked' ORDER BY device_id"
+  ).all(), labels = deviceNameViews(revoked, selfDeviceId);
+  return revoked.map((p, i) => ({
+    device_id: p.device_id,
+    label: labels[i].label,
+    removed_at: p.revoked_at ?? 0
+  }));
+}
+
 // src/network/pairing_manager.ts
 var REVOKED_REPAIR_MESSAGE = "This device was unpaired earlier. To pair it again, start it fresh first.", PairingRefusedError = class extends Error {
   constructor() {
@@ -10485,7 +10007,7 @@ var Scheduler = class {
 };
 
 // src/application/scheduler_runtime.ts
-var defaultLog2 = (message) => {
+var defaultLog = (message) => {
   console.log(`[tide-scheduler] ${message}`);
 };
 function makeSessionOpener(deps) {
@@ -10507,7 +10029,7 @@ var SchedulerRuntime = class {
   sweepTimer = null;
   running = !1;
   constructor(deps) {
-    this.deps = deps, this.scheduler = deps.scheduler, this.log = deps.log ?? defaultLog2;
+    this.deps = deps, this.scheduler = deps.scheduler, this.log = deps.log ?? defaultLog;
   }
   // ------------------------------------------------------------------
   // Lifecycle
@@ -11202,6 +10724,21 @@ var ConflictsViewModel = class {
   }
 };
 
+// src/security/revocation.ts
+function shortDeviceId(deviceId) {
+  return deviceId.length > 16 ? deviceId.slice(0, 16) + "\u2026" : deviceId;
+}
+function keysEqual(a, b) {
+  if (a.length !== b.length) return !1;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  return diff === 0;
+}
+function canSynchronize(trustStore, peerId, claimedPublicKey) {
+  let entry = trustStore.get(peerId);
+  return entry === void 0 ? "DENY_UNPAIRED" : claimedPublicKey !== void 0 && (deriveDeviceId(claimedPublicKey) !== peerId || !keysEqual(entry.publicKey, claimedPublicKey)) ? "DENY_KEY_MISMATCH" : entry.status === "revoked" ? "DENY_REVOKED" : "ALLOW";
+}
+
 // src/persistence/restore_state.ts
 import { closeSync, existsSync as existsSync3, fsyncSync, openSync, readFileSync as readFileSync3, renameSync, unlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join2 } from "node:path";
@@ -11607,12 +11144,6 @@ var SyncManager = class {
    * notification (attention_notifier.ts). Must never throw into the session.
    */
   onSessionEnded;
-  /**
-   * DC-27 §4.6 urgent push (DC-10 §2.3): started once after a local unpair
-   * commits. Installed by makeSyncDispatcher (it owns endpoint resolution);
-   * tests may install a spy. Fire-and-forget: never awaited by the RPC.
-   */
-  urgentPush;
   /** DC-27 §4.3: live engine sessions per remote device (to end on unpair). */
   liveSessions = /* @__PURE__ */ new Map();
   /**
@@ -11637,15 +11168,14 @@ var SyncManager = class {
     return openQuestions(this.core.db, this.answers());
   }
   /**
-   * A2 (design 1.5): answer one open question. "yes" removes the old entry as a RETIRED identity (no history is
-   * clamped); "no" keeps both and is remembered, so the question is asked once per pair.
+   * A2 (design 1.5): answer one open question. "yes" unpairs the old entry here (an ordinary local unpair); "no" keeps both and is remembered, so the question is asked once per pair.
    */
   async answerSameDevice(oldId, newId, answer) {
     if (typeof oldId != "string" || typeof newId != "string") throw new Error("old_device_id and new_device_id required");
     if (answer !== "yes" && answer !== "no") throw new Error('answer must be "yes" or "no"');
     if (!this.sameDeviceQuestions().some((q) => q.old_device_id === oldId && q.new_device_id === newId))
       throw new Error(NOT_OPEN_TEXT);
-    return answer === "no" ? (this.answers().addNo(oldId, newId), { ok: !0, answered: "no" }) : { ok: !0, answered: "yes", already: (await this.unpairDevice(oldId, !0, { retired: !0 })).already };
+    return answer === "no" ? (this.answers().addNo(oldId, newId), { ok: !0, answered: "no" }) : { ok: !0, answered: "yes", already: (await this.unpairDevice(oldId, !0)).already };
   }
   /** A2 (design 1.2): sessions still unwinding (their bookkeeping writes must finish before the database closes). */
   liveSessionTotal() {
@@ -11866,14 +11396,15 @@ var SyncManager = class {
   /** The user-facing form of a pull outcome (completion rule O1-O3, A1). */
   describePull(stats, peerId) {
     let o = stats.outcome;
-    if (o === void 0)
-      return stats.peerRevoked === !0 ? {
+    if (stats.peerRevoked === !0 && (o === void 0 || o.state !== "complete") || o !== void 0 && o.state !== "complete" && isKnownRevoked(this.core.db, peerId))
+      return {
         state: "incomplete",
-        needed: 0,
-        received: 0,
+        needed: o?.needed ?? 0,
+        received: o?.received ?? 0,
         reason: "removed",
         message: `The sync with ${this.labelOf(peerId)} was stopped: the device was removed.`
-      } : void 0;
+      };
+    if (o === void 0) return;
     let out = { state: o.state, needed: o.needed, received: o.received };
     if (o.reason === void 0) return out;
     if (out.reason = o.reason, o.reason === "held")
@@ -11962,21 +11493,15 @@ var SyncManager = class {
         if (this.inboundActive >= MAX_INBOUND_SESSIONS) throw new SyncBusyError();
         this.inboundActive++, slotHeld = !0;
       }
-      let revocations = makeDbRevocationChannel(this.core.db, {
-        selfDeviceId: this.identity.deviceId,
-        selfPublicKey: this.identity.publicKey,
-        hlcNow: () => this.core.hlcNow(),
-        onPeerRevoked: (id) => this.afterPeerRevoked(id)
-      }), engine = createSyncEngine({
+      let engine = createSyncEngine({
         db: this.core.db,
         selfDeviceId: this.identity.deviceId,
         mutateEntity: makeEntityMutator(),
         misbehavior: this.misbehavior,
-        // DC-27 V2: the gate-resolved id keys revocation bookkeeping; DC-09
-        // trigger state is per engine (per session), so keying is unchanged
+        // DC-27 V2: the gate-resolved id; DC-09 trigger state is per engine (per session), so keying is unchanged
         // across sessions.
         peerDeviceId: trustedRemoteId,
-        revocations,
+        isPeerRevoked: (id) => isKnownRevoked(this.core.db, id),
         onRestoreSuspected: (s) => {
           if (this.restore?.raise({ ...s, source: "session", at: Date.now() }) === !0)
             try {
@@ -12059,9 +11584,7 @@ var SyncManager = class {
       x255192.toString("hex") === remoteHex && matches.push(row);
     }
     if (matches.length === 0) throw new SyncRefusedError("DENY_UNPAIRED");
-    let revoked = matches.find(
-      (m2) => m2.status === "revoked" || isKnownRevoked(this.core.db, m2.device_id)
-    );
+    let revoked = matches.find((m2) => m2.status === "revoked");
     if (revoked !== void 0) throw new SyncRefusedError("DENY_REVOKED", revoked.device_id);
     let m = matches[0], store = /* @__PURE__ */ new Map([
       [m.device_id, { publicKey: new Uint8Array(m.public_key), status: m.status }]
@@ -12097,12 +11620,12 @@ var SyncManager = class {
     }
   }
   /**
-   * DC-27 §4.3 / DC-08 §3.7: once a peer is revoked (locally or by an
-   * accepted record) its live sessions end. The engine itself also stops at
-   * its next message boundary (it sees the peer in the revoked cutoffs).
+   * DC-27 §4.3 / DC-08 §3.7: once a peer is unpaired here its live sessions end. The engine itself also stops at
+   * its next message boundary (isPeerRevoked). The Tier-1 throttle is kept: the device's changes still arrive through
+   * other devices (DC-16 §2.4 as amended).
    */
   afterPeerRevoked(deviceId) {
-    this.misbehavior.forget(deviceId), this.refusedBy.delete(deviceId), this.lastSync.delete(deviceId);
+    this.refusedBy.delete(deviceId), this.lastSync.delete(deviceId);
     try {
       this.core.db.prepare("DELETE FROM peer_last_sync WHERE device_id = ?").run(deviceId);
     } catch {
@@ -12114,34 +11637,19 @@ var SyncManager = class {
       }
   }
   /**
-   * DC-27 §4.3: Unpair. Server-side confirmation (P2): refuses unless
-   * confirm === true. Signs with the identity key this process already
-   * holds (P7). Idempotent (§4.15): an already revoked peer is a no-op.
+   * DC-27 §4.3: Unpair = cut the direct link only. Server-side confirmation (P2): refuses unless confirm === true.
+   * Idempotent (§4.15): an already revoked peer is a no-op.
    */
   async unpairDevice(deviceId, confirm, opts = {}) {
     if (confirm !== !0) throw new UnpairError("ERR_CONFIRM", "confirm:true required");
     if (typeof deviceId != "string" || deviceId.length === 0)
       throw new UnpairError("ERR_NOT_PAIRED", "device_id required");
-    let out = await unpairLocal(this.core.db, {
+    return unpairLocal(this.core.db, {
       deviceId,
       selfDeviceId: this.identity.deviceId,
-      privateKey: this.identity.privateKey,
       hlcNow: () => this.core.hlcNow(),
-      beforeCommit: opts.beforeCommit,
-      retired: opts.retired === !0
-    });
-    if (out.already)
-      return console.error(`[tide] unpair: ${shortDeviceId(deviceId)} already revoked; no-op`), { ok: !0, already: !0 };
-    this.afterPeerRevoked(deviceId);
-    let peersToTell = listTrustedPeers(this.core.db).length;
-    console.error(
-      `[tide] unpair: ${shortDeviceId(deviceId)} revoked; record stored; telling ${peersToTell} peers`
-    );
-    try {
-      this.urgentPush?.();
-    } catch {
-    }
-    return { ok: !0, already: !1, triple: out.triple, peers_to_tell: peersToTell };
+      beforeCommit: opts.beforeCommit
+    }).already ? (console.error(`[tide] unpair: ${shortDeviceId(deviceId)} already revoked; no-op`), { ok: !0, already: !0 }) : (this.afterPeerRevoked(deviceId), console.error(`[tide] unpair: ${shortDeviceId(deviceId)} revoked`), { ok: !0, already: !1 });
   }
   /** DC-27 P8: the Removed devices section. */
   removedDevices() {
@@ -12507,19 +12015,7 @@ function makeSyncDispatcher(sync, core, endpoints) {
     device_id: p.device_id,
     candidates: candidatesForPeer(endpoints.endpointCache, p)
   }));
-  return sync.urgentPush ??= () => {
-    (async () => {
-      for (let t of trustedEndpoints())
-        if (t.candidates.length !== 0)
-          try {
-            await dialCandidates(sync, t.device_id, t.candidates);
-          } catch (err2) {
-            let code = err2 instanceof NoCandidateSyncedError ? err2.attempts.map((x) => x.outcome).join("+") || "no_address" : err2 instanceof SyncRefusedError ? err2.decision : err2 instanceof Error ? err2.name : "error";
-            console.error(`[tide] unpair: urgent push to ${shortDeviceId(t.device_id)} failed (${code})`);
-          }
-    })().catch(() => {
-    });
-  }, (op, args) => {
+  return (op, args) => {
     switch (op) {
       // TD-104: which commit this backend was built from (About screen).
       case "build_info":
@@ -12715,7 +12211,7 @@ function makeSyncDispatcher(sync, core, endpoints) {
       // A2 (design 2.3): the identity switch. The reply leaves first; the exit follows it (see main()).
       case "start_fresh":
         return sync.startFresh(args.confirmed);
-      // DC-27 §4.11 / P8: Removed devices + per-peer "told" state.
+      // DC-27 §4.11 / P8: Removed devices.
       case "list_removed_devices":
         return { removed: sync.removedDevices() };
       // DC-28 §4.2/P9: the shell pushes the saved own name (at start and on

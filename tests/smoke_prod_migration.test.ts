@@ -1,5 +1,6 @@
 // Runtime proof on the REAL production schema: copy prod DB, run the actual
 // openDatabase() migration, verify the columns appear and set_reminder works.
+import { SCHEMA_VERSION } from "../src/persistence/schema.ts";
 import { describe, expect, test } from "vitest";
 import { openDatabase } from "../src/persistence/database.ts";
 import { EventCore } from "../src/persistence/bridges/event_core.ts";
@@ -35,7 +36,7 @@ describe("runtime migration proof on a copy of the real production DB", () => {
       // Schema at 10 (v9 = DC-27 revocation cutoff + ACK store; v10 =
       // DC-28 peers.announced_name).
       const v = (core.db.prepare("SELECT version FROM schema_version").get() as { version: number }).version;
-      expect(v).toBe(15);
+      expect(v).toBe(SCHEMA_VERSION);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

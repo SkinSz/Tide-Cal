@@ -125,31 +125,6 @@ describe("TD-111 real transport: first candidate fails, second works, one attemp
     await a.restart({});
     expect(await candidatesOf(a, b)).toEqual([{ host: "127.0.0.1", port: p2 }]);
   }, 120_000);
-
-  test("automatic path (urgent push to the remaining peer on unpair) also gets through in one attempt", async () => {
-    // A trusts B and X; B trusts A and X. A unpairs X: the revocation must
-    // reach B although A's first candidate for B is dead. (The scheduler's
-    // timers are not wired to local changes in the sidecar today, so the
-    // urgent-push path is the automatic dialer that can be driven for real.)
-    const { a, b, p2 } = await primedPair();
-    const x = await start("td111x");
-    await pairDevices(a, x);
-    await pairDevices(b, x);
-    await a.rpc("mdns_event", answer(b, ["127.0.0.1"], p2));
-
-    a.stderr.length = 0;
-    await a.rpc("unpair_device", { device_id: x.deviceId, confirm: true });
-    const deadline = Date.now() + 20_000;
-    let seen = true;
-    while (Date.now() < deadline) {
-      const info = await b.rpc("device_info");
-      seen = info.paired_peers.some((p: { device_id: string }) => p.device_id === x.deviceId);
-      if (!seen) break;
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    expect(seen, `B never learned of the revocation; A log:\n${a.stderr.join("\n")}`).toBe(false);
-    expect(a.stderr.join("\n")).not.toMatch(/urgent push to \w+ failed/);
-  }, 180_000);
 });
 
 describe("TD-111: link-local addresses are dropped", () => {

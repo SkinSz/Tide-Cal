@@ -68,9 +68,7 @@ import { BATCH_TARGET_BYTES, splitChangesByBytes } from "./batch_split.ts";
 import {
   SnapshotStream,
   buildSnapshot,
-  heldCutoffs,
   readAppliedUpto,
-  refusesDeclaredFrontier,
   type Snapshot,
   type SnapshotEntry,
 } from "./full_state.ts";
@@ -81,17 +79,6 @@ import {
   offerSessionKey,
   resolveOfferRace,
 } from "./full_state_triggers.ts";
-// DC-10: revocation propagation rides every sync session as piggyback
-// traffic (§2.2) with per-peer ACK bookkeeping (§2.5/§3).
-import type {
-  RevocationTriple,
-  SignedRevocation,
-} from "../security/revocation.ts";
-
-function sigToHex(sig: Uint8Array): string {
-  return Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 /**
  * Pkg4 (QA M-3 / QA-1 F3, correlated BND-08): bounded per-message idle
  * timeout for the sync session's blocking receive points.
@@ -127,7 +114,7 @@ export const SYNC_IDLE_TIMEOUT_MS = 15_000;
 
 /**
  * TD-020: bounded post-ACK drain length, in receiveWithTimeout polls.
- * Sibling messages (REVOCATIONS_ACK, late CHANGES_BATCH) sitting behind the
+ * Sibling messages (late CHANGES_BATCH) sitting behind the
  * peer's CHANGES_ACK terminator are processed before the barrier exits; this
  * many consecutive quiet polls ends the drain. A poll-count bound (not a
  * time value): the idle/idle-bound semantics are untouched.
@@ -152,14 +139,6 @@ export class SyncIdleTimeoutError extends Error {
     );
     this.name = "SyncIdleTimeoutError";
   }
-}
-
-function sigFromHex(hex: string): Uint8Array {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
 }
 
 export type SyncMessage =
@@ -245,42 +224,11 @@ export type SyncMessage =
       tombstones?: Snapshot["tombstones"];
       /** Engine extension: marks the last message of the snapshot stream. */
       final?: boolean;
-    }
-  // --- DC-08 §3.7 / DC-10 §2.2–§3 revocation piggyback carriers ---
-  | {
-      v: 1;
-      type: "REVOCATION_RECORDS";
-      /** Hex-encoded detached signatures over canonical record bytes. */
-      records: Array<{ record: SignedRevocation["record"]; signature_hex: string }>;
-    }
-  | { v: 1; type: "REVOCATIONS_ACK"; accepted: RevocationTriple[] };
+    };
 
 /**
- * DC-10 boundary adapter handed to the engine by the composition root.
- * The engine calls it at the right points in the session flow; all trust
- * decisions stay inside the security layer (DC-10 §4).
- */
-export interface RevocationChannel {
-  /** §2.2: ALL accepted records not yet ACKed by this peer. */
-  queueFor(peerDeviceId: string): SignedRevocation[];
-  /** DC-05 §7.2 verify + store-once acceptance of one inbound record. */
-  acceptInbound(signed: SignedRevocation, fromPeer: string): Promise<boolean>;
-  /** Triples this device has ACCEPTED (sent as REVOCATIONS_ACK, §3). */
-  acceptedTriples(): RevocationTriple[];
-  /** §2.5: mark the peer's ack claims; stops re-sending to them. */
-  recordAck(fromPeer: string, triples: RevocationTriple[]): void;
-  /**
-   * DC-05 Appendix A.2 (DC-27 P12): per known-revoked producer, the highest
-   * history cutoff held. Changes with seq > cutoff are dropped on arrival
-   * and never requested. Optional: channels without it reject nothing.
-   */
-  revokedCutoffs?(): Map<string, number>;
-}
-
-/**
- * DC-08 §3.7 / TR-7 (DC-27 TR-10): a VALID revocation naming the CURRENT
- * peer was accepted. The session stops: no further requests, batches or
- * ACKs (not even the REVOCATIONS_ACK for the record itself).
+ * DC-08 §3.7 (DC-27 v4): the user unpaired the CURRENT peer on this device
+ * during the session. The session stops: no further requests, batches or ACKs.
  */
 export class PeerRevokedCutoff extends Error {
   constructor() {
@@ -364,10 +312,10 @@ export interface SyncEngineDeps {
   /** Stable identity of the connected peer, when known at session level. */
   peerDeviceId?: string;
   /**
-   * DC-10 revocation propagation adapter (§2.2/§2.5). When provided,
-   * REVOCATION_RECORDS / REVOCATIONS_ACK piggyback on every session.
+   * DC-27 v4: true when the user has unpaired this device id here (peers.status = 'revoked'). Checked at every
+   * message boundary, so an unpair during a session ends it.
    */
-  revocations?: RevocationChannel;
+  isPeerRevoked?: (deviceId: string) => boolean;
   /**
    * TD-006 / DC-16: per-peer misbehavior tracker (Tier-1 in-memory ladder).
    * Shared instance across sessions keeps ladder state alive process-wide;
@@ -437,20 +385,14 @@ export interface SessionStats {
    * Counted apart from receivedApplied so its meaning stays unchanged.
    */
   snapshotDeletions?: number;
-  /**
-   * DC-27 §4.14: changes dropped because their producer is known-revoked
-   * and their seq is above the held cutoff (no quarantine row, no skip row).
-   */
-  receivedRejectedRevoked?: number;
   /** Batch B (DC-08 F.4): records dropped at the refusal gate (a mark, an allowance or the ceiling); never stored, never fed to the ladder. */
   refusedStorage?: number;
   /**
    * DC-09 Appendix A.2: full-state offers and snapshot messages declined
-   * because the sender's declared applied frontier is missing, malformed or
-   * above a held revocation cutoff. Silent; not a misbehavior signal.
+   * because snapshots are off in this version or the stream was malformed. Silent; not a misbehavior signal.
    */
   snapshotsDeclined?: number;
-  /** DC-27 TR-10: true when the session ended by the mid-session cutoff. */
+  /** DC-27 TR-10: true when the session ended by the mid-session unpair. */
   peerRevoked?: boolean;
   /**
    * Pkg6 (item 8): true when this session's HELLO carried the DC-02 §4.1
@@ -465,7 +407,7 @@ export interface SessionStats {
   /**
    * Completion rule O1-O3: how THIS side's pull ended. Absent only when the
    * session ended before the pull phase decided (a failed session) or was cut
-   * off by a revocation.
+   * off by an unpair.
    */
   outcome?: PullOutcome;
   /**
@@ -868,7 +810,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // transport on a phantom ACK). Same root as TD-019 F3; fixed here.
     stashed.length = 0;
     peerAckSeen = false;
-    revocationAckDue = false;
     // DC-09 Appendix A.2: a declined snapshot stream stays declined.
     snapshotStreamDeclined = false;
     // Pkg5b: truthful self-frontier seeding BEFORE the pull loop (see doc).
@@ -910,13 +851,9 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     // enforcement (see noteHelloClockAnomaly doc).
     noteHelloClockAnomaly(peerHello.device_clock, peerKey, stats);
 
-    // --- DC-10 §2.2: push our full revocation queue for this peer ---
-    await pushRevocationQueue(transport, stats);
-
     // --- pull what we need (completion rule C2-C4, M1-M3, O1-O3) ---
     // C2: the session target is what the peer announced it can SERVE
-    // (never its device_clock, which also holds numbers it only heard of),
-    // lowered to the cutoff of a removed device (DC-27). It never moves.
+    // (never its device_clock, which also holds numbers it only heard of). It never moves.
     // Pkg5b (QA M-4): self-produced sequences are never needed.
     const target = pullTarget(peerHello.servable_upto);
     const neededTotal = missingNumbers(target);
@@ -933,7 +870,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     let missingBefore = neededTotal;
     for (;;) {
       // A refused origin (sticky mark, global mark; also one that tripped during this very session) is not requested again.
-      const ranges = clampRevoked(neededRanges(holder.knowledge, target, deps.selfDeviceId)).filter(
+      const ranges = neededRanges(holder.knowledge, target, deps.selfDeviceId).filter(
         (r) => r.device_id === deps.selfDeviceId || isExcludedFromPull(deps.db, r.device_id) === undefined,
       );
       if (ranges.length === 0) break;
@@ -1118,15 +1055,13 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
      * changed: the barrier reuses SYNC_IDLE_TIMEOUT_MS as designed.
      *
      * TD-020 (TRP-1/TRP-4b regression): on CHANGES_ACK the barrier no longer
-     * returns immediately. A REVOCATIONS_ACK or a late CHANGES_BATCH may sit
-     * in the same pipe behind the terminator; exiting at first sight of the
-     * ACK stranded those siblings (A's revocation queue never drained — got
-     * 1, want 0). Instead the barrier performs a BOUNDED post-ACK drain
+     * returns immediately. A late CHANGES_BATCH may sit in the same pipe
+     * behind the terminator; exiting at first sight of the ACK stranded it. Instead the barrier performs a BOUNDED post-ACK drain
      * using the pre-existing receiveWithTimeout poll helper (no timeout
      * value changes, no arbitrary timeout workarounds). Deterministic: after `drainPolls` quiet
      * polls the drain returns regardless. INVARIANT 14 holds — duplicated
-     * or reordered siblings are idempotent (recordAck / duplicate-apply are
-     * byte-level no-ops), so draining a little or a lot is safe.
+     * or reordered siblings are idempotent (duplicate-apply is a
+     * byte-level no-op), so draining a little or a lot is safe.
      */
     untilPeerAck = false,
   ): Promise<void> {
@@ -1199,19 +1134,13 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         noteAck(msg, stats);
         if (barrierMode) {
           // TD-020: joint terminator seen — drain what remains (bounded)
-          // so siblings (REVOCATIONS_ACK, late batches) are not stranded.
+          // so siblings (late batches) are not stranded.
           await drainPostAck(nextMessage, transport, stats);
           return true;
         }
         return false;
       case "HELLO":
         advancePeerKnowledge(msg.device_clock);
-        return false;
-      case "REVOCATION_RECORDS":
-        await handleRevocationRecords(msg, transport, stats);
-        return false;
-      case "REVOCATIONS_ACK":
-        handleRevocationsAck(msg);
         return false;
       default:
         return false;
@@ -1231,11 +1160,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     stats: SessionStats,
   ): Promise<void> {
     for (let poll = 0; poll < DRAIN_POST_ACK_POLLS; poll++) {
-      // TD-044: while our revocation records are unanswered, wait for the answer (or the peer's close) with the idle
-      // bound. The peer read the records before our CHANGES_ACK, so it answers or closes without waiting for us.
-      const msg = revocationAckDue
-        ? await receiveIdleBounded(() => nextMessage(transport), "serve/barrier")
-        : await receiveWithTimeout(() => nextMessage(transport), 5);
+      const msg = await receiveWithTimeout(() => nextMessage(transport), 5);
       if (msg === null) return; // EOF: nothing further can arrive
       if (msg.type === "CHANGES_REQUEST") {
         // Pkg7 review (finding 5): stats.sent per message, like serveRequests.
@@ -1247,10 +1172,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         noteAck(msg, stats); // duplicate terminator: no-op
       } else if (msg.type === "HELLO") {
         advancePeerKnowledge(msg.device_clock);
-      } else if (msg.type === "REVOCATION_RECORDS") {
-        await handleRevocationRecords(msg, transport, stats);
-      } else if (msg.type === "REVOCATIONS_ACK") {
-        handleRevocationsAck(msg); // THE stranded-sibling case TRP-1/4b caught
       } else if (msg.type === "FULL_STATE_SNAPSHOT") {
         applyIncomingSnapshot(msg, stats);
       } else if (msg.type === "FULL_STATE_OFFER") {
@@ -1266,8 +1187,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
 
   /** The peer's CHANGES_ACK (joint session terminator) was seen this session. */
   let peerAckSeen = false;
-  /** TD-044: REVOCATION_RECORDS sent this session and not answered yet. */
-  let revocationAckDue = false;
   const stashed: SyncMessage[] = [];
   /**
    * DC-09 Appendix A.2: the current snapshot stream was declined (or
@@ -1291,7 +1210,7 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   /**
    * Completion rule M2: read the answer to ONE request: every CHANGES_BATCH
    * up to the matching CHANGES_END. Interleaved traffic of the peer (its own
-   * request, its ACK, revocations) is handled inline. The end of the
+   * request, its ACK) is handled inline. The end of the
    * connection, or a failing receive, before the CHANGES_END ends the pull
    * INCOMPLETE ("interrupted"); it is never taken as completion. Returns how
    * many requested numbers the peer said it could not send (M3: counted from
@@ -1345,10 +1264,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
         await handleIncomingOffer(msg, nextMessage, transport, stats);
       } else if (msg.type === "FULL_STATE_SNAPSHOT") {
         applyIncomingSnapshot(msg, stats);
-      } else if (msg.type === "REVOCATION_RECORDS") {
-        await handleRevocationRecords(msg, transport, stats);
-      } else if (msg.type === "REVOCATIONS_ACK") {
-        handleRevocationsAck(msg);
       }
     }
   }
@@ -1520,14 +1435,12 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     return found;
   }
 
-  /** C2: the session target per origin: what the peer can serve, lowered to a removed device's cutoff. */
+  /** C2: the session target per origin: what the peer can serve. */
   function pullTarget(servable: VC): VC {
-    const cutoffs = currentCutoffs();
     const out: VC = {};
     for (const [d, n] of Object.entries(servable)) {
       if (d !== deps.selfDeviceId && isExcludedFromPull(deps.db, d) !== undefined) continue; // DC-08 F.5
-      const c = cutoffs.get(d);
-      out[d] = c === undefined ? n : Math.min(n, c);
+      out[d] = n;
     }
     return out;
   }
@@ -1549,85 +1462,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       total += n;
     }
     return total;
-  }
-
-  // -------------------------------------------------------------------------
-  // DC-10 revocation piggyback (§2.2 push, §2.5 ack bookkeeping, §3 acks)
-  // -------------------------------------------------------------------------
-
-  function revocations(): RevocationChannel | undefined {
-    return deps.revocations;
-  }
-
-  /** Send every record queued for the current peer (AT-LEAST-ONCE, §3). */
-  async function pushRevocationQueue(
-    transport: SyncTransport,
-    stats: SessionStats,
-  ): Promise<void> {
-    const ch = revocations();
-    if (ch === undefined) return;
-    const peer = deps.peerDeviceId ?? "unknown";
-    const queued = ch.queueFor(peer);
-    if (queued.length === 0) return; // nothing to send — no message at all
-    await transport.send({
-      v: 1,
-      type: "REVOCATION_RECORDS",
-      records: queued.map((s) => ({
-        record: s.record,
-        signature_hex: sigToHex(s.signature),
-      })),
-    });
-    revocationAckDue = true;
-    stats.sent++;
-  }
-
-  /**
-   * Accept each inbound record (DC-05 §7.2 verify + store-once), then ACK
-   * everything we hold in the same session (§3 delivery discipline).
-   */
-  async function handleRevocationRecords(
-    msg: Extract<SyncMessage, { type: "REVOCATION_RECORDS" }>,
-    transport: SyncTransport,
-    stats: SessionStats,
-  ): Promise<void> {
-    const ch = revocations();
-    if (ch === undefined) return;
-    const peer = deps.peerDeviceId ?? "unknown";
-    let namesPeer = false;
-    for (const wire of Array.isArray(msg.records) ? msg.records : []) {
-      if (wire === null || typeof wire !== "object" || typeof wire.signature_hex !== "string") {
-        continue; // malformed wire entry: nothing to verify
-      }
-      const accepted = await ch.acceptInbound(
-        { record: wire.record, signature: sigFromHex(wire.signature_hex) },
-        peer,
-      );
-      if (
-        accepted &&
-        deps.peerDeviceId !== undefined &&
-        (wire.record as { revoked_device_id?: unknown } | null)?.revoked_device_id ===
-          deps.peerDeviceId
-      ) {
-        namesPeer = true;
-      }
-    }
-    // DC-08 §3.7 / TR-7: one abort path for all three receive loops.
-    if (namesPeer) throw new PeerRevokedCutoff();
-    await transport.send({
-      v: 1,
-      type: "REVOCATIONS_ACK",
-      accepted: ch.acceptedTriples(),
-    });
-    stats.sent++;
-  }
-
-  function handleRevocationsAck(
-    msg: Extract<SyncMessage, { type: "REVOCATIONS_ACK" }>,
-  ): void {
-    revocationAckDue = false;
-    const ch = revocations();
-    if (ch === undefined) return;
-    ch.recordAck(deps.peerDeviceId ?? "unknown", msg.accepted);
   }
 
   // -------------------------------------------------------------------------
@@ -1721,9 +1555,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     if (outcome !== "staged") {
       // add() discarded everything staged so far: nothing is written.
       snapshotStream = undefined;
-      if (outcome === "declined") {
-        stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      }
       snapshotStreamDeclined = msg.final !== true;
       return;
     }
@@ -1743,12 +1574,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     transport: SyncTransport,
     stats: SessionStats,
   ): Promise<void> {
-    // DC-09 Appendix A.2: a receiver holding a cutoff declines (silently,
-    // §7.4: no ACCEPT) an offer whose declared frontier is tainted/missing.
-    if (refusesDeclaredFrontier(offer.applied_upto, heldCutoffs(deps.db))) {
-      stats.snapshotsDeclined = (stats.snapshotsDeclined ?? 0) + 1;
-      return;
-    }
     await transport.send({
       v: 1,
       type: "FULL_STATE_ACCEPT",
@@ -1929,41 +1754,12 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
     return null;
   }
 
-  /** DC-27 §4.14: current cutoffs (re-read per call: mid-session acceptance). */
-  function currentCutoffs(): Map<string, number> {
-    return deps.revocations?.revokedCutoffs?.() ?? new Map();
-  }
-
   /**
-   * DC-27 V5: never REQUEST a revoked producer's seqs above the cutoff. They
-   * would be dropped on arrival, the range would never shrink, and the pull
-   * loop would count persistent gap rounds (DC-09 Trigger A) every session.
+   * DC-08 §3.7 / DC-27 v4: once the user has unpaired the CURRENT peer on this device, nothing more is applied from it
+   * or served to it: the session ends at this message boundary.
    */
-  function clampRevoked(
-    ranges: Array<{ device_id: string; lo: number; hi: number }>,
-  ): Array<{ device_id: string; lo: number; hi: number }> {
-    const cutoffs = currentCutoffs();
-    if (cutoffs.size === 0) return ranges;
-    const out: Array<{ device_id: string; lo: number; hi: number }> = [];
-    for (const r of ranges) {
-      const c = cutoffs.get(r.device_id);
-      if (c === undefined) {
-        out.push(r);
-        continue;
-      }
-      const hi = Math.min(r.hi, c);
-      if (r.lo <= hi) out.push({ device_id: r.device_id, lo: r.lo, hi });
-    }
-    return out;
-  }
-
-  /**
-   * DC-08 §3.7 / DC-27 §4.3: once the CURRENT peer is known-revoked (local
-   * unpair, or a record accepted in any session), nothing more is applied
-   * from it or served to it: the session ends at this message boundary.
-   */
-  function assertPeerNotRevoked(cutoffs: Map<string, number> = currentCutoffs()): void {
-    if (deps.peerDeviceId !== undefined && cutoffs.has(deps.peerDeviceId)) {
+  function assertPeerNotRevoked(): void {
+    if (deps.peerDeviceId !== undefined && deps.isPeerRevoked?.(deps.peerDeviceId) === true) {
       throw new PeerRevokedCutoff();
     }
   }
@@ -1997,11 +1793,10 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   }
 
   function applyBatch(changes: ChangeRecord[], stats: SessionStats): void {
-    const cutoffs = currentCutoffs();
-    assertPeerNotRevoked(cutoffs);
+    assertPeerNotRevoked();
     const refusedPerOrigin = new Map<string, number>();
     try {
-      applyBatchRecords(changes, stats, cutoffs, refusedPerOrigin);
+      applyBatchRecords(changes, stats, refusedPerOrigin);
     } finally {
       for (const [origin, n] of refusedPerOrigin) countRefused(deps.db, origin, n);
     }
@@ -2010,7 +1805,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
   function applyBatchRecords(
     changes: ChangeRecord[],
     stats: SessionStats,
-    cutoffs: Map<string, number>,
     refusedPerOrigin: Map<string, number>,
   ): void {
     for (const raw of changes) {
@@ -2031,19 +1825,6 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
       if (isHardBlocked(producer)) {
         stats.receivedDroppedBlocked = (stats.receivedDroppedBlocked ?? 0) + 1;
         continue;
-      }
-
-      // --- DC-05 §7.3 as amended (Appendix A.2, DC-27 P12): a change of a
-      // known-revoked producer above the highest held cutoff is dropped on
-      // arrival: no quarantine row, no skip row, no clock merge, no ladder
-      // feed. Other producers' streams are untouched (V5).
-      const revokedCutoff = cutoffs.get(producer);
-      if (revokedCutoff !== undefined) {
-        const seq = (raw as { local_seq?: unknown } | null)?.local_seq;
-        if (typeof seq === "number" && Number.isInteger(seq) && seq > revokedCutoff) {
-          stats.receivedRejectedRevoked = (stats.receivedRejectedRevoked ?? 0) + 1;
-          continue;
-        }
       }
 
       // --- TD-006 Tier 1 Level 2/3 (in-memory): throttle/suspend intake
@@ -2225,12 +2006,9 @@ export function createSyncEngine(deps: SyncEngineDeps): SyncEngine {
    * for the held numbers a second time and receiving them again.)
    */
   function retryHeld(stats: SessionStats): void {
-    const cutoffs = currentCutoffs();
     for (;;) {
       let progress = false;
       for (const record of [...sessionHeld.values()]) {
-        const cutoff = cutoffs.get(record.device_id);
-        if (cutoff !== undefined && record.local_seq > cutoff) continue;
         const outcome = applyRemoteChangeDetailed(deps.db, record, holder.knowledge, deps.mutateEntity, { self: deps.selfDeviceId });
         if (outcome === "not_applicable") continue;
         sessionHeld.delete(heldKey(record));

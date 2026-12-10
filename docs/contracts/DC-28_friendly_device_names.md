@@ -184,6 +184,9 @@ never lets anyone choose a name. This contract defines:
      restricts identity claims in messages; a name is not identity,
      yet the amendment must say so).
 
+AMENDED (DC-27 v4, project owner 2026-12-10): the Removed devices list keeps
+labels; its "told" list and the disambiguation of that list (P7) are removed.
+
 4.7  LABEL RULE (one function, every surface)
 
        label(device_id):

@@ -11,7 +11,11 @@ AMENDED 2026-11-27 (owner-approved design A1): schema version 14, local-only
         but unused; nothing writes or reads it any more (see E.2).
 AMENDED 2026-12-06 (batch B, design r5.3, owner approved): no schema change; 4.13
         sentence, 4.10 reasons, retention exemption (amendment H at the end).
-AMENDED 2026-11-29 (owner-approved design B): schema version 15 (CURRENT),
+AMENDED (unpair = direct link only, via DC-27 v4, project owner 2026-12-10): schema
+        version 16 (CURRENT): peers.revoked_at INTEGER (epoch ms, NULL while trusted)
+        is added; the tables revocation_records (4.9) and revocation_acks (Appendix
+        X.1) are DROPPED. Migration and repair: DC-27 Appendix C.6.
+AMENDED 2026-11-29 (owner-approved design B): schema version 15,
         local-only storage counts and refusal marks, quarantine origin
         columns, triggers (amendment G at the end of this file).
 
@@ -330,6 +334,8 @@ CREATE TABLE peers (
 -- status transitions trusted->revoked only; enforced in code (DC-05 §7.2).
 
 4.9  Revocation records (DC-05 §7)
+     WITHDRAWN in schema 16 (DC-27 v4): the table below is dropped. The
+     unpair is stored as peers.status = 'revoked' plus peers.revoked_at.
 
 CREATE TABLE revocation_records (
     revoked_device_id    TEXT NOT NULL,
@@ -711,7 +717,8 @@ TR-11 IDENTITY PRIVACY: static assertion/test that the identity table
 APPENDIX X — SCHEMA ADDITIONS (owner-approved 2026-11-14)
 ==================================================================
 
-X.1  DC-27 P5: a persisted revocation ACK store, one row per
+X.1  WITHDRAWN in schema 16 (DC-27 v4): the revocation ACK store is dropped.
+     Former text: DC-27 P5: a persisted revocation ACK store, one row per
      (peer device_id, revocation triple) a peer has acknowledged
      (DC-10 §2.5: never reset except by local data loss). Additive
      table; exact DDL fixed at implementation, with a migration test.

@@ -5,7 +5,6 @@ import { randomUUID } from "node:crypto";
 import { BACKFILL_QUARANTINE_ORIGIN_SQL, DDL, RECOUNT_PRODUCER_BYTES_SQL, SCHEMA_VERSION, STORAGE_V15_SQL } from "./schema.ts";
 import { announcedNameFromPeer } from "../domain/device_names.ts";
 import { applyWithFirstSeen } from "./reminder_first_seen.ts";
-import { revokedCutoffs } from "../security/revocation_store.ts";
 import {
   changeId,
   type ChangeRecord,
@@ -27,6 +26,8 @@ export interface OpenOptions {
   path: string;
   /** SQLCipher key when an encrypted build is available (see report note). */
   encryptionKey?: string;
+  /** This device's id: the v16 migration keeps only unpairs signed by it (DC-27 v4). */
+  selfDeviceId?: string;
 }
 
 export function openDatabase(opts: OpenOptions): Database.Database {
@@ -39,11 +40,11 @@ export function openDatabase(opts: OpenOptions): Database.Database {
   // NOTE (encryption-at-rest, DC-07 owner decision): SQLCipher requires a
   // custom better-sqlite3 build. Dev phase runs plaintext; production build
   // MUST wire opts.encryptionKey into the pragma before shipping.
-  initializeSchema(db);
+  initializeSchema(db, opts.selfDeviceId);
   return db;
 }
 
-function initializeSchema(db: Database.Database): void {
+function initializeSchema(db: Database.Database, selfDeviceId?: string): void {
   let row: { version: number } | undefined;
   try {
     row = db
@@ -71,9 +72,6 @@ function initializeSchema(db: Database.Database): void {
     // but lack the columns. Re-run the v7 column-adds (guarded, idempotent)
     // when they are missing. A v8 stamp would not fix DBs already at 7.
     db.transaction(() => ensureReminderColumnsV7(db))();
-    // DC-27 v9 repair (idempotent): a DB stamped v9 must carry the
-    // revocation cutoff column and the ACK store.
-    db.transaction(() => ensureRevocationSchemaV9(db))();
     // DC-28 v10 repair (idempotent): a DB stamped v10 without the column
     // gets it, and only THEN its one-time name move (the column is absent,
     // so no nickname can have been set through it yet).
@@ -88,6 +86,8 @@ function initializeSchema(db: Database.Database): void {
     db.transaction(() => ensureLocalNoticesV14(db))();
     // v15 (storage counts, refusal marks, quarantine origin columns, triggers): additive, idempotent repair.
     db.transaction(() => ensureStorageSchemaV15(db))();
+    // v16 (peers.revoked_at, record tables gone): idempotent repair.
+    db.transaction(() => ensureDirectLinkV16(db, selfDeviceId))();
   } else if (row.version < SCHEMA_VERSION) {
     // Forward migrations (run oldest-first, inside one transaction).
     const tx = db.transaction(() => {
@@ -220,13 +220,6 @@ function initializeSchema(db: Database.Database): void {
       // this branch instead, so the guarded, idempotent repair runs here
       // too, and the FIRST open repairs it.
       ensureReminderColumnsV7(db);
-      if (row!.version <= 9) {
-        // DC-27 P5/P12 (DC-07 Appendix X.1, DC-05 Appendix A): additive.
-        // "<= 9", not "< 9": since v10 a v9-stamped DB no longer takes the
-        // == SCHEMA_VERSION repair branch, so the idempotent v9 repair runs
-        // here for it (DDL/migration drift, smoke round 5 lesson).
-        ensureRevocationSchemaV9(db);
-      }
       if (row!.version < 10) {
         // DC-28 §4.9 (DC-07 amendment O1): announced_name + one-time move.
         ensurePeerNamesSchemaV10(db);
@@ -253,6 +246,8 @@ function initializeSchema(db: Database.Database): void {
         // v15: storage counts, refusal marks, quarantine origin columns, triggers (DC-07 amendment G): additive.
         ensureStorageSchemaV15(db);
       }
+      // v16: unpair = direct link only (DC-27 v4). Always runs: idempotent, and it needs no record table.
+      ensureDirectLinkV16(db, selfDeviceId);
       db.prepare("UPDATE schema_version SET version = ?").run(SCHEMA_VERSION);
     });
     tx();
@@ -391,38 +386,39 @@ function ensureReminderColumnsV7(db: Database.Database): void {
 }
 
 /**
- * DC-27 v9 schema pieces, guarded so the migration and the == v9 repair can
- * both run it: revocation_records (created if a hand-built DB lacks it) with
- * the revoked_after_seq cutoff column, and the persisted revocation ACK
- * store. Additive only: no existing row is changed.
+ * DC-27 v4 (schema 16): unpairing is a local fact. Adds peers.revoked_at (ms) and removes the record store. A revoked
+ * row stays revoked only when this device unpaired it itself (a valid record signed by self) or when no record says
+ * anything; a row that only another device's record flipped goes back to trusted (the user never unpaired it here).
+ * Idempotent: safe on every open; without the old tables it only guarantees the column and a date on revoked rows.
  */
-function ensureRevocationSchemaV9(db: Database.Database): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS revocation_records (
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    reason               TEXT,
-    record_bytes         BLOB NOT NULL,
-    signature            BLOB NOT NULL,
-    verification_state   TEXT NOT NULL CHECK
-                         (verification_state IN ('pending','valid','invalid')),
-    received_at_hlc      INTEGER NOT NULL,
-    revoked_after_seq    INTEGER,
-    PRIMARY KEY (revoked_device_id, revoked_by_device_id, revoked_at_hlc))`);
-  const cols = (
-    db.prepare("PRAGMA table_info(revocation_records)").all() as Array<{ name: string }>
-  ).map((c) => c.name);
-  if (!cols.includes("revoked_after_seq")) {
-    db.exec("ALTER TABLE revocation_records ADD COLUMN revoked_after_seq INTEGER");
+function ensureDirectLinkV16(db: Database.Database, selfDeviceId?: string): void {
+  const has = (t: string): boolean => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t) !== undefined;
+  if (has("peers")) {
+    const cols = (db.prepare("PRAGMA table_info(peers)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!cols.includes("revoked_at")) db.exec("ALTER TABLE peers ADD COLUMN revoked_at INTEGER");
+    if (has("revocation_records")) {
+      // Without our own id no record can count as self-signed: every revoked row would be re-trusted and the evidence dropped.
+      if (selfDeviceId === undefined && (db.prepare("SELECT COUNT(*) AS n FROM revocation_records").get() as { n: number }).n > 0) {
+        throw new Error("schema 16 upgrade refused: this database holds revocation records and no device id was given");
+      }
+      const rows = db.prepare("SELECT device_id, status FROM peers").all() as Array<{ device_id: string; status: string }>;
+      const own = db.prepare(
+        `SELECT MIN(revoked_at_hlc) AS t FROM revocation_records
+          WHERE revoked_device_id = ? AND revoked_by_device_id = ? AND verification_state = 'valid'`,
+      );
+      const any = db.prepare(
+        "SELECT COUNT(*) AS n FROM revocation_records WHERE revoked_device_id = ? AND verification_state = 'valid'",
+      );
+      const set = db.prepare("UPDATE peers SET status = ?, revoked_at = ? WHERE device_id = ?");
+      for (const r of rows) {
+        const t = selfDeviceId === undefined ? null : (own.get(r.device_id, selfDeviceId) as { t: number | null }).t;
+        if (t !== null) set.run("revoked", t, r.device_id);
+        else if (r.status === "revoked" && (any.get(r.device_id) as { n: number }).n >= 1) set.run("trusted", null, r.device_id);
+      }
+    }
+    db.exec("UPDATE peers SET revoked_at = 0 WHERE status = 'revoked' AND revoked_at IS NULL");
   }
-  db.exec(`CREATE TABLE IF NOT EXISTS revocation_acks (
-    peer_device_id       TEXT NOT NULL,
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    acked_at             INTEGER NOT NULL,
-    PRIMARY KEY (peer_device_id, revoked_device_id, revoked_by_device_id,
-                 revoked_at_hlc))`);
+  db.exec("DROP TABLE IF EXISTS revocation_records; DROP TABLE IF EXISTS revocation_acks;");
 }
 
 /**
@@ -878,8 +874,8 @@ export interface PrerequisiteState {
 
 /**
  * What the change's causality clock covers: need[d] = clock[d] (for the
- * change's own origin: seq - 1); a removed device (accepted unpairing record
- * on THIS device) is only needed up to min(clock[d], its effective cutoff).
+ * change's own origin: seq - 1). Every origin counts in full, removed devices
+ * included (unpair is a direct-link fact; their changes still arrive by relay).
  * A seq counts as in when applied, or skipped (quarantined). Decided from
  * local state only.
  */
@@ -888,7 +884,6 @@ export function prerequisiteState(
   record: ChangeRecord,
   opts: { rejectionIgnoresOwnOrigin?: boolean } = {},
 ): PrerequisiteState {
-  const cutoffs = revokedCutoffs(db);
   const appliedRow = db.prepare(
     "SELECT applied_through AS v FROM applied_upto WHERE producer_device_id = ?",
   );
@@ -899,9 +894,7 @@ export function prerequisiteState(
   let missingOrigin: string | null = null;
   const need = new Map<string, number>();
   for (const [origin, seq] of Object.entries(record.causality_clock)) {
-    let n = origin === record.device_id ? record.local_seq - 1 : seq;
-    const cutoff = cutoffs.get(origin);
-    if (cutoff !== undefined) n = Math.min(n, cutoff);
+    const n = origin === record.device_id ? record.local_seq - 1 : seq;
     if (n > 0) need.set(origin, n);
   }
   if (!need.has(record.device_id) && record.local_seq > 1) {

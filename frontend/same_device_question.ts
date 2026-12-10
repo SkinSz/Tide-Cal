@@ -14,7 +14,7 @@ export const BTN_NO = "No, keep both";
 export function questionLines(name: string): string[] {
   return [
     `${name} has just paired as a new device. Is this the same laptop starting fresh?`,
-    "If yes, Tide removes the old entry. Everything the old entry made stays here, including changes that have not reached every device yet. The old entry is cut off wherever this removal reaches: this device and the devices this device tells. To remove it everywhere, answer Yes on each of your devices.",
+    "If yes, Tide removes the old entry. Everything the old entry made stays here, including changes that have not reached every device yet. This device stops syncing with the old entry. To remove it everywhere, answer Yes on each of your devices.",
   ];
 }
 

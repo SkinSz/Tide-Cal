@@ -2,6 +2,7 @@
 // B1 B2 B3 B4 B5 B6 B10 B11 B12 B16: simulated clock + the REAL reminder runtime + the REAL database
 // layer. (Sync-dependent tests B4b B7 B8 B9 B13 B17 are in stepb_sync_real.test.ts: real processes.)
 // Seams used: SEAMS.md S-1 (setReminder atTime), S-2 (reminders.at_time), S-3 (reminder_first_seen).
+import { SCHEMA_VERSION } from "../src/persistence/schema.ts";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 import Database from "better-sqlite3";
 import {
@@ -661,7 +662,7 @@ describe("B22 (D.4/C.6) upgrade 12 -> 13: no note rows are created; future remin
 
     const db = openDatabase({ path }); // the migration under test
     try {
-      expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(15);
+      expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(SCHEMA_VERSION);
       expect((db.prepare("SELECT COUNT(*) n FROM reminder_first_seen").get() as { n: number }).n, "the migration inserts no notes").toBe(0);
       const delivered: ScheduledFire[] = [];
       const clock = { now: L(2027, 1, 25, 10, 0) };

@@ -450,7 +450,7 @@ export class EventCore {
 
   constructor(dbPath: string, deviceId?: string, opts: { silentDefaultCalendar?: boolean } = {}) {
     this.dbPath = dbPath;
-    this.db = openDatabase({ path: dbPath });
+    this.db = openDatabase({ path: dbPath, selfDeviceId: deviceId });
     // Explicit id keeps one device = ONE identity across core + sync engine;
     // the marker-file fallback stays for legacy/standalone constructions.
     this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath);

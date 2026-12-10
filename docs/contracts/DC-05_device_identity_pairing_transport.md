@@ -8,6 +8,12 @@ AMENDED v3 by project owner (2026-11-14). See Appendix B; supersedes
 AMENDED by project owner (2026-11-27, via DC-27 §4.16 and §4.17). See
         §2.2, §2.5 (identity files) and Appendix A.2 (combining rule
         for revocation cutoffs).
+AMENDED (unpair = direct link only, via DC-27 v4, project owner 2026-12-10).
+        §7.1 record signing, §7.2 record verification, §7.3 propagation and
+        Appendix A (record field, cutoff and combining rule) are WITHDRAWN. §3.3
+        canSynchronize stays. §7.3 now reads: a device refuses sessions with
+        any peer it unpaired itself (DENY_REVOKED); changes of that peer that
+        arrive through other devices are accepted.
 Depends on: Architecture Spec v0.3 §15–§20, §25, §29, §30, §31; DC-01 §7;
             DC-02 §4
 Unblocks: sync protocol implementation, network/transport layer,

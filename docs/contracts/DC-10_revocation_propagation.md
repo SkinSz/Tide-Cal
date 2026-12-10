@@ -1,6 +1,9 @@
 # TIDE DESIGN CONTRACT DC-10
 # Trust-Revocation Propagation
-Status: APPROVED by project owner (2026-08-25)
+Status: SUPERSEDED by DC-27 v4 (project owner, 2026-12-10). Unpairing cuts only
+        the direct link: no revocation record is signed, propagated, acknowledged
+        or stored, and no cutoff applies. This contract is kept as history only
+        and is not implemented. Former status: APPROVED (2026-08-25).
 AMENDED v2 by project owner (2026-11-14). See Appendix A; supersedes E3
         where they conflict.
 

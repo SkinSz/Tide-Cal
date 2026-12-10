@@ -56,7 +56,7 @@ async function syncOp(op: string, args: Record<string, unknown>): Promise<unknow
     case "peer_state":
       return { peers: [peerRow()] };
     case "list_removed_devices":
-      return { removed: [{ device_id: R, label: EVIL_R, removed_at: Date.UTC(2026, 10, 1), told: [{ device_id: W, label: EVIL, done: false }] }] };
+      return { removed: [{ device_id: R, label: EVIL_R, removed_at: Date.UTC(2026, 10, 1) }] };
     case "list_quarantine":
       return {
         rows: [
@@ -367,7 +367,7 @@ describe("TR-6 / TR-9 every §4.10 surface: short ids only, names as literal tex
     expect(list.querySelector(".name-editor")).toBeNull();
     expect(list.querySelector(".unpair-panel")!.textContent).toContain(`Unpair ${EVIL}?`);
     expect(byId.get("removed-devices-list")!.textContent).toContain(EVIL_R);
-    expect(byId.get("removed-devices-list")!.textContent).toContain(`${EVIL} - waiting`);
+    expect(byId.get("removed-devices-list")!.textContent, "batch C: no told line any more").not.toContain(" - waiting");
     assertSafe(paired, [EVIL, EVIL_R]);
     // Rename -> Save sends the nickname through set_peer_nickname
     buttonByText(list, "Rename")!.click();

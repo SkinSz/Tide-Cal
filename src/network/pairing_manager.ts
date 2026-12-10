@@ -142,8 +142,6 @@ export function sqlPeerStore(db: Database): TrustedPeerStore {
     store({ deviceId, publicKey, announcedName, pairedAtMs }): boolean {
       // DC-27 P10 (S8): the upsert can never flip a 'revoked' row back to
       // trusted — the WHERE guard makes it a no-op, and a no-op is refused.
-      // An id named by a stored valid record is refused too (no peers row
-      // needed: known-revoked by gossip, DC-05 §7.3).
       if (isKnownRevoked(db, deviceId)) throw new PairingRefusedError();
       const info = db
         .prepare(

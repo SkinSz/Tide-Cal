@@ -391,7 +391,7 @@ function renderPeerStates(): void {
         const rec = document.createElement("div");
         rec.className = "muted";
         rec.textContent =
-          "This device keeps sending changes that can't be used. Consider unpairing it (Paired devices → Unpair...). Nothing happens automatically.";
+          "This device keeps sending changes that can't be used. Consider unpairing it (Paired devices → Unpair...). That stops only this device from syncing with it; to stop its changes completely, unpair it on every one of your devices. Nothing happens automatically.";
         // DC-27 §4.1: Level 4 links to the one Unpair button (Paired
         // Devices row); it opens that dialog and never unpairs by itself.
         const open = document.createElement("button");

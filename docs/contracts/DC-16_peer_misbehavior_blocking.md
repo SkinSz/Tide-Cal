@@ -156,7 +156,11 @@ sends invalid records.
         database (hardened_blocks table: producer id, first/last
         trigger timestamps, triggering counts), alongside the
         existing quarantine/skip machinery. It is removed ONLY by
-        explicit user action (§4.2) or by unpair/revocation.
+        explicit user action (§4.2). An unpair does not clear it: the
+        blocked device's changes may still arrive through other devices
+        (amended, DC-27 v4). A block on a removed device cannot be undone
+        from the interface (Unblock exists only on a paired row); the
+        device gets a new identity through Start fresh.
       - Intake drops everything from that producer while blocked
         (same receive-side silence as Tier 1 Level 2+, but permanent
         until cleared). Requests FROM the blocked peer are still
@@ -233,7 +237,9 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
   sustained Level 3, the UI recommends unpairing and links into the
   EXISTING DC-10 revocation flow. Only the user, with explicit
   confirmation, performs revocation. NO new unpair mechanism is
-  created.
+  created. An unpair stops syncing with that device from the unpairing
+  device only (DC-27 v4); to stop its changes completely the user unpairs
+  it on every one of their devices.
 
 3.1 Binding properties of the ladder
   - Every level below 4 is LOCAL and REVERSIBLE: clearing is
@@ -303,7 +309,8 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     when, and warning that unblocking re-exposes the receiver to
     the flood that triggered it. Unblocking clears the hardened_
     blocks row and returns the peer to Tier-1 Level 0 observation.
-    Alternative permanent resolution: Unpair via DC-10.
+    Alternative resolution: Unpair (DC-27 v4: this device only; to stop the
+    device's changes completely, unpair it on every device).
     Rationale: a self-clearing DDoS block lets an attacker simply
     wait out a restart; a user-cleared block cannot be outwaited.
   - NO autonomous permanent action beyond the hard block itself:

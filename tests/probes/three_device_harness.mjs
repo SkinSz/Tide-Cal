@@ -770,10 +770,9 @@ SCENARIOS.stall_repro = async (rec, portBase) => {
 };
 
 SCENARIOS.unpair_propagation = async (rec, portBase) => {
-  // DC-27 TR-6 / TR-11 / P6 on the BUILT bundle: A unpairs B; the urgent
-  // push tells C (endpoint known from an mDNS event, as in production); B is
-  // then refused by A and by C; A and C keep B's earlier event; B cannot
-  // re-pair under its old id.
+  // Batch C (owner 2026-12-10) on the BUILT bundle: A unpairs B and ONLY the direct A-B link is cut.
+  // B is refused by A; B still syncs with C; B's later event reaches A through C; B cannot
+  // re-pair with A under its old id.
   const [a, b, c] = await spawnAndPair(rec, portBase, 3);
   rec.pairing.push(await pair(b, c)); // full mesh: C must trust B for the refusal to matter
   const expected = new ExpectedState();
@@ -783,18 +782,6 @@ SCENARIOS.unpair_propagation = async (rec, portBase) => {
   rec.sync_sessions.push(await syncAttempt(b, a, false));
   rec.sync_sessions.push(await syncAttempt(b, c, false));
   rec.sync_sessions.push(await syncAttempt(c, a, false));
-  // C's endpoint reaches A the way the shell delivers it (mdns_event notification).
-  const cInfo = await c.rpc("device_info");
-  a.proc.stdin.write(
-    JSON.stringify({
-      id: null,
-      notification: "mdns_event",
-      args: {
-        kind: "added", instance_name: cInfo.instance_name, hosts: ["127.0.0.1"], port: c.port,
-        interface: "lo", observed_at: Date.now(), ttl_ms: 120000,
-      },
-    }) + "\n",
-  );
   await pace();
   let noConfirm = null;
   try {
@@ -806,38 +793,23 @@ SCENARIOS.unpair_propagation = async (rec, portBase) => {
   if (!noConfirm || !noConfirm.includes("ERR_CONFIRM")) throw new Error("unpair_device ran without confirm:true");
   const res = await a.rpc("unpair_device", { device_id: b.deviceId, confirm: true });
   rec.unpair_result = { already: res.already, peers_to_tell: res.peers_to_tell };
-  if (res.already !== false || res.peers_to_tell !== 1) throw new Error(`unexpected unpair result ${JSON.stringify(rec.unpair_result)}`);
-  // urgent push: C learns the record without any manual A<->C sync. Proof:
-  // C refuses B. (Wait for A's push session to finish first.)
-  const toldNow = async () => {
-    const r = await a.rpc("list_removed_devices");
-    return r.removed.length === 1 && r.removed[0].told.length === 1 && r.removed[0].told[0].done === true;
-  };
+  if (res.already !== false || "peers_to_tell" in res) throw new Error(`unexpected unpair result ${JSON.stringify(rec.unpair_result)}`);
   await pace(1500);
-  await mkEvent(b, new ExpectedState(), "from-B-after", 1, 11);
+  await mkEvent(b, expected, "from-B-after", 1, 11);
   const toC = await syncAttempt(b, c);
   const toA = await syncAttempt(b, a);
   rec.sync_sessions.push(toA, toC);
   const refused = (s) => typeof s.error === "string" && s.error.includes("The other device refused the connection");
-  if (!refused(toA) || !refused(toC)) throw new Error(`B was not refused: A=${toA.error ?? "ok"} C=${toC.error ?? "ok"}`);
-  // "told" = C's ACK reached A (DC-10 §3 at-least-once: a lost ACK is
-  // repaired by the next ordinary session, which re-sends the record).
-  const toldAfterPush = await toldNow();
-  rec.stages.push(`A shows C told after the urgent push: ${toldAfterPush}`);
-  if (!toldAfterPush) throw new Error("TD-044: C's ACK did not reach A on the urgent push");
-  let toldAfterNext = toldAfterPush;
-  if (!toldAfterPush) {
-    rec.sync_sessions.push(await syncAttempt(c, a, false));
-    await pace();
-    toldAfterNext = await toldNow();
-    rec.stages.push(`A shows C told after one more C->A session: ${toldAfterNext}`);
-  }
-  if (!toldAfterNext) throw new Error("C's ACK never reached A");
+  if (!refused(toA)) throw new Error(`B was not refused by A: A=${toA.error ?? "ok"}`);
+  if (toC.error) throw new Error(`B must still sync with C: ${toC.error}`);
+  rec.sync_sessions.push(await syncAttempt(c, a, false)); // B's later event reaches A through C
+  await pace();
   const bDevices = await b.rpc("list_paired_devices");
   const hint = (bDevices.devices ?? []).find((d) => d.device_id === a.deviceId)?.refused_us === true;
   rec.stages.push(`P6 hint on B for A: ${hint}`);
   const aDevices = await a.rpc("list_paired_devices");
   if ((aDevices.devices ?? []).some((d) => d.device_id === b.deviceId)) throw new Error("B still listed on A");
+  if (!((await c.rpc("list_paired_devices")).devices ?? []).some((d) => d.device_id === b.deviceId)) throw new Error("B must stay paired on C");
   // same-id re-pair refused (P10)
   let repair = null;
   try {

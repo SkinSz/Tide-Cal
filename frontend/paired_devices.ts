@@ -82,16 +82,12 @@ export function unpairPanelText(
   refusedUs: boolean,
 ): { heading: string; lines: string[]; cancel: string; confirm: string } {
   const lines = [
-    `${label} will stop syncing with this device and with your other paired devices.`,
+    `${label} will stop syncing with this device.`,
     `Appointments already received from ${label} stay here.`,
-    `Changes made on ${label} that have not synced yet will not arrive. If ${label} is reachable, press Sync now first.`,
-    `This cannot be undone. To use ${label} with Tide again, it must start fresh and be paired again.`,
+    `Your other devices that are still paired with ${label} keep syncing with it, and ${label}'s changes can still reach this device through them. To remove ${label} completely, unpair it on every one of your devices.`,
+    `You cannot undo this. To pair ${label} with this device again, ${label} must start fresh first.`,
   ];
-  if (refusedUs) {
-    lines.push(
-      `${label} may already have unpaired this device. Unpairing it here also removes it from devices this one can still reach.`,
-    );
-  }
+  if (refusedUs) lines.push(`${label} may already have unpaired this device.`);
   return { heading: `Unpair ${label}?`, lines, cancel: "Cancel", confirm: `Unpair ${label}` };
 }
 
@@ -131,8 +127,8 @@ export function unpairNextStep(current: UnpairStep, event: UnpairEvent): UnpairS
 export interface RemovedDeviceRow {
   device_id: string;
   label: string;
+  /** ms; 0 = unknown. */
   removed_at: number;
-  told: Array<{ device_id: string; label?: string; done: boolean }>;
 }
 
 function isoLocalDate(ms: number): string {
@@ -142,21 +138,10 @@ function isoLocalDate(ms: number): string {
 }
 
 /** DC-27 §4.11 display lines for one removed device (pure). */
-export function shapeRemovedDevice(r: RemovedDeviceRow): { title: string; told: string } {
+export function shapeRemovedDevice(r: RemovedDeviceRow): { title: string } {
   const label = r.label && r.label.length > 0 ? r.label : fallbackDeviceLabel(r.device_id);
-  const told =
-    r.told.length === 0
-      ? "No other devices to tell."
-      : "Other devices told: " +
-        r.told
-          .map(
-            (t) =>
-              `${t.label && t.label.length > 0 ? t.label : fallbackDeviceLabel(t.device_id)} - ${
-                t.done ? "done" : "waiting"
-              }`,
-          )
-          .join("; ");
-  return { title: `${label}  removed ${isoLocalDate(r.removed_at)}`, told };
+  // An unknown date (0) is left out rather than shown as 1970.
+  return { title: r.removed_at > 0 ? `${label}  removed ${isoLocalDate(r.removed_at)}` : label };
 }
 
 /**
@@ -240,10 +225,7 @@ async function renderRemoved(): Promise<void> {
     row.className = "removed-device-row";
     const title = document.createElement("div");
     title.textContent = v.title;
-    const told = document.createElement("div");
-    told.className = "muted";
-    told.textContent = v.told;
-    row.append(title, told);
+    row.append(title);
     list.appendChild(row);
   }
 }

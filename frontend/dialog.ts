@@ -436,7 +436,8 @@ function flipAmPm(btn: HTMLButtonElement): void {
  * blur). Keyboard-originated changes (typing a year, arrow-stepping a
  * segment) never close it; pointer-originated changes close it only when
  * the day-of-month changed (a day click) — a year/month step in the popover
- * keeps it open.
+ * keeps it open. A click that is not on the year also counts as pointer: the
+ * popup can reopen after typing without a pointerdown, and the source would stay "key".
  */
 const lastInputSource = new Map<string, "key" | "pointer">();
 const lastDayOfMonth = new Map<string, string>();
@@ -448,26 +449,36 @@ function trackDateField(id: string): void {
   inp.addEventListener("pointerdown", () => lastInputSource.set(id, "pointer"));
   inp.addEventListener("focus", () => lastDayOfMonth.set(id, day()));
   inp.addEventListener("click", (e) => {
-    if (clickedYear(inp, (e as MouseEvent).offsetX)) e.preventDefault();
+    const cy = clickedYear(inp, (e as MouseEvent).offsetX);
+    if (cy) e.preventDefault();
+    else lastInputSource.set(id, "pointer");
   });
 }
+
 
 /**
  * TD-130: is this click on the year digits? WebKitGTK opens its date popup on any click, and the open popup swallows the
  * keys, so a year could not be typed. A click on the year leaves the popup closed; a wrong guess (an unusual date
  * format) only means the popup opens as before.
  */
+/** WebKitGTK returns "" for getComputedStyle().font, so the canvas font is built from the longhands. */
+export function canvasFont(s: Pick<CSSStyleDeclaration, "fontStyle" | "fontWeight" | "fontSize" | "fontFamily">): string {
+  return `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+}
+
 function clickedYear(inp: HTMLInputElement, x: number): boolean {
   const day = new Date(`${inp.value}T12:00`);
   const ctx = document.createElement("canvas").getContext("2d");
   if (Number.isNaN(day.getTime()) || ctx === null) return false;
   const style = getComputedStyle(inp);
-  ctx.font = style.font;
+  ctx.font = canvasFont(style);
   let left = parseFloat(style.paddingLeft);
   const format = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "2-digit", day: "2-digit" });
-  for (const part of format.formatToParts(day)) {
+  const parts = format.formatToParts(day);
+  for (const [i, part] of parts.entries()) {
     const width = ctx.measureText(part.value).width;
-    if (part.type === "year") return x >= left && x <= left + width + 4;
+    // The year is the last part in en-US and de-DE: reach the right edge (WebKit pads each segment, so the real year starts ~4.5 px right of its measured text and is wider than it).
+    if (part.type === "year") return x >= left + 4 && (i === parts.length - 1 || x <= left + width + 4);
     left += width;
   }
   return false;

@@ -4,7 +4,7 @@
 //      start_fresh order and refusals, device_info status
 //   C  identity switch journal: crash points, key-id check, damaged journal, step-0 refusals
 //   D  local write hooks: refusal, allocator floor (high-water file), high-water file after commit
-//   E  retired unpair: MAX_SAFE_INTEGER record and no readCutoff retry
+//   E  (removed in batch C: a retired removal is an ordinary local unpair)
 // Rust-side items (mDNS withdraw, supervisor exemption once per journal, shell opens no DB while a journal is
 // pending, failure message) live in src-tauri (supervisor_a2_extra_tests.rs, discovery.rs, lib.rs tests).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
@@ -30,7 +30,6 @@ import {
 } from "../src/persistence/identity_switch.ts";
 import { StartupFilesError, retryStartupWrite } from "../src/persistence/restore_state.ts";
 import { createLocalChange, setLocalWriteHooks, EditingOffError } from "../src/persistence/database.ts";
-import { revokedCutoffs, unpairLocal } from "../src/security/revocation_store.ts";
 import { blockFor, bannerFor, tooltipRoundTrip } from "./helpers/a2_builder_dom.ts";
 
 let root: string;
@@ -464,49 +463,6 @@ describe("D: refusal, allocator floor, high-water file", () => {
 });
 
 // ===========================================================================
-// E  retired unpair
-// ===========================================================================
-describe("E: removing a retired identity", () => {
-  test("the record carries MAX_SAFE_INTEGER and no readCutoff retry happens even when applied_upto moves during signing", async () => {
-    const me = generateIdentity();
-    const old = generateIdentity();
-    const core = new EventCore(join(root, "r.db"), me.deviceId);
-    core.db.prepare("INSERT INTO peers (device_id, public_key, display_name, paired_at, status) VALUES (?, ?, '', 1, 'trusted')")
-      .run(old.deviceId, Buffer.from(old.publicKey));
-    let hlcCalls = 0;
-    const out = await unpairLocal(core.db, {
-      deviceId: old.deviceId,
-      selfDeviceId: me.deviceId,
-      privateKey: me.privateKey,
-      hlcNow: () => {
-        hlcCalls++;
-        // a session applies more of the old identity's changes while we sign
-        core.db.prepare("INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, ?) ON CONFLICT(producer_device_id) DO UPDATE SET applied_through = excluded.applied_through")
-          .run(old.deviceId, 10 * hlcCalls);
-        return core.hlcNow();
-      },
-      retired: true,
-    });
-    expect(out).toMatchObject({ already: false, cutoff: Number.MAX_SAFE_INTEGER });
-    expect(hlcCalls, "one pass, no retry").toBe(1);
-    expect(revokedCutoffs(core.db).get(old.deviceId)).toBe(Number.MAX_SAFE_INTEGER);
-    expect((core.db.prepare("SELECT status FROM peers WHERE device_id = ?").get(old.deviceId) as { status: string }).status).toBe("revoked");
-  });
-
-  test("an ordinary unpair keeps the applied_upto cutoff (the documented clamp)", async () => {
-    const me = generateIdentity();
-    const other = generateIdentity();
-    const core = new EventCore(join(root, "o.db"), me.deviceId);
-    core.db.prepare("INSERT INTO peers (device_id, public_key, display_name, paired_at, status) VALUES (?, ?, '', 1, 'trusted')")
-      .run(other.deviceId, Buffer.from(other.publicKey));
-    core.db.prepare("INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, 52)").run(other.deviceId);
-    const out = await unpairLocal(core.db, { deviceId: other.deviceId, selfDeviceId: me.deviceId, privateKey: me.privateKey, hlcNow: () => core.hlcNow() });
-    expect(out).toMatchObject({ already: false, cutoff: 52 });
-  });
-});
-
-
-// ===========================================================================
 // F  "Is this the same laptop starting fresh?" (design 1.5, N2 option 1)
 // ===========================================================================
 describe("F: same-device question", () => {
@@ -531,14 +487,14 @@ describe("F: same-device question", () => {
     expect(mgr.sameDeviceQuestions()).toEqual([{ old_device_id: old.deviceId, new_device_id: fresh.deviceId, name: "Laptop" }]);
   });
 
-  test("never asked about an entry that was already unpaired (status or a valid record), whichever way it was unpaired", async () => {
+  test("never asked about an entry that was already unpaired (status), whichever way it was unpaired", async () => {
     const a = setup();
     pairEntry(a.core, "Laptop", 10, "revoked");
     pairEntry(a.core, "Laptop", 20);
     expect(a.mgr.sameDeviceQuestions(), "old entry already revoked").toEqual([]);
     const b = setup();
     const old = pairEntry(b.core, "Laptop", 10);
-    await b.mgr.unpairDevice(old.deviceId, true); // ordinary unpair: a valid record exists
+    await b.mgr.unpairDevice(old.deviceId, true); // ordinary local unpair: status flips to revoked
     pairEntry(b.core, "Laptop", 20);
     expect(b.mgr.sameDeviceQuestions()).toEqual([]);
   });
@@ -563,14 +519,15 @@ describe("F: same-device question", () => {
     expect((m.core.db.prepare("SELECT status FROM peers WHERE device_id = ?").get(old.deviceId) as { status: string }).status).toBe("trusted");
   });
 
-  test("Yes removes the old entry as a retired identity (MAX_SAFE cutoff) and closes the question; a second answer is refused", async () => {
+  test("Yes removes the old entry as an ordinary local unpair (no record, no cutoff) and closes the question; a second answer is refused", async () => {
     const { core, mgr } = setup();
     const old = pairEntry(core, "Laptop", 10);
     const fresh = pairEntry(core, "Laptop", 20);
     expect(await mgr.answerSameDevice(old.deviceId, fresh.deviceId, "yes")).toMatchObject({ ok: true, answered: "yes", already: false });
     expect((core.db.prepare("SELECT status FROM peers WHERE device_id = ?").get(old.deviceId) as { status: string }).status).toBe("revoked");
     expect((core.db.prepare("SELECT status FROM peers WHERE device_id = ?").get(fresh.deviceId) as { status: string }).status).toBe("trusted");
-    expect(revokedCutoffs(core.db).get(old.deviceId)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(core.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'revocation_records'").get(), "no record store").toBeUndefined();
+    expect((core.db.prepare("SELECT revoked_at AS t FROM peers WHERE device_id = ?").get(old.deviceId) as { t: number }).t).toBeGreaterThan(0);
     expect(mgr.sameDeviceQuestions()).toEqual([]);
     await expect(mgr.answerSameDevice(old.deviceId, fresh.deviceId, "yes")).rejects.toThrow(NOT_OPEN_TEXT);
   });
@@ -599,7 +556,7 @@ describe("F: same-device question", () => {
   test("the words are exactly the designed ones and the buttons answer", async () => {
     const lines = questionLines("Laptop");
     expect(lines[0]).toBe("Laptop has just paired as a new device. Is this the same laptop starting fresh?");
-    expect(lines[1]).toBe("If yes, Tide removes the old entry. Everything the old entry made stays here, including changes that have not reached every device yet. The old entry is cut off wherever this removal reaches: this device and the devices this device tells. To remove it everywhere, answer Yes on each of your devices.");
+    expect(lines[1]).toBe("If yes, Tide removes the old entry. Everything the old entry made stays here, including changes that have not reached every device yet. This device stops syncing with the old entry. To remove it everywhere, answer Yes on each of your devices.");
     expect([BTN_YES, BTN_NO]).toEqual(["Yes, remove the old entry", "No, keep both"]);
     const { byId } = await import("./helpers/a2_builder_dom.ts").then((m) => m.questionRig());
     const host = byId.host!;
@@ -763,13 +720,14 @@ describe("H: pairing while paused (review MINOR 2)", () => {
   });
 });
 
-describe("H: retired only through the answered question (review MINOR 4)", () => {
-  test("unpair_device ignores retired:true: the ordinary clamp applies", async () => {
+describe("H: the retired option is gone (batch C)", () => {
+  test("unpair_device ignores retired:true: plain local unpair, no cutoff, no record", async () => {
     const { core, mgr, peer } = manager();
     core.db.prepare("INSERT INTO applied_upto (producer_device_id, applied_through) VALUES (?, 52)").run(peer.deviceId);
     const d = makeSyncDispatcher(mgr, core, { endpointCache: new EndpointCache() });
     await d("unpair_device", { device_id: peer.deviceId, confirm: true, retired: true });
-    expect(revokedCutoffs(core.db).get(peer.deviceId)).toBe(52);
+    expect((core.db.prepare("SELECT status FROM peers WHERE device_id = ?").get(peer.deviceId) as { status: string }).status).toBe("revoked");
+    expect(core.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'revocation_records'").get()).toBeUndefined();
   });
 });
 

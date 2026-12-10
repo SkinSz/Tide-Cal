@@ -1,6 +1,8 @@
 // ONE prerequisite rule for a change whose target row is absent.
-//   need[d] = clock[d] (own origin: seq - 1); a removed device only up to its
-//   effective cutoff. A seq counts as in when applied or skipped (quarantined).
+//   need[d] = clock[d] (own origin: seq - 1), for EVERY device including a device
+//   this device unpaired (batch C, owner 2026-12-10: unpairing cuts only the direct
+//   link, no cutoff exists; the removed device's seqs stay obtainable through others).
+//   A seq counts as in when applied or skipped (quarantined).
 //   1. a prerequisite not in            -> HOLD (not applicable yet)
 //   2. all in, target absent, a prerequisite skipped/quarantined here
 //                                       -> quarantine "depends_on_quarantined_change"
@@ -42,17 +44,11 @@ const W = "d-b86f42e0f4f422ded79829af261e524367e4f54b347be9602f0c4cf42c89cce7", 
 const dbs: Array<{ db: Database; dir: string }> = [];
 const devs: Device[] = [];
 
-function freshDb(cutoff?: number): Database {
+function freshDb(): Database {
   const dir = mkdtempSync(join(tmpdir(), "tide-prereq-"));
   const db = openDatabase({ path: join(dir, "tide.db") });
   dbs.push({ db, dir });
   db.prepare("INSERT INTO calendars (calendar_id,title,color,created_hlc,updated_hlc) VALUES ('local','My Calendar',NULL,1,1)").run();
-  if (cutoff !== undefined) {
-    db.prepare(
-      `INSERT INTO revocation_records (revoked_device_id, revoked_by_device_id, revoked_at_hlc, record_bytes, signature, verification_state, received_at_hlc, revoked_after_seq)
-       VALUES (?, 'd-ddbaf5b77b2f49304ea2a0792273d5e1eb18c7dabd70b3a79c636214b3cc6c6b', 1, x'00', x'00', 'valid', 1, ?)`,
-    ).run(W, cutoff);
-  }
   return db;
 }
 function dev(tag: string): Device {
@@ -99,8 +95,8 @@ const ev = (t: string) => ({ title: t, description: "d", startMs: 1_800_000_000_
 
 // ---------------------------------------------------------------- step 1: hold
 
-test("create still in flight from a trusted device (clock also cites a removed device above its cutoff): held, then applied", () => {
-  const db = freshDb(1);
+test("create still in flight from a trusted device (clock also cites an unpaired device): held, then applied", () => {
+  const db = freshDb();
   const edit = rec(P, 1, { causality_clock: { [P]: 1, [W]: 3, [T]: 2 } });
   expect(apply(db, edit)).toBe("not_applicable");
   expect(qrows(db), "not quarantined").toHaveLength(0);
@@ -112,20 +108,20 @@ test("create still in flight from a trusted device (clock also cites a removed d
   expect(title(db, "evt-x")).toBe(`v${P}1`);
 });
 
-// Create from a removed device AT/BELOW the cutoff still in flight.
-test("removed device's own seqs at/below the cutoff are prerequisites: both arrival orders converge", () => {
+// Create from an unpaired device still in flight.
+test("an unpaired device's own seqs are full prerequisites: both arrival orders converge", () => {
   const wCreate = create(W, 1, "evt-x");
   const w2 = create(W, 2, "evt-w2");
-  const edit = rec(P, 1, { causality_clock: { [P]: 1, [W]: 3 } }); // need[W] = min(3, cutoff 2) = 2
-  const X = freshDb(2);
+  const edit = rec(P, 1, { causality_clock: { [P]: 1, [W]: 3 } }); // need[W] = 3: the full cited clock
+  const X = freshDb();
   expect(apply(X, wCreate)).toBe("applied");
   expect(apply(X, edit), "target exists: applies").toBe("applied");
-  const Y = freshDb(2);
+  const Y = freshDb();
   expect(apply(Y, edit)).toBe("not_applicable");
   expect(apply(Y, wCreate)).toBe("applied");
   expect(apply(X, w2)).toBe("applied");
   expect(apply(Y, w2)).toBe("applied");
-  expect(apply(Y, edit), "now every prerequisite (W:1, W:2) is in").toBe("applied");
+  expect(apply(Y, edit), "now W:1 and W:2 are in and the target exists").toBe("applied");
   expect(title(X, "evt-x")).toBe(`v${P}1`);
   expect(title(Y, "evt-x")).toBe(title(X, "evt-x"));
 });
@@ -208,22 +204,31 @@ test("local delete path (no tombstone row): a concurrent edit arriving at the de
   expect(qrows(a.db)).toHaveLength(0);
 });
 
-test("DC-27 TR-8 shape: clock cites a removed device above its cutoff, everything covered applied: counted done", () => {
-  const db = freshDb(1);
+test("batch C: a clock citing an unpaired device is NOT lowered to any cutoff: held until its seqs are in, then counted done", () => {
+  const db = freshDb();
   expect(apply(db, create(W, 1, "evt-seen"))).toBe("applied");
-  const edit = rec(P, 1, { causality_clock: { [P]: 1, [W]: 3 } }); // evt-x was created by W above the cutoff
-  expect(apply(db, edit)).toBe("target_gone");
+  const edit = rec(P, 1, { causality_clock: { [P]: 1, [W]: 3 } }); // evt-x was created by W:2 or W:3
+  expect(apply(db, edit), "W:2 and W:3 are prerequisites: held, not counted done").toBe("not_applicable");
+  expect(frontier(db, P)).toBe(0);
+  expect(qrows(db), "waiting, not quarantined").toHaveLength(0);
+  expect(apply(db, create(W, 2, "evt-w2"))).toBe("applied");
+  expect(apply(db, edit), "W:3 still missing").toBe("not_applicable");
+  expect(apply(db, create(W, 3, "evt-w3"))).toBe("applied");
+  expect(apply(db, edit), "everything covered is in, no row for evt-x: counted done").toBe("target_gone");
   expect(frontier(db, P)).toBe(1);
 });
 
 // ---------------------------------------------------------------- creates always apply
 
-test("a calendar create applies on an absent target, also when its clock cites a removed device above the cutoff", () => {
-  const db = freshDb(1);
+test("a calendar title change on an absent calendar waits for an unpaired device's cited seqs (no cutoff), then applies", () => {
+  const db = freshDb();
   expect(apply(db, create(W, 1, "evt-seen"))).toBe("applied");
   const cal = (seq: number, clock: VectorClock) =>
     rec(P, seq, { entity_id: "cal-new", entity_type: "calendar", field_path: "title", payload: { value: "Work" }, causality_clock: clock });
-  expect(apply(db, cal(1, { [P]: 1, [W]: 4 }))).toBe("applied");
+  const c1 = cal(1, { [P]: 1, [W]: 4 });
+  expect(apply(db, c1)).toBe("not_applicable");
+  for (const n of [2, 3, 4]) expect(apply(db, create(W, n, `evt-w${n}`))).toBe("applied");
+  expect(apply(db, c1)).toBe("applied");
   expect((db.prepare("SELECT title FROM calendars WHERE calendar_id = 'cal-new'").get() as { title: string }).title).toBe("Work");
 });
 
@@ -307,7 +312,7 @@ test("a prerequisite from a removed device that this device never learned about 
   const ghost = "d-2fe9c3850c4ff01bd97c8e054dd798e1230fe82605524dcff954864ab597eb1f";
   const e = a.core.createEvent(ev("orig"));
   await sessionOnce(a, b);
-  // B has seen ghost:5 (a change of the removed device above A's cutoff that C will never receive)
+  // B has seen ghost:5 (a change of a removed device that C will never receive)
   b.db.prepare("INSERT INTO device_clock (peer_device_id, max_seq) VALUES (?, 5)").run(ghost);
   b.core.updateEvent(e.id, ev("edit-B")); // clock cites A:2 and ghost:5
   a.core.deleteEvent(e.id); // C will have no row for the event

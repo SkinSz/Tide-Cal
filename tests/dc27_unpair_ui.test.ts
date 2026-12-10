@@ -214,7 +214,7 @@ describe("TR-4 Unpair needs two clicks; any re-render returns it to idle", () =>
 
   test("TR-4 DOM: a failure shows the inline P8 line without codes", async () => {
     unpairResult = async () => {
-      throw new Error("ERR_BUSY: the device is still syncing; try again");
+      throw new Error("ERR_NOT_PAIRED: device is not paired");
     };
     await openDialog();
     byText("Unpair...")!.click();
@@ -222,20 +222,20 @@ describe("TR-4 Unpair needs two clicks; any re-render returns it to idle", () =>
     await flush();
     await flush();
     expect(dialog.querySelector(".unpair-error")!.textContent).toBe(
-      "Unpair failed: the device is still syncing; try again. Nothing was changed.",
+      "Unpair failed: device is not paired. Nothing was changed.",
     );
   });
 });
 
 describe("P1 / P6 / P8 wording", () => {
-  test("P1 Step-1 panel text is the §4.1 wording", () => {
+  test("P1 panel text is the approved batch C wording (direct link only)", () => {
     expect(unpairPanelText("Windows PC", false)).toEqual({
       heading: "Unpair Windows PC?",
       lines: [
-        "Windows PC will stop syncing with this device and with your other paired devices.",
+        "Windows PC will stop syncing with this device.",
         "Appointments already received from Windows PC stay here.",
-        "Changes made on Windows PC that have not synced yet will not arrive. If Windows PC is reachable, press Sync now first.",
-        "This cannot be undone. To use Windows PC with Tide again, it must start fresh and be paired again.",
+        "Your other devices that are still paired with Windows PC keep syncing with it, and Windows PC's changes can still reach this device through them. To remove Windows PC completely, unpair it on every one of your devices.",
+        "You cannot undo this. To pair Windows PC with this device again, Windows PC must start fresh first.",
       ],
       cancel: "Cancel",
       confirm: "Unpair Windows PC",
@@ -243,42 +243,43 @@ describe("P1 / P6 / P8 wording", () => {
   });
 
   test("P6 hint line only when the peer refused our last attempt", async () => {
-    expect(unpairPanelText("Windows PC", true).lines[4]).toBe(
-      "Windows PC may already have unpaired this device. Unpairing it here also removes it from devices this one can still reach.",
-    );
+    expect(unpairPanelText("Windows PC", true).lines[4]).toBe("Windows PC may already have unpaired this device.");
     devices = [row({ refused_us: true })];
     await openDialog();
     byText("Unpair...")!.click();
     expect(dialog.querySelector(".unpair-panel")!.textContent).toContain("may already have unpaired this device");
+    expect(dialog.querySelector(".unpair-panel")!.textContent).not.toContain("removes it from devices this one can still reach");
   });
 
-  test("P8 failure line and Removed devices section", async () => {
+  test("P8 failure line and Removed devices section: label and date only, no told line", async () => {
     expect(unpairFailedText(unpairFailureReason(new Error("ERR_NOT_PAIRED: device is not paired")))).toBe(
       "Unpair failed: device is not paired. Nothing was changed.",
     );
     const t = Date.UTC(2026, 10, 14, 12);
-    expect(
-      shapeRemovedDevice({
-        device_id: W,
-        label: "Windows PC",
-        removed_at: t,
-        told: [
-          { device_id: "d-91ab", label: "Phone", done: true },
-          { device_id: "d-03cd", label: "Tablet", done: false },
-        ],
-      }).told,
-    ).toBe("Other devices told: Phone - done; Tablet - waiting");
-    expect(shapeRemovedDevice({ device_id: W, label: "Windows PC", removed_at: t, told: [] }).told).toBe(
-      "No other devices to tell.",
-    );
-    removed = [{ device_id: W, label: "Windows PC", removed_at: t, told: [] }];
+    const shaped = shapeRemovedDevice({ device_id: W, label: "Windows PC", removed_at: t } as never);
+    expect("told" in shaped).toBe(false);
+    removed = [{ device_id: W, label: "Windows PC", removed_at: t }];
     devices = [];
     await openDialog();
     expect(section.hidden).toBe(false);
     expect(removedList.textContent).toContain("Windows PC  removed 2026-11-1");
-    expect(removedList.textContent).toContain("No other devices to tell.");
-    // the section has no actions (no un-revoke exists)
+    expect(removedList.textContent).not.toContain("told");
+    expect(removedList.textContent).not.toContain("No other devices");
     expect(removedList.all().some((e) => e.tagName === "button")).toBe(false);
+  });
+
+  test("P8 a removed device with an unknown date (revoked_at 0) shows no date, never 1970", async () => {
+    removed = [{ device_id: W, label: "Windows PC", removed_at: 0 }];
+    devices = [];
+    await openDialog();
+    expect(removedList.textContent).toContain("Windows PC");
+    expect(removedList.textContent).not.toContain("1970");
+    expect(removedList.textContent).not.toContain("removed 19");
+  });
+
+  test("Removed devices heading note says it is local (approved text 8)", () => {
+    const html = readFileSync(join(__dirname, "../frontend/index.html"), "utf8");
+    expect(html).toContain("Removed on this device only. Devices that are still paired with them keep syncing with them.");
   });
 
   test("text only: the Unpair flow never writes innerHTML with data", () => {

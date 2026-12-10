@@ -2,6 +2,7 @@
 // held at session end. The count is stored in the database (held_changes) and
 // must survive a restart; entries are removed when the change applies, is
 // counted done, is quarantined or is skipped.
+import { SCHEMA_VERSION } from "../src/persistence/schema.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -139,7 +140,7 @@ test("schema version 11: a v10 database gets held_changes on open (forward migra
   db.exec("DROP TABLE held_changes");
   db.prepare("UPDATE schema_version SET version = 10").run();
   restart();
-  expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(15);
+  expect((db.prepare("SELECT version FROM schema_version").get() as { version: number }).version).toBe(SCHEMA_VERSION);
   expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'held_changes'").get()).toBeTruthy();
   db.exec("DROP TABLE held_changes"); // stamped 11 but the table is missing
   restart();

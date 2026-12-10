@@ -439,6 +439,15 @@ describe.each([
     expect(dlg.classList.contains(pickClass)).toBe(true);
   });
 
+  test("(a2) keydown, then a click outside the year with no pointerdown (popup reopens), then a new day: blur", () => {
+    const { el, blurs } = setup("2026-09-10");
+    el.dispatch("keydown");
+    (DomEl.prototype as unknown as { getContext: () => null }).getContext = () => null; // clickedYear: no canvas -> not a year click
+    try { el.dispatch("click"); } finally { delete (DomEl.prototype as unknown as { getContext?: unknown }).getContext; }
+    set(el, "2026-09-11");
+    expect(blurs()).toBe(1);
+  });
+
   test("(b) typing a 4-digit year digit by digit (a change after each digit): never blurs, final value has the full year", () => {
     const { el, blurs, dlg } = setup("2026-09-10");
     for (const v of ["0002-09-10", "0020-09-10", "0202-09-10", "2027-09-10"]) {

@@ -2,7 +2,7 @@
 // One source of truth for table creation. Encryption-at-rest is applied at
 // connection level (SQLCipher key pragma) by the caller, not here.
 
-export const SCHEMA_VERSION = 15; // v2: TD-001 skipped_seqs; v3: TD-005 quarantine lifecycle (resolved_at_hlc, resolved_reason); v4: TD-006/DC-16 hard_blocks + peer_invalid_tally; v5: TD-005 quarantine_prune_stats (retention-cap bookkeeping); v6: Pkg1 entity_versions (durable per-entity version vectors, compaction-proof snapshots); v7: DC-21 peers.last_endpoint_host/port/seen (non-authoritative last-known endpoints); v8: GATE-2026-09-22 all-day end_date repair (exclusive-ms -> inclusive date, DC-07 'inclusive' semantics restored; no DDL change, data-only); v9: DC-27 revocation_records.revoked_after_seq (DC-05 Appendix A cutoff) + revocation_acks (DC-07 Appendix X.1 persisted ACK store); v10: DC-28 peers.announced_name (the name a peer announced at pairing; display_name becomes the local nickname, "" = none); v11: held_changes (hold counter for the "waiting on a change" notice); v12: LOCAL-ONLY tables delivered_reminders + peer_last_sync (DC-07 C.1-C.3); v13: reminders.at_time + LOCAL-ONLY table reminder_first_seen (DC-07 amendment D); v14: LOCAL-ONLY table local_notices (DC-07 amendment E); v15: LOCAL-ONLY storage counts producer_bytes + refusal marks producer_refusals, quarantine origin columns (origin_device_id, origin_seq, charged_to) with an index, counting triggers (DC-07 amendment G)
+export const SCHEMA_VERSION = 16; // v2: TD-001 skipped_seqs; v3: TD-005 quarantine lifecycle (resolved_at_hlc, resolved_reason); v4: TD-006/DC-16 hard_blocks + peer_invalid_tally; v5: TD-005 quarantine_prune_stats (retention-cap bookkeeping); v6: Pkg1 entity_versions (durable per-entity version vectors, compaction-proof snapshots); v7: DC-21 peers.last_endpoint_host/port/seen (non-authoritative last-known endpoints); v8: GATE-2026-09-22 all-day end_date repair (exclusive-ms -> inclusive date, DC-07 'inclusive' semantics restored; no DDL change, data-only); v9: DC-27 revocation_records.revoked_after_seq (DC-05 Appendix A cutoff) + revocation_acks (DC-07 Appendix X.1 persisted ACK store); v10: DC-28 peers.announced_name (the name a peer announced at pairing; display_name becomes the local nickname, "" = none); v11: held_changes (hold counter for the "waiting on a change" notice); v12: LOCAL-ONLY tables delivered_reminders + peer_last_sync (DC-07 C.1-C.3); v13: reminders.at_time + LOCAL-ONLY table reminder_first_seen (DC-07 amendment D); v14: LOCAL-ONLY table local_notices (DC-07 amendment E); v15: LOCAL-ONLY storage counts producer_bytes + refusal marks producer_refusals, quarantine origin columns (origin_device_id, origin_seq, charged_to) with an index, counting triggers (DC-07 amendment G); v16: DC-27 v4 (unpair = direct link only): peers.revoked_at (ms, NULL while trusted), revocation_records + revocation_acks dropped
 
 /** DC-07 G.5: the counted bytes of one stored row, written ONCE (tests recount with the same formula). */
 const BLOB = (c: string): string => `length(CAST(${c} AS BLOB))`;
@@ -271,36 +271,9 @@ CREATE TABLE peers (
     -- DC-28 §4.9: what the peer called itself at pairing (validated, or
     -- NULL). display_name keeps its DC-05 §3.1 meaning: the label the
     -- user assigned on THIS device (the nickname); "" = none.
-    announced_name   TEXT
-);
-
-CREATE TABLE revocation_records (
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    reason               TEXT,
-    record_bytes         BLOB NOT NULL,
-    signature            BLOB NOT NULL,
-    verification_state   TEXT NOT NULL CHECK
-                         (verification_state IN ('pending','valid','invalid')),
-    received_at_hlc      INTEGER NOT NULL,
-    -- DC-27 P12 / DC-05 Appendix A: history cutoff carried in the signed
-    -- record (NULL for records signed without the field).
-    revoked_after_seq    INTEGER,
-    PRIMARY KEY (revoked_device_id, revoked_by_device_id, revoked_at_hlc)
-);
-
--- DC-27 P5 / DC-07 Appendix X.1: which revocation records each peer has
--- ACKed (DC-10 §2.5 revocation_ack[peer][triple]). Never reset except by
--- local data loss. Knowledge only: never feeds enforcement.
-CREATE TABLE revocation_acks (
-    peer_device_id       TEXT NOT NULL,
-    revoked_device_id    TEXT NOT NULL,
-    revoked_by_device_id TEXT NOT NULL,
-    revoked_at_hlc       INTEGER NOT NULL,
-    acked_at             INTEGER NOT NULL,
-    PRIMARY KEY (peer_device_id, revoked_device_id, revoked_by_device_id,
-                 revoked_at_hlc)
+    announced_name   TEXT,
+    -- DC-27 v4: when the user unpaired this device on THIS device (ms); NULL while trusted.
+    revoked_at       INTEGER
 );
 
 CREATE TABLE quarantine (
