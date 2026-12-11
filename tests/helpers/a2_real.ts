@@ -98,6 +98,7 @@ export async function backupFolder(d: RealSidecar, kept: string[]): Promise<stri
   const bak = mkdtempSync(join(tmpdir(), `tide-a2bak-${d.name}-`));
   kept.push(bak);
   cpSync(d.dir, bak, { recursive: true });
+  forgetPeerAddresses(d); // after the copy: the backup keeps the addresses, as a real backup would
   await startAgain(d);
   return bak;
 }
@@ -106,12 +107,18 @@ export async function restoreFolder(d: RealSidecar, bak: string): Promise<void> 
   await stopKeep(d);
   for (const n of readdirSync(d.dir)) rmSync(join(d.dir, n), { recursive: true, force: true });
   cpSync(bak, d.dir, { recursive: true });
-  // The restored copy is "a device that has just come back": it knows no peer address yet, so its start-up
-  // pass (DC-13 section 3.1, automatic) dials nobody and the test's first Sync now is the first session.
+  forgetPeerAddresses(d);
+  await startAgain(d);
+}
+/**
+ * Make the next start a device that knows no peer address, so its start-up pass (DC-13 section 3.1, automatic, runs
+ * before any settings arrive and is not debounced) dials nobody and the test's own Sync now is the first session.
+ * Without this a slow run lets the start-up session carry changes written meanwhile to peers the test wants untouched.
+ */
+function forgetPeerAddresses(d: RealSidecar): void {
   const db = openDb(d, false);
   db.prepare("UPDATE peers SET last_endpoint_host = NULL, last_endpoint_port = NULL, last_endpoint_seen = NULL").run();
   db.close();
-  await startAgain(d);
 }
 /** Replace only the database (and its WAL) with an earlier copy; key and the rest stay. */
 export async function restoreDbOnly(d: RealSidecar, bak: string): Promise<void> {
