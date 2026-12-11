@@ -38,6 +38,7 @@
 //   C. two-peer sync — peers materialize EXACTLY the values the
 //      creating/updating device materialized (BND-02's sync-disagreement
 //      mode closed)
+import { testDeviceId } from "./helpers/batchb_ids.ts";
 import { describe, expect, test, afterEach, beforeAll } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -133,7 +134,7 @@ describe("Pkg3 A: dispatcher validation contract (in-process)", () => {
   function setup(): void {
     dir = mkdtempSync(join(tmpdir(), "tide-pkg3-"));
     dbPath = join(dir, "tide.db");
-    core = new EventCore(dbPath);
+    core = new EventCore(dbPath, testDeviceId("core"));
     dispatch = makeDispatcher(core);
   }
 

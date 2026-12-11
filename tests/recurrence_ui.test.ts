@@ -4,6 +4,7 @@
 // RRULE rendering for common cases, raw-RRULE fallback for exotic rules,
 // grid indicator/override-marker shaping, and the edit-dialog distinction
 // line. No mutation, no change records: read-only by design.
+import { testDeviceId } from "./helpers/batchb_ids.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -98,7 +99,7 @@ let core: EventCore;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "tide-recurrence-ui-"));
-  core = new EventCore(join(dir, "t.db"));
+  core = new EventCore(join(dir, "t.db"), testDeviceId("core"));
   db = core.db;
 });
 

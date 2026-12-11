@@ -11,6 +11,7 @@
 //      GC'd at engine construction / session start.
 //   8. P11 (pkg5b-review §3/§6-A): HELLO advertising device_clock[self] >
 //      our own is flagged as an anomaly (health cue, not enforcement).
+import { testDeviceId } from "./helpers/batchb_ids.ts";
 import { runScripted } from "./session_helpers.ts";
 import { describe, expect, test, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -56,7 +57,7 @@ function mkDir(): string {
 describe("Pkg6 item 1 (F-1): restart emits no spurious calendar bootstrap change", () => {
   test("open same DB twice -> change count identical after 2nd open; calendar untouched", () => {
     const dbPath = join(mkDir(), "tide.db");
-    const a = new EventCore(dbPath);
+    const a = new EventCore(dbPath, testDeviceId("core"));
     try {
       const countAfter1 = (
         a.db.prepare("SELECT COUNT(*) c FROM changes").get() as { c: number }
@@ -68,7 +69,7 @@ describe("Pkg6 item 1 (F-1): restart emits no spurious calendar bootstrap change
         .get() as { title: string; updated_hlc: number };
       a.db.close();
 
-      const b = new EventCore(dbPath);
+      const b = new EventCore(dbPath, testDeviceId("core"));
       const countAfter2 = (
         b.db.prepare("SELECT COUNT(*) c FROM changes").get() as { c: number }
       ).c;
@@ -91,14 +92,14 @@ describe("Pkg6 item 1 (F-1): restart emits no spurious calendar bootstrap change
 
   test("latent LWW trap closed: restart does not re-assert the default title over a renamed calendar", () => {
     const dbPath = join(mkDir(), "tide.db");
-    const a = new EventCore(dbPath);
+    const a = new EventCore(dbPath, testDeviceId("core"));
     try {
       a.db
         .prepare("UPDATE calendars SET title = 'Renamed By User', updated_hlc = updated_hlc WHERE calendar_id = 'local'")
         .run();
       a.db.close();
 
-      const b = new EventCore(dbPath);
+      const b = new EventCore(dbPath, testDeviceId("core"));
       const title = b.db
         .prepare("SELECT title FROM calendars WHERE calendar_id = 'local'")
         .get() as { title: string };
@@ -130,7 +131,7 @@ describe("Pkg6 item 1 (F-1): restart emits no spurious calendar bootstrap change
 
 describe("Pkg6 item 2: buildSnapshot includes version-less calendar rows", () => {
   test("calendar with no entity_versions row rides the snapshot as _unversioned", () => {
-    const a = new EventCore(join(mkDir(), "tide.db"));
+    const a = new EventCore(join(mkDir(), "tide.db"), testDeviceId("core"));
     try {
       // Simulate a migrated/compaction-affected DB: strip the calendar's
       // durable version state (row + latest producer) without touching the
@@ -164,7 +165,7 @@ describe("Pkg6 item 2: buildSnapshot includes version-less calendar rows", () =>
 
 describe("Pkg6 item 3 (BND-06): list_series is a read-only sidecar op", () => {
   test("dispatcher answers list_series with an empty list and stays read-only", async () => {
-    const core = new EventCore(join(mkDir(), "tide.db"));
+    const core = new EventCore(join(mkDir(), "tide.db"), testDeviceId("core"));
     try {
       const before = core.db
         .prepare("SELECT COUNT(*) c FROM changes")
@@ -235,7 +236,7 @@ describe("Pkg6 item 5 (F-5): quarantine re-delivery never creates a second row",
   });
 
   test("engine-level: invalid record re-delivered across sessions after frontier advance -> 1 row", async () => {
-    const core = new EventCore(join(mkDir(), "tide.db"));
+    const core = new EventCore(join(mkDir(), "tide.db"), testDeviceId("core"));
     try {
       const fake = "d-91640a07b9062bc3daa9d8493b7cba6142a763cd52ff4a79675ed959ff6e8902";
       const t = Date.now();
@@ -320,7 +321,7 @@ describe("Pkg6 item 5 (F-5): quarantine re-delivery never creates a second row",
 
 describe("Pkg6 item 6 (F-6): zombie pending rows are GC'd once the frontier passes them", () => {
   test("engine construction removes pending rows at/below the frontier, keeps real ones", () => {
-    const core = new EventCore(join(mkDir(), "tide.db"));
+    const core = new EventCore(join(mkDir(), "tide.db"), testDeviceId("core"));
     try {
       const P = "d-c03330ec085e165950a07c22cfc8a149a6c00e2071a9408d2e2dda6de656363d";
       core.db
@@ -378,7 +379,7 @@ describe("Pkg6 item 8: HELLO clock anomaly signal (DC-02 §4.1 impossibility)", 
   }
 
   test("peer advertising self > our own clock: flagged, counted, warned — session proceeds", async () => {
-    const core = new EventCore(join(mkDir(), "tide.db"));
+    const core = new EventCore(join(mkDir(), "tide.db"), testDeviceId("core"));
     try {
       // produce some self history so our own clock component is > 0
       core.createEvent({
@@ -429,7 +430,7 @@ describe("Pkg6 item 8: HELLO clock anomaly signal (DC-02 §4.1 impossibility)", 
   });
 
   test("honest HELLO (self component <= our own): no anomaly flag", async () => {
-    const core = new EventCore(join(mkDir(), "tide.db"));
+    const core = new EventCore(join(mkDir(), "tide.db"), testDeviceId("core"));
     try {
       const before = getHelloClockAnomalyCount();
       const eng = createSyncEngine({

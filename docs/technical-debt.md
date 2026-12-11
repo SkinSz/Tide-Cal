@@ -37,7 +37,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 |---|---|---|---|
 | TD-001 | Quarantined sequence gap | FIXED | - |
 | TD-002 | NaN numeric payload handling | FIXED | - |
-| TD-003 | Legacy dev-* identity migration | OPEN | - |
+| TD-003 | Legacy dev-* identity migration | FIXED (reduced form) | - |
 | TD-004 | Sidecar identity-path E2E coverage | FIXED | - |
 | TD-005 | Quarantine lifecycle: resolution state, retention, manual resolution UI | FIXED | - |
 | TD-006 | Malicious or buggy peer flooding invalid sync packets | FIXED | - |
@@ -188,8 +188,8 @@ Count per status:
 | Status | Count |
 |---|---|
 | FIXED | 79 |
-| FIXED (reduced form) | 2 |
-| OPEN | 38 |
+| FIXED (reduced form) | 3 |
+| OPEN | 37 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
@@ -273,6 +273,7 @@ Count per status:
 - **Title:** Legacy dev-* identity data migration
 - **Priority:** 4/10 now; potentially 6/10 at release
 - **Status:** DEFERRED
+- **Status update (2026-12-11):** FIXED in reduced form: fallback removed, no migration, decided 2026-12-11. EventCore now requires the device id as a constructor argument; `loadOrCreateDeviceId` and the marker-file fallback are deleted, so no new dev-* id can be created. Databases written before the id unification are not migrated (preview data); such a database must be exported and imported, or started fresh, before pairing. Record validation (isDeviceId) is unchanged.
 - **Why it matters:** Databases written by pre-unification trees attribute historic changes to the marker-file id (`dev-<uuid>`) while new records use the Ed25519-derived id (`d-<sha256>`). Historic data keeps a second producer identity forever.
 - **Trigger for addressing it:** Preparing any release/update that must upgrade existing SQLite databases created by older versions. Do NOT implement before then.
 - **Relevant files/components:** `src/persistence/bridges/event_core.ts` (`loadOrCreateDeviceId` marker-file fallback), `src/network/sync_runtime.ts` (`loadOrCreateIdentity`), `src/persistence/bridges/sidecar_server.ts`.

@@ -1,5 +1,6 @@
 // Tests for the desktop bridge: EventCore (TS domain core wiring) and the
 // sidecar JSON protocol. New file — no existing test was modified.
+import { testDeviceId } from "./helpers/batchb_ids.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -30,7 +31,7 @@ const INPUT = {
 
 describe("EventCore: mutations go through DC-07 createLocalChange", () => {
   test("create writes event row + change record + device_clock atomically", () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const ev = core.createEvent(INPUT);
 
     const row = core.db
@@ -57,7 +58,7 @@ describe("EventCore: mutations go through DC-07 createLocalChange", () => {
   });
 
   test("update emits one change record per changed field group", () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const ev = core.createEvent(INPUT);
     core.updateEvent(ev.id, {
       ...INPUT,
@@ -80,7 +81,7 @@ describe("EventCore: mutations go through DC-07 createLocalChange", () => {
   });
 
   test("no-op update produces no extra change records", () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const ev = core.createEvent(INPUT);
     core.updateEvent(ev.id, { ...INPUT });
     const n = core.db
@@ -93,7 +94,7 @@ describe("EventCore: mutations go through DC-07 createLocalChange", () => {
   });
 
   test("delete writes remove record + tombstones the row", () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const ev = core.createEvent(INPUT);
     core.deleteEvent(ev.id);
     expect(core.listEvents()).toHaveLength(0);
@@ -108,11 +109,11 @@ describe("EventCore: mutations go through DC-07 createLocalChange", () => {
   });
 
   test("state persists across reopen; HLC monotone via created_hlc", () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const ev = core.createEvent(INPUT);
     core.db.close();
 
-    const core2 = new EventCore(dbPath);
+    const core2 = new EventCore(dbPath, testDeviceId("core"));
     expect(core2.listEvents().map((e) => e.id)).toContain(ev.id);
     // Same device id survives restart -> gap-free seq continues
     const seqs = core2.db
@@ -126,7 +127,7 @@ describe("EventCore: mutations go through DC-07 createLocalChange", () => {
   });
 
   test("all-day events satisfy schema CHECK constraints and round-trip", () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const day = Date.UTC(2026, 8, 3);
     const ev = core.createEvent({ ...INPUT, startMs: day, endMs: day, allDay: true });
     const got = core.listEvents()[0]!;
@@ -141,7 +142,7 @@ describe("frontend/store.ts injected domain-core bridge", () => {
   // mutations actually reach the EventCore-backed adapter (and therefore
   // createLocalChange) instead of Tauri/localStorage.
   test("store routes CRUD through an injected EventStoreBridge", async () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const calls: string[] = [];
     const bridge = {
       listEvents: (range?: { fromMs?: number | null; toMs?: number | null }) => {
@@ -189,7 +190,7 @@ describe("frontend/store.ts injected domain-core bridge", () => {
 
 describe("sidecar protocol", () => {
   test("request/response round-trip incl. error case", async () => {
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const dispatch = makeDispatcher(core);
 
     const ping = JSON.parse(await handleLine(dispatch, '{"id":1,"op":"ping"}'));
@@ -255,7 +256,7 @@ describe("sidecar protocol", () => {
     expect(responses[2].result).toHaveLength(1);
 
     // Change record really landed in the DB via the TS core
-    const core = new EventCore(dbPath);
+    const core = new EventCore(dbPath, testDeviceId("core"));
     const n = core.db.prepare("SELECT COUNT(*) AS c FROM changes").get() as { c: number };
     expect(n.c).toBeGreaterThanOrEqual(2);
     core.db.close();

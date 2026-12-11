@@ -150,8 +150,7 @@ future extensions where relevant.
   - UPGRADE: must be a plain package upgrade. Database schema
     migrations run in-app at sidecar startup (existing mechanism);
     the package post-upgrade script does NOT touch user data.
-    TD-003 (legacy dev-* identity migration) must be resolved before
-    any upgrade ships to real users with pre-unification databases.
+    TD-003 (FIXED in reduced form, 2026-12-11): the dev-* fallback is removed; databases written before the id unification are not migrated (preview data); such a database must be exported and imported, or started fresh, before pairing.
   - UNINSTALL: package removal removes ONLY /usr/bin + /usr/share
     resources. User data ($XDG_DATA_HOME/tide, config, keystore
     entries) is NEVER removed by default. An optional documented
@@ -293,7 +292,8 @@ us into a corner; everything else is deferred until the port starts.
       keys with typed/checkbox confirmation and a destructive-action
       warning; default uninstall flow never triggers it.
   D6  Upgrades are plain package upgrades; migrations in-app only;
-      TD-003 resolved first if legacy DBs exist.
+      TD-003: no dev-* migration; pre-unification DBs
+      are exported/imported or started fresh before pairing.
   D7  No root daemon/systemd unit by default; autostart opt-in,
       user-level.
   D8  Windows: only portability constraints fixed (§4.1); everything

@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.1.1",
-    commit: "a3e80e25796554e03e90666cbb82e1945e4da419",
+    commit: "6ad94af548cae627ebdbcb6533a2daeccfaf9e81",
     dirty: !0,
-    label: "a3e80e257965-dirty"
+    label: "6ad94af548ca-dirty"
   };
 }
 
@@ -13,7 +13,6 @@ import { createInterface } from "node:readline";
 
 // src/persistence/bridges/event_core.ts
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 // src/persistence/database.ts
 import Database from "better-sqlite3";
@@ -4760,13 +4759,6 @@ var makeSeriesId = (eventId) => "ser-mk-" + createHash2("sha256").update(`tide-m
     return this.last = wall > this.last ? wall : this.last + 1, this.last;
   }
 };
-function loadOrCreateDeviceId(dbPath) {
-  let marker = `${dbPath}.device_id`;
-  if (existsSync(marker))
-    return readFileSync(marker, "utf8").trim();
-  let id = `dev-${randomUUID2()}`;
-  return writeFileSync(marker, id, "utf8"), id;
-}
 function localDateStr(ms) {
   let d = new Date(ms), p = (n2) => String(n2).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
@@ -4929,7 +4921,7 @@ var EventCore = class {
     return this.hlc.now();
   }
   constructor(dbPath, deviceId, opts = {}) {
-    this.dbPath = dbPath, this.db = openDatabase({ path: dbPath, selfDeviceId: deviceId }), this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath), registerSelfDevice(this.db, this.deviceId), opts.silentDefaultCalendar === !0 ? this.ensureDefaultCalendarSilently() : this.ensureDefaultCalendar();
+    this.dbPath = dbPath, this.db = openDatabase({ path: dbPath, selfDeviceId: deviceId }), this.deviceId = deviceId, registerSelfDevice(this.db, this.deviceId), opts.silentDefaultCalendar === !0 ? this.ensureDefaultCalendarSilently() : this.ensureDefaultCalendar();
   }
   /**
    * A2 (Start fresh): the first start of a NEW identity writes no change at all (its calendar must hold exactly what
@@ -5687,7 +5679,7 @@ function byStart(a, b) {
 
 // src/network/sync_runtime.ts
 import { createServer, connect } from "node:net";
-import { existsSync as existsSync2, readFileSync as readFileSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { networkInterfaces } from "node:os";
 
@@ -8137,10 +8129,10 @@ var FramingError = class extends Error {
 var KEY_FILE = "device_identity.key", SYNC_DEFAULT_PORT = 47471, MAX_FRAME = 65535, MAX_UNAUTHENTICATED = 16, MAX_FINISHED_WAITING = 32, MAX_LISTENER_CONNECTIONS = MAX_UNAUTHENTICATED + 16 + MAX_FINISHED_WAITING, PRE_AUTH_MAX_FRAME = 4 * 1024, HANDSHAKE_FRAMES_INITIATOR = 1, HANDSHAKE_FRAMES_RESPONDER = 2;
 function loadOrCreateIdentity(dataDir) {
   let path = join(dataDir, KEY_FILE);
-  if (existsSync2(path))
-    return identityFromPrivateKey(new Uint8Array(readFileSync2(path)));
+  if (existsSync(path))
+    return identityFromPrivateKey(new Uint8Array(readFileSync(path)));
   let id = generateIdentity();
-  return writeFileSync2(path, Buffer.from(id.privateKey), { mode: 384 }), id;
+  return writeFileSync(path, Buffer.from(id.privateKey), { mode: 384 }), id;
 }
 function socketFraming(sock, preAuthFrames) {
   let buffer = Buffer.alloc(0), notify = null, closed = !1, paused = !1, failed = !1, wake = () => {
@@ -10821,13 +10813,13 @@ function canSynchronize(trustStore, peerId, claimedPublicKey) {
 }
 
 // src/persistence/restore_state.ts
-import { closeSync, existsSync as existsSync3, fsyncSync, openSync, readFileSync as readFileSync3, renameSync, unlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
+import { closeSync, existsSync as existsSync2, fsyncSync, openSync, readFileSync as readFileSync2, renameSync, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join2 } from "node:path";
 var MARKER_FILE = "restore_warning.json", SENT_MARK_FILE = "sent_mark", EDITING_OFF_TEXT = "Editing is off until you Start fresh.", SYNC_PAUSED_TEXT = "Syncing is paused on this device until you Start fresh.";
 function writeFileAtomic(path, data, mode = 384) {
   let tmp = `${path}.tmp`, fd = openSync(tmp, "w", mode);
   try {
-    writeFileSync3(fd, data), fsyncSync(fd);
+    writeFileSync2(fd, data), fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
@@ -10873,9 +10865,9 @@ var RestoreState = class {
     return join2(this.dataDir, SENT_MARK_FILE);
   }
   readMarkerFile() {
-    if (!existsSync3(this.markerPath)) return null;
+    if (!existsSync2(this.markerPath)) return null;
     try {
-      let m = JSON.parse(readFileSync3(this.markerPath, "utf8"));
+      let m = JSON.parse(readFileSync2(this.markerPath, "utf8"));
       return {
         peerId: typeof m.peerId == "string" ? m.peerId : null,
         peerClaim: typeof m.peerClaim == "number" ? m.peerClaim : 0,
@@ -10900,18 +10892,18 @@ var RestoreState = class {
   }
   readSentMark() {
     try {
-      return parseSentMark(readFileSync3(this.sentMarkPath, "utf8"));
+      return parseSentMark(readFileSync2(this.sentMarkPath, "utf8"));
     } catch {
       return 0;
     }
   }
   sentMarkExists() {
-    return existsSync3(this.sentMarkPath);
+    return existsSync2(this.sentMarkPath);
   }
   /** Write the high-water number (temp + rename; the fsync happens at start and shutdown, see flushSentMark). */
   writeSentMark(n2) {
     let tmp = `${this.sentMarkPath}.tmp`;
-    writeFileSync3(tmp, String(n2), { mode: 384 }), renameSync(tmp, this.sentMarkPath);
+    writeFileSync2(tmp, String(n2), { mode: 384 }), renameSync(tmp, this.sentMarkPath);
   }
   /**
    * Settle the high-water file after a request ended: when an own change was made inside a larger transaction
@@ -10972,7 +10964,7 @@ function retryStartupWrite(file, fn, tries = 10, waitMs = 500) {
 }
 
 // src/persistence/same_device_question.ts
-import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
 import { join as join3 } from "node:path";
 var ANSWERS_FILE = "same_device_answers.json", NOT_OPEN_TEXT = "That question is no longer open.", key = (o, n2) => `${o}|${n2}`, AnswerStore = class {
   constructor(dataDir) {
@@ -10980,8 +10972,8 @@ var ANSWERS_FILE = "same_device_answers.json", NOT_OPEN_TEXT = "That question is
     if (dataDir !== void 0)
       try {
         let p = join3(dataDir, ANSWERS_FILE);
-        if (existsSync4(p)) {
-          let list = JSON.parse(readFileSync4(p, "utf8"));
+        if (existsSync3(p)) {
+          let list = JSON.parse(readFileSync3(p, "utf8"));
           if (Array.isArray(list)) for (let k of list) typeof k == "string" && this.answered.add(k);
         }
       } catch {
@@ -11014,9 +11006,9 @@ function openQuestions(db, answers) {
 import {
   accessSync,
   constants,
-  existsSync as existsSync5,
+  existsSync as existsSync4,
   mkdirSync,
-  readFileSync as readFileSync5,
+  readFileSync as readFileSync4,
   renameSync as renameSync2,
   statSync,
   statfsSync,
@@ -11052,7 +11044,7 @@ function stamp(d) {
 }
 function upFrontChecks(paths) {
   let intent = join4(paths.dataDir, INTENT_FILE);
-  if (existsSync5(intent)) throw new SwitchError("A fresh start is already under way.");
+  if (existsSync4(intent)) throw new SwitchError("A fresh start is already under way.");
   let cannotMove = "Tide cannot move its files on this disk. Nothing was changed.";
   try {
     let dataDev = statSync(paths.dataDir).dev;
@@ -11073,7 +11065,7 @@ function writeIntent(paths, oldId, now = /* @__PURE__ */ new Date()) {
     previous: `previous-${stamp(now)}`,
     files: installationFiles(paths)
   };
-  if (existsSync5(join4(paths.dataDir, intent.previous)))
+  if (existsSync4(join4(paths.dataDir, intent.previous)))
     throw new SwitchError("Tide already started fresh a moment ago. Nothing was changed; wait a few seconds and press Start fresh again.");
   try {
     writeFileAtomic(join4(paths.dataDir, INTENT_FILE), JSON.stringify(intent)), fsyncDir(paths.dataDir);
@@ -11100,7 +11092,7 @@ function renameBounded(src, dst, tries = 10, waitMs = 500) {
 function readIntent(dataDir) {
   let raw;
   try {
-    raw = JSON.parse(readFileSync5(join4(dataDir, INTENT_FILE), "utf8"));
+    raw = JSON.parse(readFileSync4(join4(dataDir, INTENT_FILE), "utf8"));
   } catch {
     throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
   }
@@ -11114,17 +11106,17 @@ function rollForward(paths) {
     unlinkSync2(join4(dataDir, `${INTENT_FILE}.tmp`));
   } catch {
   }
-  if (!existsSync5(join4(dataDir, INTENT_FILE))) return !1;
+  if (!existsSync4(join4(dataDir, INTENT_FILE))) return !1;
   let intent = readIntent(dataDir), mine = installationFiles(paths);
   if (intent.files.length !== mine.length || intent.files.some((f, i) => f !== mine[i]))
     throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
   let seed = Buffer.from(intent.new_seed, "hex");
   if (identityFromPrivateKey(new Uint8Array(seed)).deviceId !== intent.new_id) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
   let keyPath = join4(dataDir, KEY_FILE_NAME);
-  if (existsSync5(keyPath)) {
+  if (existsSync4(keyPath)) {
     let keyId;
     try {
-      keyId = identityFromPrivateKey(new Uint8Array(readFileSync5(keyPath))).deviceId;
+      keyId = identityFromPrivateKey(new Uint8Array(readFileSync4(keyPath))).deviceId;
     } catch {
       throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
     }
@@ -11132,10 +11124,10 @@ function rollForward(paths) {
   }
   let prev = join4(dataDir, intent.previous);
   mkdirSync(prev, { recursive: !0 });
-  let keyBefore = existsSync5(keyPath);
+  let keyBefore = existsSync4(keyPath);
   for (let f of intent.files)
-    existsSync5(f) && (f === keyPath && keyBefore && identityFromPrivateKey(new Uint8Array(readFileSync5(f))).deviceId === intent.new_id || renameBounded(f, join4(prev, basename(f))));
-  fsyncDir(dataDir), fsyncDir(prev), existsSync5(keyPath) || (writeFileAtomic(keyPath, seed, 384), fsyncDir(dataDir));
+    existsSync4(f) && (f === keyPath && keyBefore && identityFromPrivateKey(new Uint8Array(readFileSync4(f))).deviceId === intent.new_id || renameBounded(f, join4(prev, basename(f))));
+  fsyncDir(dataDir), fsyncDir(prev), existsSync4(keyPath) || (writeFileAtomic(keyPath, seed, 384), fsyncDir(dataDir));
   try {
     unlinkSync2(join4(dataDir, MARKER_FILE));
   } catch {

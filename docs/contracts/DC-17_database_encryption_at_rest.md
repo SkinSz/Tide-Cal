@@ -18,7 +18,7 @@ Trigger: revisit together with DC-25 (OS keystore custody) after the
 Depends on: DC-05 (device identity, key custody in OS keystore);
             DC-07 (SQLite schema); DC-15 (sidecar in-bundle packaging,
             per-platform data layout, Windows/Android scope);
-            TD-003 (legacy dev-* identity migration)
+            TD-003 (dev-* fallback removed, no migration; see 5.2)
 Unblocks: First distributable Linux build with an encrypted database
           (DC-15 ship gate); any release carrying real user data
 Resolves: Owner decision 2026-08-25 (binding): encrypt the calendar
@@ -258,7 +258,7 @@ Key: 256-bit from crypto-grade RNG (§4.1).
 ==================================================
 
   - Existing installs may have a plaintext calendar.db (this repo's
-    dev databases; TD-003-era legacy DBs). At sidecar startup, before
+    dev databases; databases from before the id unification). At sidecar startup, before
     normal ops: detect whether the DB at TIDE_DB_PATH is encrypted
     (SQLite3MultipleCiphers exposes whether a database is encrypted;
     failing PRAGMA key on a plaintext file is also detectable). If
@@ -322,14 +322,10 @@ file may remain in the data directory. Files to handle:
                          (§9).
 
 5.2 TD-003 interplay
-  - Legacy dev-* identity databases may be encountered during the
-    same first-run migration window. The DB re-key (this contract)
-    and the identity migration (TD-003) are INDEPENDENT transformations
-    but share the startup sequence: TD-003 identity migration MUST be
-    resolved/ordered before the first shipping upgrade per DC-15 §3.5;
-    the re-key must tolerate a DB that also carries legacy identity
-    rows and not reorder sync semantics (DC-07 is unchanged by
-    encryption).
+  - TD-003 is FIXED in reduced form (decided 2026-12-11): the dev-* fallback is removed; databases written before the id unification are not migrated (preview data); such a database must be exported and imported, or started fresh, before pairing. No identity
+    migration exists, so none shares the startup sequence with the re-key.
+    The re-key must tolerate a DB that still carries legacy dev-* rows
+    and not reorder sync semantics (DC-07 is unchanged by encryption).
 
 ==================================================
 6. PERFORMANCE, WAL, EXPORT HYGIENE

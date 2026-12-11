@@ -12,7 +12,6 @@ import { createHash, randomUUID } from "node:crypto";
 
 /** The series id make_series gives an existing appointment: the same on every device. */
 export const makeSeriesId = (eventId: string): string => "ser-mk-" + createHash("sha256").update(`tide-mk-v1|${eventId}`).digest("hex").slice(0, 32);
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { openDatabase, createLocalChange, assertEditingAllowed } from "../database.ts";
 import type { ChangeRecord } from "../../sync/change_record.ts";
 import {
@@ -76,16 +75,6 @@ export class HlcTicker {
     this.last = wall > this.last ? wall : this.last + 1;
     return this.last;
   }
-}
-
-function loadOrCreateDeviceId(dbPath: string): string {
-  const marker = `${dbPath}.device_id`;
-  if (existsSync(marker)) {
-    return readFileSync(marker, "utf8").trim();
-  }
-  const id = `dev-${randomUUID()}`;
-  writeFileSync(marker, id, "utf8");
-  return id;
 }
 
 /** Local-timezone calendar day (YYYY-MM-DD) for an epoch-ms instant. */
@@ -448,12 +437,11 @@ export class EventCore {
     return this.hlc.now();
   }
 
-  constructor(dbPath: string, deviceId?: string, opts: { silentDefaultCalendar?: boolean } = {}) {
+  constructor(dbPath: string, deviceId: string, opts: { silentDefaultCalendar?: boolean } = {}) {
     this.dbPath = dbPath;
     this.db = openDatabase({ path: dbPath, selfDeviceId: deviceId });
-    // Explicit id keeps one device = ONE identity across core + sync engine;
-    // the marker-file fallback stays for legacy/standalone constructions.
-    this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath);
+    // TD-003: the id is required (one device = ONE identity across core + sync engine); no dev-* fallback.
+    this.deviceId = deviceId;
     registerSelfDevice(this.db, this.deviceId);
     if (opts.silentDefaultCalendar === true) this.ensureDefaultCalendarSilently();
     else this.ensureDefaultCalendar();
