@@ -71,7 +71,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-034 | Sidecar stderr piped but never read | FIXED | - |
 | TD-035 | mDNS browse restarted every 25 s | FIXED | - |
 | TD-036 | Sync sessions accepted any handshake key, not only paired devices | FIXED | - |
-| TD-037 | Conflict resolution always writes entity_type event / operation set | CONFLICT ENGINE | - |
+| TD-037 | Conflict resolution always writes entity_type event / operation set | FIXED | - |
 | TD-038 | mDNS snapshot seeding is never populated | OPEN | - |
 | TD-039 | Windows: settings live inside the data folder | CLOSED BY DECISION | - |
 | TD-040 | Pairing scanner stores trust before the other side confirms | MERGED | TD-058 |
@@ -101,16 +101,16 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-065 | One CHANGES_REQUEST is answered with every batch, but the puller applies one | FIXED | TD-064 |
 | TD-066 | Ed25519 verification accepts universal signatures for small-order public keys | OPEN | - |
 | TD-067 | Changes by an author never paired with arrive relayed through a paired device | NEEDS DECISION | - |
-| TD-068 | The inbound frame queue is unbounded before and after authentication | PARTLY FIXED | TD-060 |
-| TD-069 | No per-record or per-producer size limit for applied change records | OPEN | - |
-| TD-070 | Concurrent edits to series, occurrence overrides and calendars are not detected as conflicts (devices differ without warning) | CONFLICT ENGINE | TD-085, TD-088 |
+| TD-068 | The inbound frame queue is unbounded before and after authentication | FIXED | TD-060 |
+| TD-069 | No per-record or per-producer size limit for applied change records | FIXED | - |
+| TD-070 | Concurrent edits to series, occurrence overrides and calendars are not detected as conflicts (devices differ without warning) | FIXED | TD-085, TD-088 |
 | TD-071 | The unpairing cutoff can differ between devices | CLOSED BY DECISION | TD-089 |
-| TD-072 | A device can advertise sequence numbers it cannot serve | OPEN | TD-090 |
+| TD-072 | A device can advertise sequence numbers it cannot serve | FIXED | TD-090 |
 | TD-073 | Reminder changes from other devices are stored but not written to the reminders table | FIXED | - |
 | TD-074 | Concurrent sync sessions can leave a stale hold counter or waiting notice | OPEN | - |
 | TD-075 | Rejection proofs live in the display list of quarantined records | CONFLICT ENGINE | - |
 | TD-076 | A genuine create of a non-default calendar can be quarantined by an unrelated rejected change | OPEN | - |
-| TD-077 | When one (device, seq) exists with two contents, the first copy to arrive is stored | PARTLY FIXED | TD-079 |
+| TD-077 | When one (device, seq) exists with two contents, the first copy to arrive is stored | FIXED (reduced form) | TD-079 |
 | TD-078 | Revalidation allow-list matches invalid-record reasons by text prefix | OPEN | - |
 | TD-079 | A device restored from an older backup reuses sequence numbers (silent divergence) | FIXED (reduced form) | TD-077 |
 | TD-080 | Reminders can fire twice after a restart; two labels wrong | FIXED | - |
@@ -118,24 +118,24 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-082 | Fresh worktree has no dist/sidecar.mjs; one test depends on another having built it | OPEN | - |
 | TD-083 | Applying a full-state snapshot deletes events but not their reminders | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052 |
 | TD-084 | Recurring event that cannot be expanded for the alarm is only logged | OPEN | - |
-| TD-085 | A resolution on the conflict screen does not restore a deleted event | CONFLICT ENGINE | TD-070, TD-096 |
+| TD-085 | A resolution on the conflict screen does not restore a deleted event | FIXED | TD-070, TD-096 |
 | TD-086 | Reminder replay cost grows quadratically with edits of one reminder | OPEN | - |
 | TD-087 | Saving the event dialog before its reminder lookup finishes can clear reminders | FIXED | - |
-| TD-088 | Conflict resolution status does not travel between devices | CONFLICT ENGINE | TD-094 |
+| TD-088 | Conflict resolution status does not travel between devices | FIXED | TD-094 |
 | TD-089 | Unpairing warning: show which devices have not confirmed an unpairing | CLOSED BY DECISION | TD-071, TD-145 |
-| TD-090 | Relay of advertised-but-unservable changes was never tested | OPEN | TD-072 |
+| TD-090 | Relay of advertised-but-unservable changes was never tested | FIXED | TD-072 |
 | TD-091 | A device updated by a full copy has no per-change identity or conflict rows | DORMANT WHILE SNAPSHOTS ARE OFF | TD-052, TD-048 |
-| TD-092 | Choosing an edit as winner does not update the event | CONFLICT ENGINE | - |
-| TD-093 | "Keep mine" can write an outdated value | CONFLICT ENGINE | - |
-| TD-094 | A conflict can exist on one device but not on another | CONFLICT ENGINE | TD-070, TD-088 |
-| TD-095 | A conflict stays open after a later delete | CONFLICT ENGINE | - |
-| TD-096 | Restore versus delete leaves devices disagreeing on whether the event exists | CONFLICT ENGINE | TD-085 |
+| TD-092 | Choosing an edit as winner does not update the event | FIXED | - |
+| TD-093 | "Keep mine" can write an outdated value | FIXED | - |
+| TD-094 | A conflict can exist on one device but not on another | FIXED | TD-070, TD-088 |
+| TD-095 | A conflict stays open after a later delete | FIXED | - |
+| TD-096 | Restore versus delete leaves devices disagreeing on whether the event exists | FIXED | TD-085 |
 | TD-097 | A whole-event restore overwrites a concurrent description edit | ACCEPTED LIMITATION | - |
 | TD-098 | Undo after a delete resolution does not bring the event back | ACCEPTED LIMITATION | - |
 | TD-099 | Edits for not-yet-created items were dropped but acknowledged | FIXED | - |
 | TD-100 | Non-event item types were stored but never written | FIXED | - |
 | TD-101 | Change-log truncation was found unwired and is kept off | CLOSED BY DECISION | TD-046 |
-| TD-102 | Conflict contents depend on the order in which changes arrive | CONFLICT ENGINE | TD-088, TD-094 |
+| TD-102 | Conflict contents depend on the order in which changes arrive | FIXED | TD-088, TD-094 |
 | TD-103 | The value shown under an open conflict differs between devices | CLOSED BY DECISION | TD-102 |
 | TD-104 | A running build does not show which source commit it was built from | FIXED | TD-082 |
 | TD-105 | Some sync and connection errors reach the user in technical wording | FIXED | TD-064 |
@@ -151,7 +151,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-115 | After a peer restarts, an older network answer can win over the newer one for up to 2 minutes | FIXED | TD-111 |
 | TD-116 | A connection attempt that hits its time limit is not cancelled; its socket stays open | FIXED | TD-111 |
 | TD-117 | The last-sync line per device is kept in memory only; after a restart it reads "No sync yet" | FIXED | TD-064 |
-| TD-118 | A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device | NEEDS DECISION | TD-064 |
+| TD-118 | A change skipped or quarantined on a relaying device stops relay of its origin's later changes through that device | FIXED | TD-064 |
 | TD-119 | A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording | FIXED | TD-064 |
 | TD-120 | Small batch after TD-064: each Sync now gets the result of its own sync; Sync now and the device line agree; two wording nits | FIXED | TD-064, TD-117 |
 | TD-121 | Dev backend crashes (SIGSEGV) under Node.js v26.7.0; decide the supported Node version on Linux | MERGED | TD-114 |
@@ -167,8 +167,8 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-131 | After a full-state copy the conflict records and separate appointments are not rebuilt from history | DORMANT WHILE SNAPSHOTS ARE OFF | TD-070, TD-101 |
 | TD-132 | Storing a change costs time in proportion to the history of its appointment (quadratic over a long history) | OPEN | TD-070, TD-127 |
 | TD-133 | Worst-case Windows start-up file retries (about 40 s) may exceed the supervisor's ping and freeze limit | FIXED | - |
-| TD-134 | A device the user paired can disrupt sync by forging device names (no signed change records) | OPEN | TD-067, TD-072, TD-069 |
-| TD-135 | Applying many records at full speed raises the backend's memory use well above a slower apply of the same records | OPEN | TD-132 |
+| TD-134 | A device the user paired can disrupt sync by forging device names (no signed change records) | ACCEPTED LIMITATION | TD-067, TD-072, TD-069 |
+| TD-135 | Applying many records at full speed raises the backend's memory use well above a slower apply of the same records | ACCEPTED LIMITATION | TD-132 |
 | TD-136 | The test harness gives up on a backend request after 10 s, which parallel test load can exceed | OPEN | TD-125 |
 | TD-137 | Start-up rebuild of conflict state and appointment rows scales with the number of stored appointments | OPEN | TD-132 |
 | TD-138 | A full-state copy writes appointment rows without the limit check, so an over-limit row is not repaired by the shortening rule | OPEN | TD-131 |
@@ -180,21 +180,22 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-144 | An appointment separated from a separate appointment can lose its inherited title and note | OPEN | TD-143 |
 | TD-145 | No view of which devices still trust a removed device; the user unpairs on each device by hand | OPEN | TD-089 |
 | TD-146 | Lost key file with a kept database: the schema 16 upgrade could re-trust devices the user removed | OPEN | TD-145 |
+| TD-147 | After a mistaken unpair the device must start fresh before it can be paired again | OPEN | TD-089, TD-145 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 65 |
-| OPEN | 43 |
-| PARTLY FIXED | 2 |
-| CONFLICT ENGINE | 11 |
-| NEEDS DECISION | 3 |
+| FIXED | 78 |
+| FIXED (reduced form) | 2 |
+| OPEN | 38 |
+| CONFLICT ENGINE | 1 |
+| NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
-| ACCEPTED LIMITATION | 3 |
-| CLOSED BY DECISION | 8 |
+| ACCEPTED LIMITATION | 4 |
+| CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **144** |
+| **Total** | **146** |
 
 ---
 
@@ -659,6 +660,7 @@ Count per status:
 - **Title:** `ConflictsViewModel.resolve` (src/application/conflicts_ui.ts) writes the winning value as an event "set" for every field kind; for reminders `effectiveOf(member_update)` may produce `{value:{value:…}}`, and overrides / `*` removals also get entity_type "event"
 - **Priority:** 5/10 — MEDIUM (data shape after resolving a non-event conflict; HYPOTHESIS, not reproduced)
 - **Status:** OPEN (blind review of DC-14 Appendix A, 2026-11-14)
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 - **Verify:** create a reminder conflict between two devices, resolve it, inspect the reminder row and the emitted change record.
 
 ## TD-038 — mDNS snapshot seeding is never populated
@@ -846,18 +848,21 @@ Count per status:
 - **Title:** The socket framing in src/network/sync_runtime.ts pushes every complete inbound frame onto an in-memory queue (`queue.push(...)`) with no limit on the number of frames or total bytes and no read pause; only a single frame is capped (`MAX_FRAME`, 4 MiB). The listener binds all interfaces and the queue is filled from the first byte, i.e. before the Noise handshake has authenticated the peer. Any host that can reach the port can make the process hold memory faster than the session reads it, without having paired. Found while designing signed change records (deferred); it is a defect of the current code.
 - **Priority:** 5/10 — MEDIUM (denial of service by memory growth from an unauthenticated host on the local network; no data exposure; DC-05 §8 treats pure DoS as out of scope, but the intake should be bounded)
 - **Status:** FIXED ONLY IN PART (2026-11-22, branch fix/td064-batch). Done: before authentication a frame header above 4 KiB closes the connection without buffering it; a refused session stops taking data and its socket is closed once the refusal has been sent (DC-05 §4, DC-08 Appendix C.8); PROVEN by tests/td068_preauth_flood.test.ts and tests/td068_refusal_close.test.ts over real sidecars. STILL OPEN, none of it done in this batch: (1) the queue limits after authentication (at most 2 frames / 8 MiB per connection with the socket paused when full); (2) the cap on concurrent authenticated sessions (16); (3) the cap on the number of unauthenticated connections (16; today only the size of what one connection may send is bounded, not how many connections); (4) the timeout for a connection that stalls inside the handshake, which is TD-060 and stays open there. Earlier status: OPEN (OBSERVED 2026-11-17 by source reading).
+- **Status update (2026-12-11):** FIXED by commit ad903d5 (sync robustness batch): the remaining parts are done: queue limit after authentication (2 frames / 8 MiB, socket paused), at most 16 authenticated sessions, at most 16 unauthenticated connections (oldest dropped), and the handshake timeout (TD-060). Tests: tests/batchb_transport_real.test.ts, tests/small_fixes.test.ts.
 
 ## TD-069 — No per-record size limit and no per-producer storage limit for applied change records
 - **ID:** TD-069
 - **Title:** A device paired with this one can produce valid change records without limit, each up to the transport cap (DC-08 Appendix C.3, 8,388,608 bytes per message), and the receiver stores every applied record. Nothing refuses, evicts or caps applied records, so one paired device can fill the disk of every peer with valid data. Found while designing signed change records (deferred); it is a defect of the current code.
 - **Priority:** 5/10 — MEDIUM (needs a paired device, but a stolen key or a buggy peer is enough; no data exposure; storage exhaustion on every peer)
 - **Status:** OPEN (INFERRED 2026-11-17; not source-checked against the shipped `applyBatch`). Needs its own design: a per-record size limit (with a visible refusal and field-level text limits), a per-producer storage limit, a user-facing message, and the interaction with DC-06 compaction and DC-27 unpair.
+- **Status update (2026-12-11):** FIXED by commit ad903d5 (sync robustness batch): per-record size limit (128 KiB) with field limits, per-origin storage allowance (288 MiB) and global ceiling (2.25 GiB), haywire quarantine. Tests: tests/batchb_limits_real.test.ts, tests/batchb_haywire_real.test.ts, tests/batchb_pure.test.ts.
 
 ## TD-070 — Concurrent edits to series, occurrence overrides and calendars are not detected as conflicts
 - **ID:** TD-070
 - **Title:** `detectAndRecordConflict` (src/persistence/database.ts) returns "apply" for every entity type except events, so two devices that edit the same series rule, the same occurrence override field or the same calendar field at the same time create no conflict record. Each device keeps whichever change it applied last, so devices can end with different values depending on the order the changes arrived in. Events do not have this problem. The same applies to reminders: two devices editing the same reminder at once keep the change that arrived last (a change that is causally older than one already stored is skipped, but concurrent edits are not detected). A reminder added while another device deletes the same event is a delete-versus-edit conflict on the event: the event stays on the device that added the reminder.
 - **Priority:** 6/10 — MEDIUM (data differs between devices without any warning; no loss of history, every change is stored and every device holds the same set of changes)
 - **Status:** OPEN. Known convergence defect: the calendar state of two devices holding the same changes should be identical. Scheduled for the conflict-engine work.
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-071 — The unpairing cutoff can differ between devices
 - **ID:** TD-071
@@ -870,6 +875,7 @@ Count per status:
 - **Title:** A device's advertised clock (`device_clock`) merges the clock entries cited by every change it receives or holds, not only the changes it has applied. A device that holds a change citing another device's sequence numbers therefore advertises numbers it cannot serve. A downstream device asks for them every session, gets an empty answer and counts a persistent gap. While full-state snapshots were on, that gap ended in needless full-state offers. With snapshots off (the default in this release) the effect is only needless requests: on a four-device chain, 16 range requests over 4 sessions, no offers, and nothing logged by the gap itself.
 - **Priority:** 3/10 — LOW (extra requests only; no data loss; no loop, each session asks at most twice per advertised range)
 - **Status:** OPEN. Reproduced on a four-device chain (8 offers in 4 sessions before snapshots were switched off, 0 after). Recorded, not fixed. Candidate fix: advertise only the applied frontier. See also TD-090 (the relay-hop behaviour was never tested).
+- **Status update (2026-12-11):** FIXED by commit ad903d5 (sync robustness batch): a device now advertises only sequence numbers it can serve (servable upto). Tests: tests/batchb_relay_real.test.ts.
 
 ## TD-073 — Reminder changes from other devices are stored but not written to the reminders table
 - **ID:** TD-073
@@ -900,6 +906,7 @@ Count per status:
 - **Title:** A change is identified only by its origin device and sequence number. When two different copies of the same (device, sequence number) exist (for example after a device was restored from an older backup and reused the number), whichever copy arrives first is stored, and the other is reported as a duplicate-content warning. If the real copy is held and the other copy arrives first, the other copy is stored and the existing warning describes the stored copy; the real copy raises no new warning, because warnings of this kind are de-duplicated. Detection only; nothing is repaired. See TD-079.
 - **Priority:** 4/10 — MEDIUM (needs a restored device reusing sequence numbers)
 - **Status:** PARTLY FIXED (amendment 2026-11-27, DC-27 §4.16): detection only; the restore cause is handled by the restore warning and Start fresh; the remaining cases are documented in TD-079 and still produce no duplicate-content warning (peers only pull numbers above what they hold, so the second copy is never offered). Earlier status: OPEN. To resolve together with TD-079.
+- **Status update (2026-12-11):** FIXED (reduced form) as of 2026-12-11: detection, the restore warning and Start fresh are committed (0902483). Restoring a device from a backup is unsupported in v1; the remaining cases are documented in TD-079.
 
 ## TD-078 — The revalidation allow-list matches invalid-record reasons by text prefix
 - **ID:** TD-078
@@ -960,6 +967,7 @@ Count per status:
 - **Title:** Resolving a delete-versus-edit conflict with "keep the edit" writes a change record (field path `*`, operation set) but does not recreate the deleted event row on this device, and the record's value shape is not the full-event shape the change applier accepts for an absent event, so other devices do not recreate it either. The only path that recreates an absent event today is an incoming full-event change (field path `event`); it also rebuilds that event's reminders. The restore-versus-delete behaviour (which side wins, how a restored event and its reminders come back) needs its own decision and design together with the conflict-engine work.
 - **Priority:** 5/10 — MEDIUM (a user who chooses to keep an edit over a delete does not get the event back)
 - **Status:** OPEN. Same area as TD-070.
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-086 — Reminder replay cost grows quadratically with the number of edits of one reminder
 - **ID:** TD-086
@@ -978,6 +986,7 @@ Count per status:
 - **Title:** A conflict resolved on one device stays open on the other devices; the chosen resolution value does arrive, but the resolved status does not. There is no message in the sync engine that carries conflict records, and `applyRemoteResolution` has no caller in `src/`. Contracts DC-08 §3.5 and DC-14 §6.3 specify a transport for this that is not built. OBSERVED: a three-device reproduction in which one device resolved and the other two still showed the conflict unresolved. Related: TD-094 (a conflict existing on one device but not another).
 - **Priority:** Not rated
 - **Status:** CONFLICT ENGINE
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-089 — Unpairing warning: show which devices have not confirmed an unpairing
 - **ID:** TD-089
@@ -988,44 +997,51 @@ Count per status:
 ## TD-090 — Relay of advertised-but-unservable changes was never tested
 - **ID:** TD-090
 - **Title:** A device can advertise changes it cannot serve (held back, or learned only from version counters). TD-072 records the observed symptom (needless requests); this item is the missing test evidence: that behaviour was never exercised across a relay hop, so the runtime effect is not established. With snapshots off, the full-copy fallback no longer triggers. No test has been written. Related: TD-072.
-- **Priority:** Not rated
+- **Priority:** 4/10 — MEDIUM (provisional rating 2026-11-27)
 - **Status:** OPEN
+- **Status update (2026-12-11):** FIXED by commit ad903d5 (sync robustness batch): relay of advertised-but-unservable changes is now covered by evidence tests in tests/batchb_relay_real.test.ts (together with the servable-upto fix). Priority 4/10 (provisional rating 2026-11-27).
 
 ## TD-091 — A device updated by a full copy has no per-change identity or conflict rows
 - **ID:** TD-091
 - **Title:** A device brought up to date by a full-state copy lacks the per-change identity records and conflict rows that incremental sync creates. Theoretical: no violation has been demonstrated. Only reachable when snapshots are on (off since 02563c5); must be reviewed before they are switched on. Related: TD-048, TD-052.
 - **Priority:** Not rated
 - **Status:** DORMANT WHILE SNAPSHOTS ARE OFF
+- **Status update (2026-12-11):** Unrated, dormant while snapshots are off.
 
 ## TD-092 — Choosing an edit as winner does not update the event
 - **ID:** TD-092
 - **Title:** On the conflict screen, picking one of the competing edits as the winner does not update the event itself. Belongs to the conflict-engine work.
 - **Priority:** Not rated
 - **Status:** CONFLICT ENGINE
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-093 — "Keep mine" can write an outdated value
 - **ID:** TD-093
 - **Title:** Choosing "keep mine" on a conflict can write a value that is no longer current, replacing newer data. Belongs to the conflict-engine work.
 - **Priority:** Not rated
 - **Status:** CONFLICT ENGINE
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-094 — A conflict can exist on one device but not on another
 - **ID:** TD-094
 - **Title:** Devices holding the same changes can disagree on whether a conflict exists at all. Related to TD-088 (status not shared) but not identical, and to TD-070 (concurrent edits to series, overrides and calendars are not detected).
 - **Priority:** Not rated
 - **Status:** CONFLICT ENGINE
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-095 — A conflict stays open after a later delete
 - **ID:** TD-095
 - **Title:** When an event is deleted after a conflict was recorded for it, the conflict stays open. INFERRED likely cause: `closeObsoleteOnTombstone` has no caller in `src/`.
 - **Priority:** Not rated
 - **Status:** CONFLICT ENGINE
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-096 — Restore versus delete leaves devices disagreeing on whether the event exists
 - **ID:** TD-096
 - **Title:** One device restores an event while another deletes it: after sync, devices can disagree on whether the event exists. TD-085 is the related single-device symptom (a resolution does not recreate the deleted event). Related: TD-085.
 - **Priority:** Not rated
 - **Status:** CONFLICT ENGINE
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-097 — A whole-event restore overwrites a concurrent description edit
 - **ID:** TD-097
@@ -1062,6 +1078,7 @@ Count per status:
 - **Title:** Devices that hold the same changes can record different conflicts for them: the conflict record takes its field from whichever change arrived last, so a delete-versus-edit conflict is filed under the whole event on one device and under a single field on another (`recordConflictRow`, `src/persistence/database.ts`). Reproduced by the delivery-order test (scenario S4, conflict check, marked as an expected failure). Related: TD-088, TD-094.
 - **Priority:** Not rated
 - **Status:** CONFLICT ENGINE
+- **Status update (2026-12-11):** FIXED by commit f281c2e (conflict records derived from stored history, resolution replays the chosen participant's own operation, restore bundle, closure by a later delete; tests tests/a1_conflicts_real.test.ts and others). Not covered: the full-state snapshot path (TD-131, dormant) and the accepted limitations TD-097/TD-098.
 
 ## TD-103 — The value shown under an open conflict differs between devices
 - **ID:** TD-103
@@ -1167,6 +1184,7 @@ Count per status:
 - **Title:** Since TD-064 a device announces, per origin, only the changes it can serve without a gap ("servable_upto"). A change from that origin that this device skipped or quarantined is not stored, so the announcement stops before it, and later changes from the same origin are not relayed through this device until the origin itself is reachable. Proposed direction (owner decision pending): whether a change was applied locally (skip, quarantine) does not decide whether it is relayed; the device relays the stored original record and every receiver validates it itself. That changes the rule "relay only applied changes". Observed on 2026-11-22: no affected changes in the two Linux databases (no gaps, 0 stalled changes); the Windows database is not yet checked.
 - **Priority:** 5/10 — MEDIUM (relay is a design requirement; affects only origins with a skipped or quarantined change)
 - **Status:** NEEDS DECISION
+- **Status update (2026-12-11):** FIXED by commit ad903d5 (sync robustness batch): decided 2026-11-27 (relay the stored original, advertise only what can be served). Tests: tests/batchb_relay_real.test.ts.
 
 ## TD-119 — A change missing for a reason other than a held prerequisite is reported with the "waiting on a change" wording
 - **ID:** TD-119
@@ -1266,12 +1284,14 @@ Count per status:
 - **Title:** Without per-record signatures a paired device can send changes that name invented devices (in the change's author or in its version information). Receivers keep them within the storage ceilings, but the list of device names each device carries into its own changes grows without limit; at about 1,100 names a device can no longer save changes (the plain sentence "Tide cannot save changes right now ... unusual size ... Your calendar stays readable." appears and the start-up log warns above 500 names), and other devices refuse its changes as too big. A forged stream in an honest device's name can make a receiver stop accepting that device (runaway quarantine) or raise the restore warning for it. Added by batch B (owner decision 2026-11-29: v0.2 does not defend against forged device names). Fix: signed change records and an author list (deferred; related TD-067, TD-072). The numbers named here (128 KiB record limit, about 1,100 names) are provisional, confirmed after measurement (design B test 25).
 - **Priority:** 5/10 (needs a paired, trusted device; disruption of sync and of saving, no data exposure, no loss of stored data)
 - **Status:** OPEN (documented limitation). Contract text: DC-08 Appendix F.7, DC-16 2.6. The entry is added with the batch B contract amendments; the register rows of TD-068, TD-069, TD-072, TD-090 and TD-118 are changed only after the batch B build is verified.
+- **Status update (2026-12-11):** ACCEPTED LIMITATION, decided 2026-11-29: forged-name defence is not built for v0.2; documented in DC-08 Appendix F.7. Signed change records are deferred.
 
 ## TD-135 — Applying many records at full speed raises the backend's memory use well above a slower apply of the same records
 - **ID:** TD-135
 - **Title:** While a peer sends valid records as fast as the receiver accepts them, the receiving backend's memory use rises with the number of records applied, not with the bytes queued. The queue is bounded: the bytes the socket accepted before the sender stalled on back-pressure were about 5 MiB (limit 32 MiB), and at the same applied volume a flood and a slower sender of the same records differ by only about 8 MiB (measured in batch B, trace of 3 runs). At full apply speed over 60 s (about 160,000 records) the process grows by roughly 120 to 220 MiB; this is heap of the apply path (the V8 heap accounts for about 95 of 147 MiB, the rest is native memory outside it), and it is returned to the allocator only partly after the run (a high-water mark, not a leak; per-session peaks of an oversized record stay flat). Part of the cause is PROVEN and fixed in batch B: the reminder check (every 30 s in the product, every 300 ms in the tests) expanded every appointment of the calendar instead of only those with a reminder (allocation profile: 1.5 GiB of 1.6 GiB sampled in 10 s), the size check of each received record built its JSON text (now measured without building it), and several statements were compiled again for every record (now cached per connection, src/persistence/prepared.ts). The cause of the remaining growth is a HYPOTHESIS (V8 heap sizing under a high allocation rate, and the per-record history caches in src/persistence/conflict_state.ts).
 - **Priority:** 4/10 — MEDIUM (a first sync of a very large calendar on a small device)
 - **Status:** OPEN. Direction: sample the allocation profile of a running receiver during a flood (HeapProfiler sampling, as in batch B) and remove the next-largest per-record allocation.
+- **Status update (2026-12-11):** ACCEPTED LIMITATION, decided 2026-12-11: a brief backend memory peak (about 120-220 MiB) during a very large catch-up at full speed. It is a one-time high point, not a leak; likely working memory for processing the backlog (cause not proven).
 
 ## TD-136 — The test harness gives up on a backend request after 10 s, which parallel test load can exceed
 - **ID:** TD-136
@@ -1339,3 +1359,10 @@ Count per status:
 - **Title:** The schema 16 upgrade keeps a device removed only when a revocation record in the old database was signed by this device's own id. If the key file is lost while the database is kept, Tide creates a new identity before the upgrade; no record then counts as self-signed, so devices the user had removed come back as trusted, and the old records are dropped. HYPOTHESIS (review r1, INFERRED from the code, not reproduced). A call with no id at all is refused (the upgrade rolls back, the database stays at schema 15); the new-id case cannot be told apart from a first start.
 - **Priority:** 2/10 - LOW (needs a lost key file and an old database from before schema 16)
 - **Status:** OPEN. Low debt. If it is ever reached: the user removes the device again.
+
+## TD-147 — After a mistaken unpair the device must start fresh before it can be paired again
+- **ID:** TD-147
+- **Title:** After a device was unpaired by mistake, the other device must start fresh before the two can be paired again. Pairing the same device again without starting fresh is not supported.
+- **Priority:** 3/10 — LOW (needs a mistaken unpair; the way out exists and is explained in the unpair panel text)
+- **Status:** OPEN. Low debt. Decided 2026-12-11 to keep the current behaviour for v0.2. Re-pairing the same device without starting fresh is a later improvement.
+
