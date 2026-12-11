@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.1.1",
-    commit: "adaa1ea8c8f7e23ba3c05e42b58daed6df7d9234",
+    commit: "a3e80e25796554e03e90666cbb82e1945e4da419",
     dirty: !0,
-    label: "adaa1ea8c8f7-dirty"
+    label: "a3e80e257965-dirty"
   };
 }
 
@@ -1716,6 +1716,11 @@ function reconcileEvent(cx, id, viaSeries = !1) {
     states.set(f, st), refreshRecord(db, st);
   }
   if (cx.mutate === void 0) return;
+  if (sep !== null) {
+    let wanted = new Set(fields.filter((f) => f.startsWith("reminders.")).map((f) => f.slice(10)));
+    for (let r of db.prepare("SELECT member_id FROM reminders WHERE entity_id = ? AND member_id LIKE 'rem-sep-%'").all(id))
+      wanted.has(r.member_id) || db.prepare("DELETE FROM reminders WHERE member_id = ?").run(r.member_id);
+  }
   if (sep === null && id.startsWith("evt-sep-")) {
     if (rowExists(db, "events", "event_id", id)) {
       dropSeparateRows(db, id);

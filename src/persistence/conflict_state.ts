@@ -617,6 +617,14 @@ export function reconcileEvent(cx: Ctx, id: string, viaSeries = false): void {
     refreshRecord(db, st);
   }
   if (cx.mutate === undefined) return;
+  if (sep !== null) {
+    // TD-139: copied reminder rows that the anchor in force no longer names (the anchor moved to a change that lacks the
+    // reminder) are not in the field list, so nothing above reaches them: remove them. Local consequence, no change record.
+    const wanted = new Set(fields.filter((f) => f.startsWith("reminders.")).map((f) => f.slice("reminders.".length)));
+    for (const r of db.prepare("SELECT member_id FROM reminders WHERE entity_id = ? AND member_id LIKE 'rem-sep-%'").all(id) as Array<{ member_id: string }>) {
+      if (!wanted.has(r.member_id)) db.prepare("DELETE FROM reminders WHERE member_id = ?").run(r.member_id);
+    }
+  }
   if (sep === null && id.startsWith("evt-sep-")) {
     // a separate appointment's row exists only while its date is listed (2.4e); its own changes stay and apply again then
     if (rowExists(db, "events", "event_id", id)) {
