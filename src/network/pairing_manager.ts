@@ -216,7 +216,7 @@ export function recordPeerEndpoint(
   db.prepare(
     `UPDATE peers
      SET last_endpoint_host = ?, last_endpoint_port = ?, last_endpoint_seen = ?
-     WHERE device_id = ?`,
+     WHERE device_id = ? AND status = 'trusted'`,
   ).run(host, port, seenMs, deviceId);
 }
 

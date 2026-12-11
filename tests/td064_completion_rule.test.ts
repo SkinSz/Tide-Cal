@@ -250,6 +250,9 @@ describe("T5: a server that announced a number it cannot serve", () => {
 describe("T5b: the peer goes silent after HELLO until the idle bound fires", () => {
   test("INCOMPLETE (interrupted), resolved and never complete; the next sync completes the rest", { timeout: 120_000 }, async () => {
     const { a, b, route } = await convergedViaRoute(mk, relays, "c5b");
+    // A's own push of its new events would reach B during the 15 s idle wait (10 s default debounce): the user's
+    // longest setting keeps A quiet so this test holds the ONLY session. Assertions unchanged.
+    await a.rpc("update_settings", { sync_debounce_seconds: 120 });
     await addEvents(a, 20, "S");
     // The relay lets A's HELLO through and then holds everything B sends (its request included):
     // B has both HELLOs, asks, and hears nothing. The idle bound (15 s, unchanged) fires in B.

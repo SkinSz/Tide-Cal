@@ -3,7 +3,7 @@
 // real create_event op, syncs through the real sync_now op, unpairs through the real unpair_device op.
 // Replaces tests/probes/unpair_scope_real.test.ts (which RECORDED the old mesh-wide behaviour).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import { buildSidecar, removeBuild, pairDevices, announce, type RealSidecar } from "./real_sidecar.ts";
+import { buildSidecar, removeBuild, pairDevices, seed, type RealSidecar } from "./real_sidecar.ts";
 import { mk, readyAllNamed, tryDial, tryBoth, sleep, dropFolders, stopKeep, startAgain } from "./helpers/a2_real.ts";
 import { q, openDb } from "./helpers/stepb_real.ts";
 import { loadRecs } from "./helpers/batchb_real.ts";
@@ -115,6 +115,9 @@ describe("R2: L accepts W's changes relayed via M, at any seq", () => {
     try {
       db.prepare("INSERT INTO pending_changes (device_id, local_seq, record_payload, received_at_hlc) VALUES (?,?,?,?)")
         .run(W.deviceId, top.local_seq, JSON.stringify(top), top.hlc_timestamp);
+      // start-up is an automatic session and would drain the held change at once: L restarts knowing no
+      // peer address, so the later Sync now calls are its first sessions.
+      db.prepare("UPDATE peers SET last_endpoint_host = NULL, last_endpoint_port = NULL, last_endpoint_seen = NULL").run();
     } finally { db.close(); }
     await startAgain(L);
     expect(q(L, "SELECT 1 FROM pending_changes WHERE device_id = ?", W.deviceId), "setup: the held change is there").toHaveLength(1);
@@ -136,7 +139,7 @@ describe("R3: unpair while a session with W is running (relay-throttled real ses
     for (let i = 0; i < 1500; i++) await mkEv(W, `bulk-${i}`);
     const relay = await meteredRelay(() => W.port, { bytesPerSecFromTarget: 60_000 });
     closers.push(() => relay.close());
-    await announce(L, W, relay.port);
+    await seed(L, W, relay.port); // address only: the click below is the ONLY session on the throttled relay
     let early: unknown;
     const running = L.rpc("sync_now", { device_id: W.deviceId }, 300_000).then((r) => ({ r }), (e: Error) => ({ e }));
     void running.then((x) => { early = x; });

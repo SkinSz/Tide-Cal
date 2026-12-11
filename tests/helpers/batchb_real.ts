@@ -133,8 +133,8 @@ export async function lastSyncOf(d: RealSidecar, peerId: string): Promise<any> {
 /** One dial; a failure is returned, never thrown. */
 export async function dial(dialer: RealSidecar, peer: RealSidecar, port: number = peer.port): Promise<{ ok: boolean; error?: string; result?: any }> {
   try {
-    const { announce } = await import("../real_sidecar.ts");
-    await announce(dialer, peer, port);
+    const { seed } = await import("../real_sidecar.ts");
+    await seed(dialer, peer, port);
     return { ok: true, result: await dialer.rpc("sync_now", { device_id: peer.deviceId }, 120_000) };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };

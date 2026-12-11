@@ -9659,7 +9659,7 @@ function recordPeerEndpoint(db, deviceId, host, port, seenMs) {
   db.prepare(
     `UPDATE peers
      SET last_endpoint_host = ?, last_endpoint_port = ?, last_endpoint_seen = ?
-     WHERE device_id = ?`
+     WHERE device_id = ? AND status = 'trusted'`
   ).run(host, port, seenMs, deviceId);
 }
 function ownNameForPayload(name) {
@@ -10033,6 +10033,17 @@ var SchedulerRuntime = class {
   debounceTimer = null;
   sweepTimer = null;
   running = !1;
+  /** One in-flight session per peer: the lock shared by automatic attempts and manual Sync now. */
+  inflight = /* @__PURE__ */ new Map();
+  /**
+   * Peers due an automatic attempt that could not start yet (session in flight, backoff, concurrency cap).
+   * Insertion order = first-in-first-out (DC-13 section 4.2). Drained when a session ends, a backoff passes,
+   * or a manual session ends.
+   */
+  pending = /* @__PURE__ */ new Set();
+  pendingTimer = null;
+  /** True between stop() and the next start(): no trigger may act then. */
+  stopped = !1;
   constructor(deps) {
     this.deps = deps, this.scheduler = deps.scheduler, this.log = deps.log ?? defaultLog;
   }
@@ -10041,14 +10052,16 @@ var SchedulerRuntime = class {
   // ------------------------------------------------------------------
   start() {
     if (this.running) return;
-    this.running = !0;
+    this.running = !0, this.stopped = !1;
     let sweepMinutes = this.scheduler.getSettings().sweepMinutes ?? 10;
     this.sweepTimer = setInterval(() => {
       this.consume(this.scheduler.onSweepTick(), { manual: !1 });
-    }, sweepMinutes * 6e4), this.log(`runtime started (sweep every ${sweepMinutes}min; sweep is UNWIRED/no-op)`);
+    }, sweepMinutes * 6e4);
+    let pending = this.scheduler.getDebounceFireAtMs();
+    pending !== null && this.armDebounce(pending), this.pending.size > 0 && this.pump(), this.log(`runtime started (sweep every ${sweepMinutes}min; sweep is UNWIRED/no-op)`);
   }
   stop() {
-    this.running = !1, this.debounceTimer !== null && clearTimeout(this.debounceTimer), this.debounceTimer = null, this.sweepTimer !== null && clearInterval(this.sweepTimer), this.sweepTimer = null;
+    this.running = !1, this.stopped = !0, this.debounceTimer !== null && clearTimeout(this.debounceTimer), this.debounceTimer = null, this.sweepTimer !== null && clearInterval(this.sweepTimer), this.sweepTimer = null, this.pendingTimer !== null && clearTimeout(this.pendingTimer), this.pendingTimer = null;
   }
   get isRunning() {
     return this.running;
@@ -10058,13 +10071,15 @@ var SchedulerRuntime = class {
   // ------------------------------------------------------------------
   /** Local change applied: (re)arm the debounce timer (every change restarts). */
   onLocalChange() {
-    let decision = this.scheduler.onLocalChange();
+    this.stopped || this.armDebounce(this.scheduler.onLocalChange().fireAtMs);
+  }
+  armDebounce(fireAtMs) {
     this.debounceTimer !== null && clearTimeout(this.debounceTimer);
-    let delay = Math.max(0, decision.fireAtMs - this.deps.now());
+    let delay = Math.max(0, fireAtMs - this.deps.now());
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       let availablePeers = this.deps.listPeers().filter((p) => p.candidates.length > 0).map((p) => p.deviceId);
-      this.consume(this.scheduler.onDebounceFired(availablePeers), { manual: !1 });
+      this.stopped || this.scheduler.onDebounceFired(availablePeers).action === "noop" || this.enqueue(availablePeers);
     }, delay);
   }
   /**
@@ -10074,25 +10089,78 @@ var SchedulerRuntime = class {
   manualSyncNow() {
     this.consume({ action: "immediate-sync" }, { manual: !0 });
   }
+  /**
+   * Manual Sync now: run `fn` (the click's OWN session) once no other session to this peer is in flight.
+   * An automatic attempt that finds a session running is DEFERRED (queued, started when it ends); a manual one waits.
+   */
+  async runExclusive(deviceId, fn) {
+    for (let p = this.inflight.get(deviceId); p !== void 0; p = this.inflight.get(deviceId))
+      await p.catch(() => {
+      });
+    let run = fn();
+    this.inflight.set(deviceId, run);
+    try {
+      let result = await run;
+      return this.scheduler.recordSuccess(deviceId), result;
+    } finally {
+      this.inflight.delete(deviceId), this.pump();
+    }
+  }
+  enqueue(ids) {
+    for (let id of ids) this.pending.add(id);
+    this.pump();
+  }
+  /** Start the queued peers in FIFO order; whatever cannot start yet stays queued. */
+  pump() {
+    if (this.stopped || (this.pendingTimer !== null && clearTimeout(this.pendingTimer), this.pendingTimer = null, this.pending.size === 0)) return;
+    let peers = this.deps.listPeers(), wakeAt = null;
+    for (let id of [...this.pending]) {
+      let peer = peers.find((p) => p.deviceId === id);
+      if (peer === void 0) {
+        this.pending.delete(id);
+        continue;
+      }
+      if (peer.candidates.length > 0) {
+        if (this.inflight.has(id)) continue;
+        if (this.scheduler.isBackoffActive(id)) {
+          let at = this.scheduler.nextAttemptAllowedAt(id);
+          (wakeAt === null || at < wakeAt) && (wakeAt = at);
+          continue;
+        }
+        if (!this.scheduler.canStartSession()) break;
+      }
+      this.pending.delete(id), this.attempt(peer, !1);
+    }
+    wakeAt !== null && (this.pendingTimer = setTimeout(() => this.pump(), Math.max(0, wakeAt - this.deps.now())));
+  }
+  /** DC-13 §3.1 startup: immediate sync with every trusted peer (not debounced). */
+  onStartup() {
+    this.consume(this.scheduler.onStartup(), { manual: !1 });
+  }
+  /** DC-21 peer discovery: a trusted peer appeared; sync that peer only (per-peer lock/backoff/cap coalesce). */
+  onPeerDiscovered(deviceId) {
+    this.stopped || this.inflight.has(deviceId) || this.enqueue([deviceId]);
+  }
   /** Exposed for tests/embedders that drive decisions directly. */
   consume(decision, opts) {
-    switch (decision.action) {
-      case "noop":
-        return;
-      case "sweep":
-        this.log("sweep action received: UNWIRED (compaction feature pending) \u2014 no-op");
-        return;
-      case "immediate-sync":
-        for (let peer of this.deps.listPeers())
-          this.attempt(peer, opts.manual);
-        return;
-      case "push": {
-        let wanted = new Set(decision.peers);
-        for (let peer of this.deps.listPeers())
-          wanted.has(peer.deviceId) && this.attempt(peer, opts.manual);
-        return;
+    if (!this.stopped)
+      switch (decision.action) {
+        case "noop":
+          return;
+        case "sweep":
+          this.log("sweep action received: UNWIRED (compaction feature pending) \u2014 no-op");
+          return;
+        case "immediate-sync":
+          if (!opts.manual) return this.enqueue(this.deps.listPeers().map((p) => p.deviceId));
+          for (let peer of this.deps.listPeers()) this.attempt(peer, !0);
+          return;
+        case "push": {
+          let wanted = new Set(decision.peers);
+          if (!opts.manual) return this.enqueue(this.deps.listPeers().map((p) => p.deviceId).filter((id) => wanted.has(id)));
+          for (let peer of this.deps.listPeers()) wanted.has(peer.deviceId) && this.attempt(peer, !0);
+          return;
+        }
       }
-    }
   }
   // ------------------------------------------------------------------
   // Session lifecycle (§4.1 one session per peer, §4.2 concurrency cap)
@@ -10100,6 +10168,10 @@ var SchedulerRuntime = class {
   async attempt(peer, manual) {
     if (peer.candidates.length === 0) {
       this.log(`peer ${peer.deviceId}: no endpoint known \u2014 skipped`), this.deps.onPeerUnreachable?.();
+      return;
+    }
+    if (this.inflight.has(peer.deviceId)) {
+      this.log(`peer ${peer.deviceId}: session not started (another session to this peer is running)`);
       return;
     }
     if (!this.scheduler.tryBeginSession(peer.deviceId, {
@@ -10111,7 +10183,8 @@ var SchedulerRuntime = class {
       return;
     }
     this.deps.onSessionStart?.(peer.deviceId);
-    let success = !1;
+    let success = !1, done;
+    this.inflight.set(peer.deviceId, new Promise((r) => done = r));
     try {
       success = await this.deps.openSession({
         deviceId: peer.deviceId,
@@ -10122,11 +10195,11 @@ var SchedulerRuntime = class {
         `peer ${peer.deviceId}: session failed: ${err2 instanceof Error ? err2.message : String(err2)}`
       ), success = !1;
     } finally {
-      this.scheduler.endSession(peer.deviceId, success), this.deps.onSessionEnd?.(peer.deviceId, success), success || this.deps.onPeerUnreachable?.();
+      this.inflight.delete(peer.deviceId), done(), this.scheduler.endSession(peer.deviceId, success), this.deps.onSessionEnd?.(peer.deviceId, success), success || this.deps.onPeerUnreachable?.();
     }
     this.log(
       `peer ${peer.deviceId}: session ${success ? "succeeded" : "failed"}` + (success ? "" : " \u2014 exponential backoff armed (DC-13 \xA76.1)")
-    );
+    ), this.pump();
   }
 };
 function startSchedulerRuntime(deps) {
@@ -10136,6 +10209,9 @@ function startSchedulerRuntime(deps) {
     runtime,
     manualSyncNow: () => runtime.manualSyncNow(),
     onLocalChange: () => runtime.onLocalChange(),
+    onStartup: () => runtime.onStartup(),
+    runExclusive: (id, fn) => runtime.runExclusive(id, fn),
+    onPeerDiscovered: (id) => runtime.onPeerDiscovered(id),
     stop: () => runtime.stop(),
     // DC-20 §7.1: live-apply — stop (clears timers), update the Scheduler's
     // clamped settings, restart (rebuilds the sweep interval timer; the
@@ -11444,6 +11520,10 @@ var SyncManager = class {
   /** Keep `entry` as the last outcome of `peerId`: in memory and in the local-only row (DC-07 C.3). */
   storeLastSync(peerId, entry) {
     let pull = entry.pull, peer = entry.peer;
+    try {
+      if (this.core.db.prepare("SELECT status FROM peers WHERE device_id = ?").get(peerId)?.status === "revoked") return;
+    } catch {
+    }
     this.lastSync.set(peerId, entry);
     try {
       this.core.db.prepare(
@@ -11776,6 +11856,18 @@ function validateEventInput(raw, op) {
 function requireEventId(raw, op) {
   return (typeof raw != "string" || raw.trim().length === 0) && fail(`${op}: args.id must be a non-empty string`), raw;
 }
+var LOCAL_WRITE_OPS = /* @__PURE__ */ new Set([
+  "create_event",
+  "update_event",
+  "delete_event",
+  "set_reminder",
+  "clear_reminder",
+  "update_series_rule",
+  "make_series",
+  "update_occurrence",
+  "resolve_conflict",
+  "import_ics"
+]);
 function makeDispatcher(core, sync) {
   return (op, args) => {
     switch (op) {
@@ -12102,11 +12194,8 @@ function makeSyncDispatcher(sync, core, endpoints) {
           throw new Error("device_id required");
         let deviceId = args.device_id, peer = listTrustedPeers(core.db).find((p) => p.device_id === deviceId);
         if (peer === void 0) throw new Error("device is not a trusted paired peer");
-        return dialCandidates(
-          sync,
-          deviceId,
-          candidatesForPeer(endpoints.endpointCache, peer)
-        ).then(
+        let dialOnce = () => dialCandidates(sync, deviceId, candidatesForPeer(endpoints.endpointCache, peer));
+        return (endpoints.exclusive ? endpoints.exclusive(deviceId, dialOnce) : dialOnce()).then(
           (r) => ({
             device_id: deviceId,
             endpoint: r.endpoint,
@@ -12374,23 +12463,25 @@ function main() {
   };
   let attentionTimer = setInterval(() => attention.check(), 6e4);
   attentionTimer.unref();
-  let dispatch = makeDispatcher(core), endpointCache = new EndpointCache(), syncDispatch = makeSyncDispatcher(sync, core, { endpointCache }), schedulerHandle = null, combined = (op, args) => op === "update_settings" ? (() => {
+  let dispatch = makeDispatcher(core), endpointCache = new EndpointCache(), schedulerHandle = null, syncDispatch = makeSyncDispatcher(sync, core, {
+    endpointCache,
+    exclusive: (id, fn) => schedulerHandle ? schedulerHandle.runExclusive(id, fn) : fn()
+  }), afterLocalWrite = (op, result) => {
+    if (!LOCAL_WRITE_OPS.has(op)) return result;
+    let arm = () => schedulerHandle?.onLocalChange();
+    return result instanceof Promise ? result.then((r) => (arm(), r)) : (arm(), result);
+  }, combined = (op, args) => op === "update_settings" ? (() => {
     if (schedulerHandle === null)
       throw new Error("scheduler runtime not started");
-    let partial = {};
-    for (let key2 of [
-      "sync_debounce_seconds",
-      "sweep_interval_minutes",
-      "max_concurrent_sessions"
-    ]) {
-      let v = args[key2];
-      typeof v == "number" && Number.isFinite(v) && (partial[key2] = v);
-    }
-    schedulerHandle.updateSchedulerSettings(partial);
+    let partial = {}, num = (k) => {
+      let v = args[k];
+      return typeof v == "number" && Number.isFinite(v) ? v : void 0;
+    };
+    partial.debounceSeconds = num("sync_debounce_seconds"), partial.sweepMinutes = num("sweep_interval_minutes"), partial.maxConcurrentSessions = num("max_concurrent_sessions"), schedulerHandle.updateSchedulerSettings(partial);
     let na = args.notify_attention;
     return typeof na == "boolean" && (notifyAttention = na), { applied: !0, next_start_only: "max_incremental_backlog" };
   })() : op.startsWith("sync_") || op === "device_info" || op === "build_info" || op === "pairing_offer" || op === "pairing_accept" || op === "cancel_pairing_offer" || op === "pairing_offer_status" || op === "list_quarantine" || op === "quarantine_stats" || op === "retry_quarantine" || op === "delete_quarantine" || op === "dismiss_quarantine_warning" || op === "peer_state" || op === "list_paired_devices" || op === "reset_peer_state" || op === "unblock_peer" || op === "unpair_device" || op === "list_removed_devices" || op === "start_fresh" || op === "list_same_device_questions" || op === "answer_same_device_question" || // DC-28: own name (shell-only) + local nickname
-  op === "set_device_name" || op === "set_peer_nickname" ? syncDispatch(op, args) : dispatch(op, args), pairedDeviceIds = () => listTrustedPeers(core.db).map((p) => p.device_id), expectedPrefixes = () => {
+  op === "set_device_name" || op === "set_peer_nickname" ? syncDispatch(op, args) : afterLocalWrite(op, dispatch(op, args)), pairedDeviceIds = () => listTrustedPeers(core.db).map((p) => p.device_id), expectedPrefixes = () => {
     let map = /* @__PURE__ */ new Map();
     for (let deviceId of pairedDeviceIds())
       map.set(instancePrefix(deviceId), deviceId);
@@ -12412,7 +12503,12 @@ function main() {
       if (e.kind !== "added" && e.kind !== "removed" || typeof e.instance_name != "string" || !Array.isArray(e.hosts) || !e.hosts.every((h2) => typeof h2 == "string") || typeof e.port != "number")
         return console.error("[tide] mdns_event: malformed event ignored"), { applied: !1 };
       let deviceId = matchInstanceToPeer(e.instance_name, pairedDeviceIds());
-      return deviceId === void 0 ? { applied: !1 } : (endpointCache.applyEvent(e, deviceId), { applied: !0 });
+      if (deviceId === void 0)
+        return { applied: !1 };
+      let before = endpointCache.getForDevice(deviceId);
+      endpointCache.applyEvent(e, deviceId);
+      let now = endpointCache.getForDevice(deviceId);
+      return e.kind === "added" && now !== void 0 && (before === void 0 || before.port !== now.port || [...before.hosts].sort().join(",") !== [...now.hosts].sort().join(",")) && schedulerHandle?.onPeerDiscovered(deviceId), { applied: !0 };
     }
     if (op === "mdns_snapshot") {
       let entries = args.entries;
@@ -12462,7 +12558,7 @@ function main() {
     }),
     log: (m) => console.error(`[tide] ${m}`)
   });
-  schedulerHandle = schedulerRuntime, sync.quiesce = () => {
+  schedulerHandle = schedulerRuntime, schedulerRuntime.onStartup(), sync.quiesce = () => {
     clearInterval(reminderTimer), clearInterval(attentionTimer), schedulerRuntime.stop();
   }, sync.requestExit = (code) => {
     pendingExit = code;

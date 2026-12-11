@@ -282,12 +282,32 @@ export async function announce(dialer: RealSidecar, peer: RealSidecar, port: num
   });
 }
 
-/** announce + sync_now {device_id}; resolves with the sidecar's sync_now result. */
+/**
+ * Give the dialer the peer's address WITHOUT the discovery trigger. It models "the address is known from the last
+ * session / an earlier answer, and no discovery event arrives now". It is sent as the mdns_snapshot op, which the
+ * sidecar accepts, but NOTE: the production Rust shell never sends mdns_snapshot (it only pushes mdns_event);
+ * seed() is a test device, not a production message. Used by the manual-sync helpers, so a test's own Sync now is the
+ * only session it starts. (announce() is the live "peer appeared" event and starts an automatic session, DC-13 3.1.)
+ */
+export async function seed(dialer: RealSidecar, peer: RealSidecar, port: number = peer.port): Promise<void> {
+  await dialer.rpc("mdns_snapshot", {
+    entries: [{
+      instance_name: `${instancePrefix(peer.deviceId)}-abcd`,
+      hosts: ["127.0.0.1"],
+      port,
+      interface: "",
+      observed_at: Date.now(),
+      ttl_ms: 120_000,
+    }],
+  });
+}
+
+/** seed + sync_now {device_id}; resolves with the sidecar's sync_now result. */
 export async function syncWith<T = any>(
   dialer: RealSidecar,
   peer: RealSidecar,
   opts: { port?: number; timeoutMs?: number } = {},
 ): Promise<T> {
-  await announce(dialer, peer, opts.port ?? peer.port);
+  await seed(dialer, peer, opts.port ?? peer.port);
   return dialer.rpc<T>("sync_now", { device_id: peer.deviceId }, opts.timeoutMs ?? 60_000);
 }

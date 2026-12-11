@@ -459,10 +459,11 @@ describe("TD-058 visibility: a one-sided entry is shown in the device line", () 
     await halt(b);
     const p = await crashPeerAs(b, true); // keeps refusing every connection
     try {
-      await a.rpc("mdns_event", {
-        kind: "added", instance_name: `${instancePrefix(b.deviceId)}-abcd`,
+      // the one-shot cache seed (no discovery trigger): this test counts the attempts of its own Sync now
+      await a.rpc("mdns_snapshot", { entries: [{
+        instance_name: `${instancePrefix(b.deviceId)}-abcd`,
         hosts: ["127.0.0.1", "127.0.0.2"], port: b.port, interface: "", observed_at: Date.now(), ttl_ms: 120_000,
-      });
+      }] });
       await expect(a.rpc("sync_now", { device_id: b.deviceId }, 30_000)).rejects.toThrow();
       const one = await lineFor(a, b.deviceId);
       expect(one.refusedUs).toBe(true);

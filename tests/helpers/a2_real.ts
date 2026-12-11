@@ -11,7 +11,7 @@ import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, wri
 import { createServer, connect, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RealSidecar, announce } from "../real_sidecar.ts";
+import { RealSidecar, seed } from "../real_sidecar.ts";
 import { mkDevice, openDb, q, sleep, startAgain, stopKeep, waitFor } from "./stepb_real.ts";
 
 export { openDb, q, sleep, startAgain, stopKeep, waitFor };
@@ -77,7 +77,7 @@ export async function status(d: RealSidecar): Promise<{ restore_warning: any; id
 /** One dial in the direction dialer -> peer; a refusal or failure is returned, never thrown. */
 export async function tryDial(dialer: RealSidecar, peer: RealSidecar): Promise<{ ok: boolean; error?: string; result?: any }> {
   try {
-    await announce(dialer, peer);
+    await seed(dialer, peer);
     const result = await dialer.rpc("sync_now", { device_id: peer.deviceId }, 60_000);
     return { ok: true, result };
   } catch (e) {
@@ -106,6 +106,11 @@ export async function restoreFolder(d: RealSidecar, bak: string): Promise<void> 
   await stopKeep(d);
   for (const n of readdirSync(d.dir)) rmSync(join(d.dir, n), { recursive: true, force: true });
   cpSync(bak, d.dir, { recursive: true });
+  // The restored copy is "a device that has just come back": it knows no peer address yet, so its start-up
+  // pass (DC-13 section 3.1, automatic) dials nobody and the test's first Sync now is the first session.
+  const db = openDb(d, false);
+  db.prepare("UPDATE peers SET last_endpoint_host = NULL, last_endpoint_port = NULL, last_endpoint_seen = NULL").run();
+  db.close();
   await startAgain(d);
 }
 /** Replace only the database (and its WAL) with an earlier copy; key and the rest stay. */

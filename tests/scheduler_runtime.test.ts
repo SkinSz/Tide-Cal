@@ -224,3 +224,41 @@ describe("SchedulerRuntime: DC-11 A.2 unreachable-peer hook", () => {
     expect(kicks).toBe(2); // peer-a's session failed
   });
 });
+
+describe("SchedulerRuntime: guards for automatic triggers (DC-13 §3.1, batch E)", () => {
+  it("after stop(), a local change arms nothing and dials nobody", async () => {
+    const h = makeHarness();
+    h.runtime.start();
+    h.runtime.stop();
+    h.runtime.onLocalChange();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.opened).toHaveLength(0);
+  });
+
+  it("after stop(), an automatic decision (push / immediate-sync) opens no session", async () => {
+    const h = makeHarness();
+    h.runtime.start();
+    h.runtime.stop();
+    h.runtime.consume({ action: "push", peers: ["peer-a"] }, { manual: false });
+    h.runtime.consume({ action: "immediate-sync" }, { manual: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.opened).toHaveLength(0);
+  });
+
+  it("a pending debounce survives a settings save: the push still fires once", async () => {
+    const opened: string[] = [];
+    const handle = startSchedulerRuntime({
+      now: () => Date.now(),
+      listPeers: () => [{ deviceId: "p", candidates: [{ host: "h", port: 1 }] }],
+      openSession: async ({ deviceId }) => (opened.push(deviceId), true),
+      log: () => {},
+      settings: { debounceSeconds: 10 },
+    });
+    handle.onLocalChange(); // dirty, 10 s window
+    await vi.advanceTimersByTimeAsync(3_000);
+    handle.updateSchedulerSettings({ sweepMinutes: 20 }); // stop() + start() inside
+    await vi.advanceTimersByTimeAsync(10_001); // covers both the old and a re-based deadline
+    expect(opened, "the change was not stranded by the save").toEqual(["p"]);
+    handle.stop();
+  });
+});

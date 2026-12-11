@@ -172,7 +172,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-136 | The test harness gives up on a backend request after 10 s, which parallel test load can exceed | OPEN | TD-125 |
 | TD-137 | Start-up rebuild of conflict state and appointment rows scales with the number of stored appointments | OPEN | TD-132 |
 | TD-138 | A full-state copy writes appointment rows without the limit check, so an over-limit row is not repaired by the shortening rule | OPEN | TD-131 |
-| TD-139 | A reminder on a separate appointment can end up on two devices and be missing on the other two; the start-up back-fill does not repair it | OPEN | TD-070 |
+| TD-139 | A reminder on a separate appointment can end up on two devices and be missing on the other two; the start-up back-fill does not repair it | FIXED | TD-070 |
 | TD-140 | A repeating appointment with a long note, deleted before it was repaired, leaves single dates that another device changed as separate appointments on the old devices only | OPEN | TD-139 |
 | TD-141 | Draining a long buffer of out-of-order changes grows faster than linear | OPEN | |
 | TD-142 | An old series id plus a refused, over-long repeat rule can give two series for good | OPEN | TD-070 |
@@ -181,12 +181,13 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-145 | No view of which devices still trust a removed device; the user unpairs on each device by hand | OPEN | TD-089 |
 | TD-146 | Lost key file with a kept database: the schema 16 upgrade could re-trust devices the user removed | OPEN | TD-145 |
 | TD-147 | After a mistaken unpair the device must start fresh before it can be paired again | OPEN | TD-089, TD-145 |
+| TD-148 | Automatic sync: small known limits (queued second session, inbound sessions outside the per-peer lock, debounce minimum) | OPEN | - |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 78 |
+| FIXED | 79 |
 | FIXED (reduced form) | 2 |
 | OPEN | 38 |
 | CONFLICT ENGINE | 1 |
@@ -195,7 +196,7 @@ Count per status:
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **146** |
+| **Total** | **147** |
 
 ---
 
@@ -1316,7 +1317,7 @@ Count per status:
 - **ID:** TD-139
 - **Title:** In a randomised four-device test (seed 43, without long notes; 4 of 8 runs) a reminder that belongs to a separate appointment (id prefix "evt-sep-") exists on two devices and is missing on the other two after all devices have synced; the start-up back-fill (backfillConflictState) does not repair it. PROVEN on the base commit f281c2e with the same test, so it is not caused by batch B (found in batch B review round 2).
 - **Priority:** 4/10 — MEDIUM (a reminder is silently missing on some devices; the appointment itself is the same everywhere)
-- **Status:** OPEN. Direction: find why the reminder rows of a separate appointment are not rebuilt from the stored reminder changes on the devices that lack them (compare reminder_replay.ts for the "evt-sep-" event ids), then fix with a regression test.
+- **Status:** FIXED 2026-12-11 (see Cause and Fix below; regression test tests/td139_sep_reminder_real.test.ts).
 - **Cause (PROVEN 2026-12-11, runtime trace of four real instances, tests/td139_sep_reminder_real.test.ts):** the reminder rows copied onto a separate appointment come from the anchor, the lowest-id repeat change that no longer fits the date (separation.ts sepDefaults). Two devices first used an anchor whose past holds the base reminder and created the copied row. A repeat change with a lower id, whose past lacks the reminder, then arrived and became the anchor; the default members became empty. reconcileEvent (conflict_state.ts) walks only the fields of the current defaults (eventFieldList), so the old copied row was never visited or removed, and the start-up back-fill walks the same list. The other two devices never held the lower-id change alone, so they never created the row.
 - **Fix:** in reconcileEvent, for a separate appointment, delete the `rem-sep-` rows of that appointment that are not in the field list (local consequence, no change record, idempotent). Because the back-fill runs reconcileEvent, it also repairs existing broken state (PROVEN 2026-12-11: tests/td139_sep_reminder_real.test.ts, a stale `rem-sep-` row seeded into a stopped real instance is gone after restart; the other reminders are unchanged).
 
@@ -1368,3 +1369,8 @@ Count per status:
 - **Priority:** 3/10 — LOW (needs a mistaken unpair; the way out exists and is explained in the unpair panel text)
 - **Status:** OPEN. Low debt. Decided 2026-12-11 to keep the current behaviour for v0.2. Re-pairing the same device without starting fresh is a later improvement.
 
+## TD-148 — Automatic sync: small known limits
+- **ID:** TD-148
+- **Title:** Automatic sync (start, changes made on this device, a device appearing on the network) is built with a few accepted limits. (a) Automatic attempts that find a session to the same device running are queued and start after it, so a manual Sync now can wait for one extra queued attempt. (b) Sessions started by the other device are not under the per-device lock, so one inbound and one outgoing session with the same device can overlap. (c) The sidecar accepts a change delay from 1 second, while the settings window allows 5 seconds. (d) The periodic background sweep, a network-change trigger and a trigger when the window comes to the front are not built; a change that could not be delivered waits for the next trigger.
+- **Priority:** 2/10 — LOW (no data is lost; delivery can be late)
+- **Status:** OPEN. Low debt. See the sync scheduling contract for the planned triggers.

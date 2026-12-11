@@ -66,6 +66,7 @@ import {
   startSchedulerRuntime,
   makeSessionOpener,
 } from "../../application/scheduler_runtime.ts";
+import type { SchedulerSettings } from "../../application/scheduler.ts";
 import { replayReminderHistory } from "../reminder_replay.ts";
 import { backfillConflictState } from "../conflict_state.ts";
 import { applyLimitOverrides, debugSetCalendar, engineCreateFault } from "./debug_seams.ts";
@@ -775,6 +776,15 @@ export class SyncManager {
   storeLastSync(peerId: string, entry: LastSync): void {
     const pull = entry.pull;
     const peer = entry.peer;
+    try {
+      // DC-07 C.3: the outcome goes with the pairing. A session that ends after the unpair stores nothing.
+      const row = this.core.db.prepare("SELECT status FROM peers WHERE device_id = ?").get(peerId) as
+        | { status: string }
+        | undefined;
+      if (row?.status === "revoked") return;
+    } catch {
+      /* the guard is best effort; the write below reports its own failure */
+    }
     this.lastSync.set(peerId, entry);
     try {
       // DC-07 C.3: written at the same moment as the in-memory outcome; one row per device.
@@ -1448,6 +1458,12 @@ function requireEventId(raw: unknown, op: string): string {
   return raw;
 }
 
+/** Dispatcher ops that write local changes (DC-13 §3.1 local-change trigger). */
+const LOCAL_WRITE_OPS: ReadonlySet<string> = new Set([
+  "create_event", "update_event", "delete_event", "set_reminder", "clear_reminder",
+  "update_series_rule", "make_series", "update_occurrence", "resolve_conflict", "import_ics",
+]);
+
 export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher {
   return (op, args) => {
     // Debug-only calendar write (design-A1 section 11). The typeof guard keeps the TypeScript source (vitest, no define)
@@ -1933,6 +1949,8 @@ export function makeSyncDispatcher(
     // Live mDNS endpoint cache (DC-21 D2, sidecar-local); may be empty when
     // mdns browse is disabled — the last-known fallback still applies.
     endpointCache: EndpointCache;
+    /** One session per peer: manual Sync now waits for an automatic one (DC-13 §4.1). Absent in tests that build no runtime. */
+    exclusive?: <T>(deviceId: string, fn: () => Promise<T>) => Promise<T>;
   },
 ): Dispatcher {
   // DC-21 §4.3/D7 + TD-111: each TRUSTED peer's dial candidates (last
@@ -2062,11 +2080,9 @@ export function makeSyncDispatcher(
         // phase of each address is bounded by SYNC_CONNECT_TIMEOUT_MS (Pkg4
         // BND-08); once connected, mid-session failures are bounded by the
         // engine's per-message idle timeout, not a whole-session deadline.
-        return dialCandidates(
-          sync,
-          deviceId,
-          candidatesForPeer(endpoints.endpointCache, peer),
-        ).then(
+        const dialOnce = (): ReturnType<typeof dialCandidates> =>
+          dialCandidates(sync, deviceId, candidatesForPeer(endpoints.endpointCache, peer));
+        return (endpoints.exclusive ? endpoints.exclusive(deviceId, dialOnce) : dialOnce()).then(
           (r) => ({
             device_id: deviceId,
             endpoint: r.endpoint,
@@ -2513,10 +2529,22 @@ function main(): void {
   // sync_endpoints op (bug #1b) resolves against the same cache the
   // mdns_event/mdns_snapshot notifications feed.
   const endpointCache = new EndpointCache();
-  const syncDispatch = makeSyncDispatcher(sync, core, { endpointCache });
   // DC-20: the scheduler runtime handle is registered when main() wires the
   // runtime (below); update_settings live-applies S1-S3 through it.
   let schedulerHandle: ReturnType<typeof startSchedulerRuntime> | null = null;
+  const syncDispatch = makeSyncDispatcher(sync, core, {
+    endpointCache,
+    exclusive: (id, fn) => (schedulerHandle ? schedulerHandle.runExclusive(id, fn) : fn()),
+  });
+  // DC-13 §3.1 local change: a SUCCESSFUL local write arms the debounce. Only this non-sync path is hooked;
+  // remote changes arrive through sync sessions and never pass here (no ping-pong). Reads never arm.
+  const afterLocalWrite = (op: string, result: unknown): unknown => {
+    if (!LOCAL_WRITE_OPS.has(op)) return result;
+    const arm = (): void => schedulerHandle?.onLocalChange();
+    if (result instanceof Promise) return result.then((r) => (arm(), r));
+    arm();
+    return result;
+  };
   const combined: Dispatcher = (op, args) =>
     op === "update_settings"
       ? (() => {
@@ -2526,17 +2554,16 @@ function main(): void {
           if (schedulerHandle === null) {
             throw new Error("scheduler runtime not started");
           }
-          const partial: Record<string, number> = {};
-          for (const key of [
-            "sync_debounce_seconds",
-            "sweep_interval_minutes",
-            "max_concurrent_sessions",
-          ] as const) {
-            const v = (args as Record<string, unknown>)[key];
-            if (typeof v === "number" && Number.isFinite(v)) {
-              partial[key] = v;
-            }
-          }
+          // The wire keys are snake_case; Scheduler.updateSettings reads these camelCase fields (before, every
+          // saved value was silently ignored: the keys never matched).
+          const partial: Partial<SchedulerSettings> = {};
+          const num = (k: string): number | undefined => {
+            const v = (args as Record<string, unknown>)[k];
+            return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+          };
+          partial.debounceSeconds = num("sync_debounce_seconds");
+          partial.sweepMinutes = num("sweep_interval_minutes");
+          partial.maxConcurrentSessions = num("max_concurrent_sessions");
           schedulerHandle.updateSchedulerSettings(partial);
           const na = (args as Record<string, unknown>).notify_attention;
           if (typeof na === "boolean") notifyAttention = na;
@@ -2555,7 +2582,7 @@ function main(): void {
     // DC-28: own name (shell-only) + local nickname
     op === "set_device_name" || op === "set_peer_nickname"
       ? syncDispatch(op, args)
-      : dispatch(op, args);
+      : afterLocalWrite(op, dispatch(op, args));
   // DC-21 §3.2/D2: the ONE endpoint cache (declared above with the sync
   // dispatcher). Fed by `mdns_event` pushes from Rust; seeded once at
   // startup by `mdns_snapshot`. Never persisted (§7 privacy).
@@ -2609,7 +2636,16 @@ function main(): void {
         // Non-paired discovery result: ignored silently (privacy §7).
         return { applied: false };
       }
+      // The shell re-sends every live entry as "added" about every 25 s: only a REAL appearance (no live entry
+      // before, or another port/address set) starts a session; a repeat of the same answer starts nothing.
+      const before = endpointCache.getForDevice(deviceId);
       endpointCache.applyEvent(e, deviceId);
+      const now = endpointCache.getForDevice(deviceId);
+      const appeared =
+        e.kind === "added" &&
+        now !== undefined &&
+        (before === undefined || before.port !== now.port || [...before.hosts].sort().join(",") !== [...now.hosts].sort().join(","));
+      if (appeared) schedulerHandle?.onPeerDiscovered(deviceId);
       return { applied: true };
     }
     if (op === "mdns_snapshot") {
@@ -2705,6 +2741,9 @@ function main(): void {
   // (Rust shell, after an options-window Save) can live-apply S1-S3
   // without a restart.
   schedulerHandle = schedulerRuntime;
+  // DC-13 §3.1 startup: sync every trusted peer once (a paused device dials nobody; the pause only ends with
+  // a restart, which runs this pass again).
+  schedulerRuntime.onStartup();
   // A2 (design 2.3 step 1): Start fresh stops the timers and the scheduler, then the exit follows the reply.
   sync.quiesce = () => {
     clearInterval(reminderTimer);

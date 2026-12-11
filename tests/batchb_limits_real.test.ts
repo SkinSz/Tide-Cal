@@ -302,6 +302,9 @@ describe("B21-B23, B28: storage allowance, global ceiling, marks", () => {
     await stopKeep(t);
     const db = openDb(t, false);
     db.prepare("DELETE FROM changes WHERE device_id = ? AND local_seq > 100", ).run(x.deviceId); // what a sweep does: removed rows lower the count by trigger
+    // start-up is an automatic session (DC-13 section 3.1) and would clear the mark before it is read below:
+    // t restarts knowing no peer address, so the dial below is the first session after the restart.
+    db.prepare("UPDATE peers SET last_endpoint_host = NULL, last_endpoint_port = NULL, last_endpoint_seen = NULL").run();
     db.close();
     await startAgain(t);
     expect(expectCountersExact(t)).toEqual([]);

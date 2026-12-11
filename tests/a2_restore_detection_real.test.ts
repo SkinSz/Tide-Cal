@@ -25,12 +25,18 @@ const dev = (n: string): RealSidecar => mk(n, bundle, all);
 const T = 300_000;
 
 /** A, B, C paired with each other; A has written 50 events and all three converged. Returns the A folder copy. */
+/** The user's longest debounce: A's own push of new writes must not reach B or C by itself in a slow test run. */
+const quiet = (d: RealSidecar) => d.rpc("update_settings", { sync_debounce_seconds: 120 });
+
 async function threeConverged() {
   const a = dev("Alpha"), b = dev("Bravo"), c = dev("Charlie");
   await readyAllNamed([a, b, c]);
   await pairDevices(a, b);
   await pairDevices(a, c);
   await pairDevices(b, c);
+  // A's own push of new writes (10 s default debounce) would reach B or C on its own when this test is slow;
+  // the user's longest setting keeps A quiet, so only the test's own Sync now calls move data. Assertions unchanged.
+  await quiet(a);
   await writeEvents(a, 50, "Base");
   await tryBoth(a, b);
   await tryBoth(a, c);
@@ -38,6 +44,7 @@ async function threeConverged() {
   expect(ownMax(b, a.deviceId), "setup: B holds all of A's 50 changes").toBe(base);
   expect(ownMax(c, a.deviceId), "setup: C holds all of A's 50 changes").toBe(base);
   const bak = await backupFolder(a, kept);
+  await quiet(a); // the backup restarted A: its settings are the defaults again
   return { a, b, c, bak, base };
 }
 
@@ -47,7 +54,7 @@ describe("1-3: restore of the whole folder", () => {
     await writeEvents(a, 5, "Tail");
     await tryBoth(a, b);
     expect(ownMax(b, a.deviceId), "setup: B knows the 5 lost changes").toBe(base + 5);
-    await restoreFolder(a, bak);
+    await restoreFolder(a, bak); await quiet(a);
     expect(ownMax(a), "setup: A is back at its old count").toBe(base);
     expect(hasMarker(a), "no warning before any session").toBe(false);
     const before = allRows(b);
@@ -69,7 +76,7 @@ describe("1-3: restore of the whole folder", () => {
     const { a, b, bak, base } = await threeConverged();
     await writeEvents(a, 5, "Tail");
     await tryBoth(a, b);
-    await restoreFolder(a, bak);
+    await restoreFolder(a, bak); await quiet(a);
     await writeEvents(a, 2, "New");
     expect(ownMax(a), "setup: 2 new < tail of 5").toBe(base + 2);
     const before = allRows(b);
@@ -83,7 +90,7 @@ describe("1-3: restore of the whole folder", () => {
     await writeEvents(a, 5, "Tail");
     await tryBoth(a, b);
     const bTail = rowsOf(b, a.deviceId, base + 1, base + 5);
-    await restoreFolder(a, bak);
+    await restoreFolder(a, bak); await quiet(a);
     await writeEvents(a, 8, "New");
     await tryBoth(a, b);
     expect(hasMarker(a), "no warning in this missed case").toBe(false);
@@ -99,7 +106,7 @@ describe("4: the first device met never saw the lost tail", () => {
     await tryBoth(a, c); // only C receives 51..55
     expect(ownMax(c, a.deviceId)).toBe(base + 5);
     expect(ownMax(b, a.deviceId), "setup: B never saw the tail").toBe(base);
-    await restoreFolder(a, bak);
+    await restoreFolder(a, bak); await quiet(a);
     await tryBoth(a, b);
     expect(hasMarker(a), "no warning at B").toBe(false);
     await tryDial(a, c);
@@ -112,7 +119,7 @@ describe("4: the first device met never saw the lost tail", () => {
     await writeEvents(a, 5, "Tail");
     await tryBoth(a, c);
     const cTail = rowsOf(c, a.deviceId, base + 1, base + 5);
-    await restoreFolder(a, bak);
+    await restoreFolder(a, bak); await quiet(a);
     await tryBoth(a, b);
     await writeEvents(a, 5, "New");
     await tryBoth(a, c);
