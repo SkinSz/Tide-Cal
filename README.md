@@ -1,178 +1,259 @@
-# Tide Calendar
+<p align="center">
+  <img src="frontend/assets/tide-icon-256.png" width="128" alt="Tide logo">
+</p>
 
-A privacy-first, local calendar with peer-to-peer synchronization.
+<h1 align="center">Tide Calendar</h1>
 
-**Your Appointments — Your Data.**
+<p align="center">
+  <strong>Your Appointments — Your Data.</strong><br>
+  A privacy-first, local-first calendar that synchronizes directly between your own devices.<br>
+  No cloud. No hosted server. No account required.
+</p>
 
-No cloud or server. No account required. Built for people who want their calendar to remain theirs.
+<p align="center">
+  <a href="https://github.com/SkinSz/Tide-Cal/releases"><img src="https://img.shields.io/github/v/release/SkinSz/Tide-Cal?style=flat-square&color=7c3aed&label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/Linux-released-0d9488?style=flat-square&logo=linux&logoColor=white" alt="Linux: released">
+  <img src="https://img.shields.io/badge/Windows-in%20testing-5b21b6?style=flat-square" alt="Windows: in testing">
+  <img src="https://img.shields.io/badge/P2P%20sync-0.2.0%20in%20testing-115e59?style=flat-square" alt="Peer-to-peer sync: 0.2.0 in testing">
+  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-source--available%2C%20non--commercial-4c1d95?style=flat-square" alt="License: source-available, non-commercial"></a>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/month.png" width="900" alt="Tide month view with sample appointments">
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="assets/screenshots/week.png"><img src="assets/screenshots/week.png" alt="Week view"></a><br>
+      <sub><b>Week view</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="assets/screenshots/event-editor.png"><img src="assets/screenshots/event-editor.png" alt="Event editor with reminder and repeat rule"></a><br>
+      <sub><b>Event editor</b> with reminders and repeat rules</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="assets/screenshots/devices.png"><img src="assets/screenshots/devices.png" alt="Devices and sync window"></a><br>
+      <sub><b>Devices & sync</b>: pair your own devices</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="assets/screenshots/menu.png"><img src="assets/screenshots/menu.png" alt="Main menu with calendar import and export"></a><br>
+      <sub><b>Main menu</b> with <code>.ics</code> import and export</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center"><sub>
+  Screenshots: the 0.2.0 development build on Linux, with fictional sample appointments. Windows uses the same interface.
+</sub></p>
+
+---
+
+## Contents
+
+- [About Tide](#about-tide)
+- [Features](#features)
+- [Platforms and releases](#platforms-and-releases)
+- [How synchronization works](#how-synchronization-works)
+- [Known limitations](#known-limitations)
+- [Technology](#technology)
+- [Roadmap](#roadmap)
+- [Security](#security)
+- [License](#license)
+- [AI-assisted development](#ai-assisted-development)
+
+---
 
 ## About Tide
 
-Tide started with a simple frustration: **why is it so difficult to have a private calendar across your own devices without running someone else's infrastructure?**
+Tide started with a simple frustration:
 
-Most modern calendar applications assume that your data belongs in a cloud service. The alternatives often require running a server, subscribing to an existing service, or using software that hasn't kept up with modern platforms and user expectations.
+**Why is it so difficult to have a private calendar across your own devices without running someone else's infrastructure?**
 
-Tide is an attempt to build a different option.
+Most modern calendar applications assume that your data belongs in a cloud service. Alternatives often require maintaining a server, paying for a subscription, or settling for software that hasn't kept up with modern platforms and user expectations.
+
+Tide is an attempt to build something different.
 
 I'm an IT administrator, not a professional software developer. I started this project because I wanted a calendar that worked the way I thought it should: local, private, available across my devices, and capable of synchronizing without depending on a server somewhere on the Internet.
 
 There's also a second motivation behind the project: **curiosity.**
 
-Modern AI coding tools have become surprisingly capable. Tide is partly an experiment to see whether an experienced IT administrator, working alongside AI, can actually take a reasonably complex piece of software from an idea to a working, secure, maintainable application.
-
-AI is therefore a significant part of the development process. It helps with research, architecture, implementation, debugging, testing, and documentation. But the project still requires human direction, decisions, testing, and accountability.
+Modern AI coding tools have become surprisingly capable. Tide is partly an experiment to see whether an experienced IT administrator, working alongside AI, can take a reasonably complex piece of software from an idea to a working, secure, and maintainable application.
 
 Whether AI can genuinely help build something like Tide — rather than merely generate impressive-looking code — is something I intend to find out.
 
-The goal remains simple:
-
 > **Build a calendar that belongs to its users, and see how far we can take it.**
 
-## Your Calendar. Your Devices. Your Data.
+### Your calendar. Your devices. Your data.
 
-Tide is a **privacy-first personal calendar for Windows, Android, and Linux**.
+| | |
+|---|---|
+| ☁️ **No cloud account** | 🖥️ **No hosted server** |
+| 💳 **No subscription** | 📡 **No mandatory Internet connection** |
+| 🤝 **No central device that owns your data** | 🔒 **Your data stays on your devices** |
 
-Each device keeps its own local copy of your calendar. When trusted devices are connected to the same local network, Tide discovers them and synchronizes directly between them.
+---
 
-No cloud account.
-No hosted server.
-No subscription required.
-No mandatory Internet connection.
+## Features
 
-```text
-                 Local Network
-                      │
-       ┌──────────────┼──────────────┐
-       │              │              │
-    Windows          Linux        Android
-    Local DB        Local DB       Local DB
-       │              │              │
-       └──────────────┼──────────────┘
-                    Sync
-```
+<table>
+  <tr>
+    <th width="50%">✅ Released in 0.1.1 (Linux)</th>
+    <th width="50%">🧪 New in 0.2.0 (in testing)</th>
+  </tr>
+  <tr>
+    <td valign="top">
 
-## Platforms
+**Calendar**
 
-| Platform   | Status                 |
-| ---------- | ---------------------- |
-| 🪟 Windows | 🚧 Development         |
-| 🐧 Linux   | Released 0.1.0         |
-| 🤖 Android | 🚧 Development         |
+- Month and week views
+- Create, edit, and delete appointments
+- All-day and multi-day appointments
+- Descriptions
+- Repeating appointments
+- Reminders as desktop notifications
+- Works fully offline
+- Local SQLite storage
 
-### Windows install & verification (DC-24 §3.2.1)
+**Interoperability**
 
-Tide's Windows installer is **unsigned** (no code-signing certificate).
-Windows SmartScreen will therefore show a "Windows protected your PC"
-warning on first run — this is expected for an unsigned build. To confirm
-the installer you downloaded is intact and really ours, verify its SHA256
-checksum against the value published **on the same release page** as the
-download:
+- `.ics` import
+- `.ics` export
 
-1. Download the installer from the official release page.
-2. In a terminal (Win+R → `cmd`) run, from the download folder:
+</td>
+    <td valign="top">
 
-       certutil -hashfile Tide_<version>_x64-setup.exe SHA256
+**Peer-to-peer synchronization**
 
-3. Compare the printed digest with the `sha256:` value on the release
-   page. They must match **exactly** (order-insensitive, case-insensitive).
-4. On mismatch: **do not run the installer**; report it in an issue.
+- Devices on the same network find each other automatically
+- Pairing by exchanging a one-time code, so only your own devices get access
+- Encrypted, authenticated device-to-device connections
+- Automatic sync after a change, at start-up, and when a paired device comes online
+- Changes made offline are exchanged later
+- Conflicting edits are shown so you can choose which version to keep
+- Unpair a device at any time
 
-## Project Status
+**Calendar**
 
-🚧 **Early development**
+- Edit one date or the whole series of a repeating appointment
+- Turn an existing appointment into a repeating one
 
-The project is currently focused on building a usable calendar client across all three platforms, followed by reliable peer-to-peer synchronization.
+**Windows**
 
-The Linux client is currently the most mature and is approaching release readiness. 
+- Windows installer (first Windows release)
 
-Tide as a whole is still under active development and should not yet be considered production-ready.
+</td>
+  </tr>
+</table>
 
-## Known limitations (v1)
+---
 
-* **Restoring a device from a backup is not supported.** If a device is restored from a backup or a copy of its disk or data folder, use "Start fresh" in Devices & sync: the device gets a new identity and gets your calendar back from your other paired devices. Tide tries to notice a restore and shows a warning, but detection is best-effort and some cases cannot be noticed.
-* **Unpairing removes only the direct pairing link.** To remove a device completely, unpair it on every one of your devices.
+## Platforms and releases
 
-## Current Release Features
+| Platform | Status |
+|---|---|
+| 🐧 **Linux** | **0.1.1 released** (`.deb` and `.rpm` on the [releases page](https://github.com/SkinSz/Tide-Cal/releases)) |
+| 🪟 **Windows** | Working build, first release planned with 0.2.0 |
+| 🤖 **Android** | Planned, not started yet |
 
-* Month, week, and day views
-* Create, edit, and delete events
-* All-day events
-* Event descriptions
-* Event recurrence
-* Event notifications / reminders
-* Offline-first operation
-* Bidirectional device synchronization
-* Local network synchronization
-* No cloud dependency
+| Version | Focus | Status |
+|---|---|---|
+| **0.1.1** | Standalone calendar | ✅ Released (Linux) |
+| **0.2.0** | Peer-to-peer synchronization, Windows | 🧪 Implemented, in final testing on Linux and Windows |
 
-## Planned Features 🚧 WIP
+Tide is still evolving and should not yet be considered production-ready.
 
-* `.ics` import and export
-* Multiple calendars/categories
-* Multi-Language Support (Currently English)
-* Windows Port
-* Android Port and Frontend Rewrite
-* Support for Themes or different colour palletes
+### Windows installer
 
-## Privacy & Synchronization
-
-Tide is built around a simple principle:
-
-> **Your calendar should belong to you.**
-
-Each device stores its own local copy of your calendar. When trusted devices are connected to the same local network, Tide uses **mDNS** to discover them and establishes a secure connection between paired devices.
+The Windows installer is **unsigned** (there is no code-signing certificate yet), so Windows SmartScreen shows a "Windows protected your PC" warning on first run. To check that the installer you downloaded is intact, compare its SHA256 checksum with the value on the same release page:
 
 ```text
-        Local Network
-             │
-       mDNS Discovery
-             │
-     ┌───────┴───────┐
-     │               │
-   Windows          Android
-   Local DB         Local DB
-     │               │
-     └─── Secure ────┘
-           Sync
+certutil -hashfile Tide_<version>_x64-setup.exe SHA256
 ```
 
-**mDNS is used for discovery, not trust.**
+If the values do not match exactly, do not run the installer and please open an issue.
 
-Seeing a Tide device on the network does not give it access to your calendar. Devices must first be paired and authenticated before synchronization is permitted.
+---
 
-Changes made while offline remain on the local device. When paired devices become available again, Tide exchanges changes and reconciles the two calendars.
+## How synchronization works
 
-There is no permanent master device. Each device owns its own copy and can make changes independently.
+Every device keeps its own complete copy of your calendar. Every device is an equal peer: there is no master device and no central server.
 
-Your calendar data is stored locally and is transmitted directly between trusted devices when synchronization is required.
+```mermaid
+flowchart LR
+    subgraph LAN["Your local network"]
+        direction LR
+        L["🐧 Linux<br/>own local database"]
+        W["🪟 Windows<br/>own local database"]
+        A["🤖 Android (planned)<br/>own local database"]
+    end
+    L <-. "encrypted P2P sync" .-> W
+    W <-. "encrypted P2P sync" .-> A
+    A <-. "encrypted P2P sync" .-> L
+
+    classDef peer fill:#2e1065,stroke:#14b8a6,stroke-width:2px,color:#f0fdfa
+    class L,W,A peer
+    style LAN fill:transparent,stroke:#7c3aed,stroke-dasharray:4 4
+```
+
+- **Discovery is not trust.** Devices find each other on the local network with mDNS. Seeing a Tide device on the network does not give it access to your calendar: devices must be paired first.
+- **Pairing.** You pair a new device once by exchanging a code between the two devices. After that, the two devices recognize each other by their cryptographic identity.
+- **Secure transport.** Paired devices talk directly over an encrypted, mutually authenticated connection (Noise protocol, Ed25519 device keys).
+- **Offline first.** Changes made while a device is offline stay on that device and are exchanged when its peers are reachable again.
+- **Conflicts.** If the same appointment was changed on two devices, Tide does not silently pick one. It shows the conflict and lets you decide.
+
+Synchronization needs the devices to be on the same local network. Nothing is sent over the Internet.
+
+---
+
+## Known limitations
+
+- **Restoring a device from a backup is not supported.** If a device was restored from a backup or a copy of its data folder, use **Start fresh** in *Devices & sync*: the device gets a new identity and receives your calendar again from your other paired devices. Tide tries to detect a restore and warns you, but detection is best-effort.
+- **Unpairing removes only the direct link.** To remove a device completely, unpair it on each of your devices.
+- **Interface language:** English only for now.
+
+---
 
 ## Technology
 
-Tide uses a small number of technologies, each with a specific role:
+| | Technology | Role |
+|---|---|---|
+| 🦀 | **Rust + Tauri 2** | The application shell: windows, tray icon, native integration, and local network discovery. |
+| 🟦 | **TypeScript** | The user interface and the calendar core: appointment and repeat logic, `.ics` import/export, and the synchronization engine. |
+| 🟩 | **Node.js** | Runs the TypeScript calendar core as a local background process next to the application window. |
+| 🗄️ | **SQLite** | The local database on each device: appointments, repeat rules, and synchronization state. |
 
-* **TypeScript** — The main application and user interface. Handles the calendar UI, views, event editing, navigation, and other user-facing functionality.
+Architecture and design documents are in [`docs/`](docs/), including the [architecture specification](docs/specs/ARCHITECTURE_SPEC_v0.3.md) and the [design contracts](docs/contracts/).
 
-* **Tauri** — Provides the application shell and connects the TypeScript frontend with native functionality.
+---
 
-* **Rust** — Handles native functionality including local data storage, networking, device discovery, synchronization, and security-sensitive operations.
+## Roadmap
 
-* **SQLite** — Provides the local database on each device. Calendar data, events, recurrence information, and synchronization state are stored locally rather than on a central server.
+| Feature | Status |
+|---|---|
+| Calendar views, appointments, repeating appointments, reminders | ✅ Released in 0.1.1 |
+| `.ics` import/export | ✅ Released in 0.1.1 |
+| Local network discovery, pairing, peer-to-peer sync | 🧪 0.2.0, in testing |
+| Conflict view | 🧪 0.2.0, in testing |
+| Windows release | 🧪 0.2.0, in testing |
+| Android client | 📝 Planned |
+| Multiple calendars / categories | 📝 Planned |
+| Multi-language support | 📝 Planned |
+| Themes and color palettes | 📝 Planned |
 
-The goal is to share as much application logic as practical across Windows, Linux, and Android while using platform-specific functionality where necessary.
+---
 
 ## Security
 
-Please **do not report security vulnerabilities through public GitHub issues**.
+Please **do not report security vulnerabilities through public GitHub issues**. Use GitHub's private vulnerability reporting instead.
 
-Use GitHub's private vulnerability reporting where available.
+See [`SECURITY.md`](SECURITY.md) for the disclosure policy.
 
-See [`SECURITY.md`](SECURITY.md) for the vulnerability disclosure policy.
-
-Additional architecture and security documentation can be found in [`docs/`](docs/).
+---
 
 ## License
-
-### Tide's Licensing Philosophy
 
 Tide is **source-available and non-commercial**.
 
@@ -182,21 +263,25 @@ Tide is **not Open Source in the OSI sense**. Commercial use is intentionally re
 
 If you're a company, freelancer, consultant, or anyone else looking to use Tide as part of a commercial product, service, or business, that's absolutely something we can talk about. Commercial licensing is available by agreement.
 
-The idea is simple: Tide should remain freely available to individuals and communities, while commercial users who get real business value from it can help support the project financially.
+The idea is simple: Tide should remain freely available to individuals and communities, while commercial users who get real business value from it can help support the project financially. I'm not trying to build a licensing maze. I just don't want large commercial interests getting a free ride on something that's meant to stay accessible to people and communities.
 
-This section explains the philosophy behind the licensing model. The license itself is the authoritative document governing permitted use.
+This section explains the philosophy behind the licensing model. The license itself — [`LICENSE.md`](LICENSE.md) — is the authoritative document governing permitted use.
 
-I'm not trying to build a licensing maze. I just don't want large commercial interests getting a free ride on something that's meant to stay accessible to people and communities.
+**Commercial licensing inquiries:** [skins@uplink-incorporated.net](mailto:skins@uplink-incorporated.net)
 
-**Commercial licensing inquiries:**
-[skins@uplink-incorporated.net](mailto:skins@uplink-incorporated.net)
+---
 
-## AI-Assisted Development
+## AI-assisted development
 
-Tide is developed with significant assistance from AI tools, including **GLM-5.3-Flash**.
-
-AI is used for research, architecture, implementation, debugging, testing, and documentation.
+Tide is developed with significant assistance from AI tools, including **GLM-5.3-Flash** and **Claude**. AI is used for research, architecture, implementation, debugging, testing, and documentation.
 
 AI-generated work is reviewed, tested, and modified as part of the development process. The project lead remains responsible for the project's direction, decisions, and final result.
 
 AI tools can make mistakes. The source code, tests, documentation, and actual behavior of the software should therefore be considered the authoritative representation of the project — not the fact that AI was involved in producing it.
+
+---
+
+<p align="center">
+  <img src="frontend/assets/tide-icon-64.png" width="32" alt=""><br>
+  <b>Tide Calendar — Your Appointments. Your Devices. Your Data.</b>
+</p>
