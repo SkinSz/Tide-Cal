@@ -148,7 +148,10 @@ describe("T1/T2/T4: 3,001 new events after the devices were in sync", () => {
   test("T4 (TD-065): a clean sync of 3,001 events sends every record exactly once", { timeout: 300_000 }, async () => {
     const a = await cloneOf(a0, "c3k-a-clean", bundle, (d) => live.push(d));
     const b = await cloneOf(b0, "c3k-b-clean", bundle, (d) => live.push(d));
+    const failed = (): number => a.stderr.filter((l) => /inbound sync session failed/.test(l)).length;
+    const failuresBefore = failed();
     const r = await trySync(b, a);
+    await new Promise((r2) => setTimeout(r2, 300)); // let A's log line land
     expect.soft(r.resolved).toBe(true);
     const res = r.resolved ? r.result : undefined;
     expect.soft(res?.outcome?.state, `outcome ${JSON.stringify(res?.outcome)}`).toBe("complete");
@@ -156,6 +159,8 @@ describe("T1/T2/T4: 3,001 new events after the devices were in sync", () => {
     expect.soft(res?.outcome?.received).toBe(N);
     expect.soft(res?.session?.receivedApplied, "applied once each").toBe(N);
     expect.soft(res?.session?.receivedDuplicate, "no record arrives twice").toBe(0);
+    expect.soft(failed() - failuresBefore, "A logs no failed inbound session").toBe(0);
+    expect.soft(new Set(await eventIds(b)), "B holds the same events as A").toEqual(new Set(await eventIds(a)));
   });
 });
 

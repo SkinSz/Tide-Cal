@@ -131,13 +131,6 @@ describe("TD-064 real transport: backlog above one Noise message", () => {
     await checkBacklog(a, 500);
     console.log(`[td064] 500-event scenario took ${Date.now() - t0} ms`);
   });
-
-  test("3001 ordinary events arrive in full and no false success", { timeout: 600_000 }, async () => {
-    const t0 = Date.now();
-    await addEvents(a, 500, 3001);
-    await checkBacklog(a, 3001);
-    console.log(`[td064] 3001-event scenario took ${Date.now() - t0} ms`);
-  });
 });
 
 describe("TD-064 mismatched build: a real OLD build (commit a34add4, before the version signal)", () => {

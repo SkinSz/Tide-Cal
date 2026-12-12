@@ -8,14 +8,20 @@
 // Pre-fix behavior: child hangs >10s with port bound. Post-fix: child exits
 // within a few seconds and the port frees. Spawn pattern mirrors
 // tests/ensure_listener_port.test.ts (real bundle as child process).
-import { describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, connect } from "node:net";
+import { buildSidecar, removeBuild } from "./real_sidecar.ts";
 
-const SIDE_BUNDLE = join(import.meta.dirname, "..", "dist", "sidecar.mjs");
+// TD-082: the bundle is built from the current source for this run.
+let SIDE_BUNDLE = "";
+beforeAll(() => {
+  SIDE_BUNDLE = buildSidecar("eof");
+}, 180_000);
+afterAll(() => removeBuild("eof"));
 
 function dataEnv(dbDir: string): NodeJS.ProcessEnv {
   return {

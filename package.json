@@ -8,7 +8,9 @@
     "dev": "bash scripts/dev.sh",
     "ui:dev": "vite --config vite.ui.config.ts",
     "ui:build": "vite build --config vite.ui.config.ts",
-    "test": "vitest run",
+    "test": "vitest run --project main && vitest run --project timing --no-file-parallelism",
+    "test:main": "vitest run --project main",
+    "test:timing": "vitest run --project timing --no-file-parallelism",
     "sidecar:build": "node scripts/build_sidecar.mjs",
     "harness:three-device": "node tests/probes/three_device_harness.mjs --scenario=all"
   },

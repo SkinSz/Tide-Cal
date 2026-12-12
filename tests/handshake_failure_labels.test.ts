@@ -38,7 +38,8 @@ const GENERIC = /^Could not connect to /;
 const NEVER = /incompatible|update tide|different version/i;
 
 async function fake(onConn: (s: Socket) => void): Promise<number> {
-  const srv = createServer(onConn);
+  // The dialer may reset a fake peer's socket (ECONNRESET): expected here, must not surface as an unhandled error.
+  const srv = createServer((s) => { s.on("error", () => undefined); onConn(s); });
   servers.push(srv);
   return listenAny(srv);
 }

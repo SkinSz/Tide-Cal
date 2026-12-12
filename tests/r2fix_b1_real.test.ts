@@ -83,8 +83,12 @@ test("B1 a database that is ALREADY stuck (applied up to 3, number 4 skipped, 5 
     db.prepare("INSERT OR IGNORE INTO skipped_seqs (producer_device_id, local_seq) VALUES (?, ?)").run(A.deviceId, s4);
   })();
   db.close();
+  // A stays stopped while C restarts: with A running, C's automatic start-up sync would pull the missing changes at once
+  // (that is what raced with this check on an idle machine). So the stuck state is asserted on a C that cannot sync yet.
+  await stopKeep(A);
   await startAgain(C);
-  expect(await titlesOfAll(C), "setup: the stuck shape is in place (p5, p6 not shown)").toEqual(["p3"]);
+  expect(await titlesOfAll(C), "setup: the stuck shape survives the restart (p5, p6 not shown)").toEqual(["p3"]);
+  await startAgain(A);
   const st = () => JSON.stringify({ au: q(C, "SELECT applied_through a FROM applied_upto WHERE producer_device_id = ?", A.deviceId), sk: q(C, "SELECT local_seq s FROM skipped_seqs"), pend: pendingOf(C).map((p) => p.local_seq), seqs: [s3, s4, s5, s6] });
   console.log("R2FIX stuck state after restart", st());
   const states = await pullAll(syncWith, C, [A], 1);

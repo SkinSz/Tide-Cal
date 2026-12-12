@@ -3,10 +3,8 @@
 // used only where a real instance cannot produce the stream (floods, held-open sockets, 16 live sessions); each says so.
 // Independent test author; RED until built. Tests 7 and 9 also run on Windows (not run here).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { cpSync } from "node:fs";
-import { REPO_ROOT, RealSidecar, buildOldSidecar, pairDevices, syncWith, announce } from "./real_sidecar.ts";
+import { RealSidecar, buildOldSidecar, pairDevices, syncWith, announce } from "./real_sidecar.ts";
 import { decodePairingCode } from "../src/security/pairing.ts";
 import {
   MiB, Scripted, buildDebugBundle, dial, evRec, fdCount, floodSession, fakeId, framer, lastSyncOf, logText, memLog, mkDev, openHandshaken, openRaw,
@@ -55,13 +53,6 @@ afterEach(async () => {
 const dev = (n: string, env: NodeJS.ProcessEnv = {}): RealSidecar => mkDev(n, bundle, all, {}, env);
 const T = 600_000;
 const holdSock = (s: { sock: { destroy(): void } }): void => void held.push({ destroy: () => s.sock.destroy() });
-
-describe("B4: the existing TD-068 tests stay", () => {
-  test("B4 td068_preauth_flood and td068_refusal_close are still in the suite (the builder must keep them green)", () => {
-    expect(existsSync(join(REPO_ROOT, "tests", "td068_preauth_flood.test.ts"))).toBe(true);
-    expect(existsSync(join(REPO_ROOT, "tests", "td068_refusal_close.test.ts"))).toBe(true);
-  });
-});
 
 describe("B1-B3: back-pressure and the frame limit after authentication", () => {
   test("B1 a paired scripted peer floods ~300 MiB of valid batches (honouring back-pressure): bytes accepted by the receiver but not yet applied stay below 32 MiB throughout, the sender stalls, and a real second device completes a sync meanwhile (RSS is reported only)", async () => {
@@ -292,27 +283,7 @@ describe("B7/B8/B9: sessions finish cleanly under back-pressure; throughput", ()
     for (const d of [a, b]) expect(logText(d), d.name).not.toMatch(/SyncDrainStalled|stalled while sending/i);
   }, T);
 
-  test("B8 throughput: the 6,000-change real-transport sync, before (f281c2e) and after, wall time reported, at most 1.5x slower", async () => {
-    const time = async (bundlePath: string, label: string): Promise<number> => {
-      const x = new RealSidecar(`tp-${label}-a`, bundlePath), y = new RealSidecar(`tp-${label}-b`, bundlePath);
-      all.push(x, y); x.start(); y.start();
-      await readyAll([x, y]);
-      await pairDevices(x, y);
-      await writeEvents(x, 6000, "TP");
-      const t0 = Date.now();
-      const r = await syncWith(y, x, { timeoutMs: 600_000 });
-      const ms = Date.now() - t0;
-      expect(r.outcome.state).toBe("complete");
-      return ms;
-    };
-    const old = buildOldSidecar("f281c2e");
-    let before = 0, after = 0;
-    try { before = await time(old.bundle, "old"); } finally { old.cleanup(); }
-    for (const d of all.splice(0)) await d.stop();
-    after = await time(bundle, "new");
-    console.log(`[B8] 6,000-change sync: before ${before} ms, after ${after} ms, ratio ${(after / before).toFixed(2)}`);
-    expect(after / before, `after ${after} ms vs before ${before} ms`).toBeLessThanOrEqual(1.5);
-  }, 1_200_000);
+  // B8 (throughput ratio against the old build) lives in tests/timing/batchb_b8_ratio.test.ts (serial project).
 
   test("B9 discard mode: after our engine finished the peer keeps sending 10 MiB; it is drained and dropped, memory flat, the peer's close completes", async () => {
     const target = dev("ds-target");

@@ -14,19 +14,29 @@
 //   stdio: device_info (triggers ensureListener), then a follow-up RPC.
 // - PASS = child stays ALIVE through both RPCs. FAIL = the pre-fix crash
 //   signature (child exits code 1 after the unhandled rejection).
-// - Second test asserts normal binding still works on a free port.
-import { afterAll, describe, expect, it } from "vitest";
+// - Second test asserts normal binding still works on a free port (TIDE_SYNC_PORT=0).
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildSidecar, removeBuild } from "./real_sidecar.ts";
 
 const REPO = path.resolve(__dirname, "..");
-const PORT = 47471; // SYNC_DEFAULT_PORT — the port whose occupancy caused the crash
+// The occupied port is an ephemeral one (never the production default 47471,
+// which may belong to a real running Tide); the child is told to use it via
+// TIDE_SYNC_PORT, so the failure mode (EADDRINUSE on the configured port) is
+// the same one that caused the crash.
+const TAG = "eport";
+let bundle = "";
+beforeAll(() => {
+  bundle = buildSidecar(TAG);
+}, 180_000);
 
 const madeDirs: string[] = [];
 afterAll(() => {
+  removeBuild(TAG);
   for (const d of madeDirs) fs.rmSync(d, { recursive: true, force: true });
 });
 
@@ -40,11 +50,12 @@ function freeDir(): string {
   return dir;
 }
 
-function childEnv(dir: string): NodeJS.ProcessEnv {
+function childEnv(dir: string, port: number): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.VITEST; // sidecar main() gate: must NOT inherit the test marker
   env.TIDE_DB_PATH = path.join(dir, "t.db");
   env.TIDE_DATA_DIR = dir;
+  env.TIDE_SYNC_PORT = String(port);
   return env;
 }
 
@@ -55,12 +66,13 @@ function rpc(child: ChildProcess, obj: unknown): void {
 describe("ensureListener occupied-port regression (sidecar crash)", () => {
   it("survives occupied sync port and keeps answering RPCs (pre-fix: exit 1)", async () => {
     const dummy = net.createServer();
-    await new Promise<void>((res) => dummy.listen(PORT, () => res()));
+    await new Promise<void>((res) => dummy.listen(0, () => res()));
+    const port = (dummy.address() as net.AddressInfo).port;
 
     const dir = freeDir();
-    const child = spawn("node", ["dist/sidecar.mjs"], {
+    const child = spawn("node", [bundle], {
       cwd: REPO,
-      env: childEnv(dir),
+      env: childEnv(dir, port),
     });
 
     const responses: string[] = [];
@@ -102,9 +114,9 @@ describe("ensureListener occupied-port regression (sidecar crash)", () => {
 
   it("binds normally on a free port (listener answers with a real port)", async () => {
     const dir = freeDir();
-    const child = spawn("node", ["dist/sidecar.mjs"], {
+    const child = spawn("node", [bundle], {
       cwd: REPO,
-      env: childEnv(dir),
+      env: childEnv(dir, 0), // 0 = any free port
     });
     const responses: string[] = [];
     child.stdout!.on("data", (d: Buffer) => {
@@ -113,9 +125,13 @@ describe("ensureListener occupied-port regression (sidecar crash)", () => {
 
     rpc(child, { id: 1, op: "device_info" });
     await new Promise((r) => setTimeout(r, 1200));
+    // The first answer echoes the REQUESTED port (binding is async; with 0 that
+    // is 0); a later one reports the port the OS actually gave.
+    rpc(child, { id: 2, op: "device_info" });
+    await new Promise((r) => setTimeout(r, 500));
 
-    expect(responses.length).toBeGreaterThanOrEqual(1);
-    const parsed = JSON.parse(responses[0]!) as {
+    expect(responses.length).toBeGreaterThanOrEqual(2);
+    const parsed = JSON.parse(responses[1]!) as {
       ok: boolean;
       result: { listening_port: number };
     };

@@ -14,5 +14,17 @@ export default defineConfig({
   test: {
     globalSetup: ["./tests/global-setup-tmp.ts"],
     setupFiles: ["./tests/setup-noise-c-guard.ts"],
+    // No test may bind the production sync port (47471) by omission; tests
+    // that need a specific port set TIDE_SYNC_PORT themselves.
+    env: { TIDE_SYNC_PORT: "0" },
+    // Two projects, run one AFTER the other by `npm test` (never together):
+    // "main" runs in parallel; "timing" holds wall-clock assertions and runs
+    // alone, one file at a time (the npm scripts pass --no-file-parallelism: a
+    // project-level option is ignored by vitest 3.2.7), so CPU/disk load from other tests cannot
+    // fail a product that meets its budget (TD-136 follow-up).
+    projects: [
+      { extends: true, test: { name: "main", exclude: ["**/node_modules/**", "tests/timing/**"] } },
+      { extends: true, test: { name: "timing", include: ["tests/timing/**/*.test.ts"] } },
+    ],
   },
 });

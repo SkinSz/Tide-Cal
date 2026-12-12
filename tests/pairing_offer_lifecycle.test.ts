@@ -7,14 +7,20 @@
 // anyone holding the QR payload). Now offers are tracked on the SyncManager,
 // closed on stdin-EOF shutdown, superseded one-for-one, and cancellable via
 // the explicit cancel_pairing_offer op (allow-listed in lib.rs).
-import { describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, connect } from "node:net";
+import { buildSidecar, removeBuild } from "./real_sidecar.ts";
 
-const SIDE_BUNDLE = join(import.meta.dirname, "..", "dist", "sidecar.mjs");
+// TD-082: built from the current source for this run, never a pre-existing dist/sidecar.mjs.
+let SIDE_BUNDLE = "";
+beforeAll(() => {
+  SIDE_BUNDLE = buildSidecar("pairoffer");
+}, 180_000);
+afterAll(() => removeBuild("pairoffer"));
 
 function spawnSidecar(dbDir: string): ChildProcess {
   // loadOrCreateIdentity writes device_identity.key under TIDE_DATA_DIR and

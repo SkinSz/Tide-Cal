@@ -15,7 +15,7 @@ const NAMES = ["debug_set_calendar", "debugSetCalendar", "setCalendarFieldForTes
 const live: RealSidecar[] = [];
 const cleanup: string[] = [];
 afterEach(async () => { for (const d of live.splice(0)) { try { await d.stop(); } catch { /* best effort */ } } });
-afterAll(() => { removeBuild("a1rel"); for (const p of cleanup.splice(0)) rmSync(p, { recursive: true, force: true }); });
+afterAll(() => { removeBuild("a1rel"); rmSync(join(REPO_ROOT, "dist", "a1-forbidden"), { recursive: true, force: true }); for (const p of cleanup.splice(0)) rmSync(p, { recursive: true, force: true }); });
 
 function build(args: string[]): { status: number | null; out: string } {
   const r = spawnSync("npm", ["run", "--silent", "sidecar:build", "--", ...args], { cwd: REPO_ROOT, encoding: "utf8" });
@@ -75,7 +75,7 @@ describe("[A1-38] the debug calendar path cannot reach a release", () => {
     const after = existsSync(outfile) ? readFileSync(outfile) : null;
     try {
       if (before !== null) writeFileSync(outfile, before);
-      else rmSync(join(outfile, ".."), { recursive: true, force: true });
+      else rmSync(outfile, { force: true }); // only the file itself: never its folder (dist/ holds other tests' bundles)
     } catch { /* best effort */ }
     expect(r.status, `the build must fail; output: ${r.out.slice(0, 400)}`).not.toBe(0);
     expect(after === null ? null : before === null ? "created" : after.equals(before), "the target file was not touched").toBe(before === null ? null : true);

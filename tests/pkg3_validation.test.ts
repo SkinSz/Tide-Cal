@@ -39,8 +39,9 @@
 //      creating/updating device materialized (BND-02's sync-disagreement
 //      mode closed)
 import { testDeviceId } from "./helpers/batchb_ids.ts";
-import { describe, expect, test, afterEach, beforeAll } from "vitest";
-import { execFileSync, spawn } from "node:child_process";
+import { describe, expect, test, afterEach, beforeAll, afterAll } from "vitest";
+import { spawn } from "node:child_process";
+import { buildSidecar, removeBuild } from "./real_sidecar.ts";
 import { createInterface } from "node:readline";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,7 +57,6 @@ import { createSyncEngine } from "../src/sync/sync_engine.ts";
 import { openDatabase } from "../src/persistence/database.ts";
 import { loadOrCreateIdentity } from "../src/network/sync_runtime.ts";
 
-const REPO = join(import.meta.dirname, "..");
 
 const START = Date.UTC(2026, 8, 1, 12, 0, 0);
 const END = Date.UTC(2026, 8, 1, 13, 0, 0);
@@ -558,12 +558,14 @@ async function runSidecar(
 
 describe("Pkg3 B: raw sidecar stdio validation battery (rebuilt dist)", () => {
   let dir: string;
+  let bundle = "";
 
   beforeAll(() => {
     // REQUIRED probe hygiene: the raw path must exercise the CURRENT
-    // sources — rebuild dist/sidecar.mjs before spawning it.
-    execFileSync("npm", ["run", "sidecar:build"], { cwd: REPO, stdio: "inherit" });
-  });
+    // sources — build a private bundle from them (TD-082).
+    bundle = buildSidecar("pkg3");
+  }, 180_000);
+  afterAll(() => removeBuild("pkg3"));
 
   afterEach(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -572,7 +574,6 @@ describe("Pkg3 B: raw sidecar stdio validation battery (rebuilt dist)", () => {
   test("adversarial battery rejected over raw stdio; adjacent valid ops land; state exact", async () => {
     dir = mkdtempSync(join(tmpdir(), "tide-pkg3-e2e-"));
     const dbPath = join(dir, "tide.db");
-    const bundle = join(REPO, "dist", "sidecar.mjs");
     const line = (id: number, op: string, args: unknown): string =>
       JSON.stringify({ id, op, args });
 
