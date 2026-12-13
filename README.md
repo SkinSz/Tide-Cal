@@ -154,8 +154,8 @@ Whether AI can genuinely help build something like Tide — rather than merely g
 
 | Platform | Status |
 |---|---|
-| 🐧 **Linux** | **0.1.1 released** (`.deb` and `.rpm` on the [releases page](https://github.com/SkinSz/Tide-Cal/releases)) |
-| 🪟 **Windows** | Working build, first release planned with 0.2.0 |
+| 🐧 **Linux** | Working build |
+| 🪟 **Windows** | Working build |
 | 🤖 **Android** | Planned, not started yet |
 
 | Version | Focus | Status |
