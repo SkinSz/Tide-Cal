@@ -13,8 +13,8 @@
 <p align="center">
   <a href="https://github.com/SkinSz/Tide-Cal/releases"><img src="https://img.shields.io/github/v/release/SkinSz/Tide-Cal?style=flat-square&color=7c3aed&label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Linux-released-0d9488?style=flat-square&logo=linux&logoColor=white" alt="Linux: released">
-  <img src="https://img.shields.io/badge/Windows-in%20testing-5b21b6?style=flat-square" alt="Windows: in testing">
-  <img src="https://img.shields.io/badge/P2P%20sync-0.2.0%20in%20testing-115e59?style=flat-square" alt="Peer-to-peer sync: 0.2.0 in testing">
+  <img src="https://img.shields.io/badge/Windows-released-0d9488?style=flat-square" alt="Windows: released">
+  <img src="https://img.shields.io/badge/P2P%20sync-0.2.0-115e59?style=flat-square" alt="Peer-to-peer sync: 0.2.0">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-source--available%2C%20non--commercial-4c1d95?style=flat-square" alt="License: source-available, non-commercial"></a>
 </p>
 
@@ -46,7 +46,7 @@
 </table>
 
 <p align="center"><sub>
-  Screenshots: the 0.2.0 development build on Linux, with fictional sample appointments. Windows uses the same interface.
+  Screenshots: Tide 0.2.0 on Linux, with fictional sample appointments. Windows uses the same interface.
 </sub></p>
 
 ---
@@ -101,7 +101,7 @@ Whether AI can genuinely help build something like Tide — rather than merely g
 <table>
   <tr>
     <th width="50%">✅ Released in 0.1.1 (Linux)</th>
-    <th width="50%">🧪 New in 0.2.0 (in testing)</th>
+    <th width="50%">✅ New in 0.2.0 (Linux, Windows)</th>
   </tr>
   <tr>
     <td valign="top">
@@ -154,14 +154,14 @@ Whether AI can genuinely help build something like Tide — rather than merely g
 
 | Platform | Status |
 |---|---|
-| 🐧 **Linux** | **0.1.1 released** (`.deb` and `.rpm` on the [releases page](https://github.com/SkinSz/Tide-Cal/releases)) |
-| 🪟 **Windows** | Working build, first release planned with 0.2.0 |
+| 🐧 **Linux** | **0.2.0 released** (`.deb` and `.rpm` on the [releases page](https://github.com/SkinSz/Tide-Cal/releases)) |
+| 🪟 **Windows** | **0.2.0 released** (installer on the [releases page](https://github.com/SkinSz/Tide-Cal/releases)) |
 | 🤖 **Android** | Planned, not started yet |
 
 | Version | Focus | Status |
 |---|---|---|
 | **0.1.1** | Standalone calendar | ✅ Released (Linux) |
-| **0.2.0** | Peer-to-peer synchronization, Windows | 🧪 Implemented, in final testing on Linux and Windows |
+| **0.2.0** | Peer-to-peer synchronization, Windows | ✅ Released (Linux, Windows) |
 
 Tide is still evolving and should not yet be considered production-ready.
 
@@ -235,13 +235,14 @@ Architecture and design documents are in [`docs/`](docs/), including the [archit
 |---|---|
 | Calendar views, appointments, repeating appointments, reminders | ✅ Released in 0.1.1 |
 | `.ics` import/export | ✅ Released in 0.1.1 |
-| Local network discovery, pairing, peer-to-peer sync | 🧪 0.2.0, in testing |
-| Conflict view | 🧪 0.2.0, in testing |
-| Windows release | 🧪 0.2.0, in testing |
+| Local network discovery, pairing, peer-to-peer sync | ✅ Released in 0.2.0 |
+| Conflict view | ✅ Released in 0.2.0 |
+| Windows release | ✅ Released in 0.2.0 |
 | Android client | 📝 Planned |
 | Multiple calendars / categories | 📝 Planned |
 | Multi-language support | 📝 Planned |
-| Themes and color palettes | 📝 Planned |
+| Light and Dark theme | ✅ Released in 0.2.0 |
+| More color palettes | 📝 Planned |
 
 ---
 
