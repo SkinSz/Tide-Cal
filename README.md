@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/SkinSz/Tide-Cal/releases"><img src="https://img.shields.io/github/v/release/SkinSz/Tide-Cal?style=flat-square&color=7c3aed&label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Linux-released-0d9488?style=flat-square&logo=linux&logoColor=white" alt="Linux: released">
-  <img src="https://img.shields.io/badge/Windows-in%20testing-5b21b6?style=flat-square" alt="Windows: in testing">
+  <img src="https://img.shields.io/badge/Windows-in%20testing-5b21b6?style=flat-square" alt="Windows: released">
   <img src="https://img.shields.io/badge/P2P%20sync-0.2.0%20in%20testing-115e59?style=flat-square" alt="Peer-to-peer sync: 0.2.0 in testing">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-source--available%2C%20non--commercial-4c1d95?style=flat-square" alt="License: source-available, non-commercial"></a>
 </p>
