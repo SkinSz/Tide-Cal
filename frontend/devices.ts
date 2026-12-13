@@ -110,6 +110,38 @@ function setBusy(b: boolean): void {
 function setOfferPending(pending: boolean): void {
   const btn = document.getElementById("btn-pairing-cancel");
   if (btn) btn.hidden = !pending;
+  const copy = document.getElementById("btn-pairing-copy");
+  if (copy) copy.hidden = !pending;
+  const status = document.getElementById("pairing-copy-status");
+  if (status) status.textContent = "";
+}
+
+/** True while the clipboard may still hold the shown code (it carries a one-time secret). */
+let codeOnClipboard = false;
+
+/** Best effort: empty the clipboard when the offer ends, so the secret does not linger there. */
+function forgetCopiedCode(): void {
+  if (!codeOnClipboard) return;
+  codeOnClipboard = false;
+  navigator.clipboard?.writeText("").catch(() => {});
+}
+
+/** Copy the shown code so it can be moved to the other device. */
+async function copyPairingCode(): Promise<void> {
+  const out = el<HTMLTextAreaElement>("pairing-code-out");
+  const status = document.getElementById("pairing-copy-status");
+  if (!out?.value) return;
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(out.value);
+    ok = true;
+  } catch {
+    // WebKitGTK may refuse the async clipboard; the selection copy still works.
+    out.select();
+    ok = document.execCommand("copy");
+  }
+  if (ok) codeOnClipboard = true;
+  if (status) status.textContent = ok ? "Copied." : "Select the code and press Ctrl+C.";
 }
 
 /**
@@ -142,6 +174,7 @@ function clearShownCode(): void {
   const out = el<HTMLTextAreaElement>("pairing-code-out");
   if (out) out.value = "";
   setOfferPending(false);
+  forgetCopiedCode();
 }
 
 /**
@@ -201,6 +234,8 @@ async function renderDeviceInfo(): Promise<void> {
     const info = await syncOp<DeviceInfo>("device_info");
     // DC-28 §4.7: the short id, a complete token (no "...", TD-032).
     el<HTMLElement>("self-device-id").textContent = shortId(info.device_id);
+    // The id is for telling devices apart when asked; it stays out of the line itself.
+    el<HTMLElement>("self-device-name").title = `Device id ${shortId(info.device_id)}`;
     // Owner (smoke test 2026-08-27): the listening port is dev noise —
     // hidden from the UI (still available in logs/debug).
     const portEl = el<HTMLElement>("self-listen-port");
@@ -214,6 +249,10 @@ async function renderDeviceInfo(): Promise<void> {
         info.paired_peers.length,
         { startFresh: () => startFreshRequest(syncOp) },
       );
+      // A warning needs to be seen first; without one, Start fresh waits under "Recovery".
+      const warned = Boolean(info.restore_warning || info.identity_mismatch);
+      const slot = document.getElementById(warned ? "start-fresh-slot-top" : "devices-recovery");
+      if (slot !== null && sfHost.parentElement !== slot) slot.appendChild(sfHost);
     }
     // Batch B (design 2.2.7): a plain line only above 500 entries; it appears after a forged-name flood, never in honest use.
     if (sfHost !== null) {
@@ -222,8 +261,8 @@ async function renderDeviceInfo(): Promise<void> {
         line = document.createElement("p");
         line.id = "clock-keys-line";
         line.className = "muted";
-        sfHost.after(line);
       }
+      sfHost.after(line); // follows the Start fresh block wherever it moved
       const keys = info.device_clock_keys ?? 0;
       line.hidden = keys <= 500;
       line.textContent =
@@ -421,7 +460,10 @@ export function initDevices(): void {
       dlg().showModal();
       void renderDeviceInfo();
       // A code still shown from before: check whether it is still valid.
-      if (el<HTMLTextAreaElement>("pairing-code-out")?.value) void pollOffer();
+      if (el<HTMLTextAreaElement>("pairing-code-out")?.value) {
+        setOfferPending(true); // Copy/Cancel return with the still-shown code; the poll clears a dead one
+        void pollOffer();
+      }
     });
   document
     .getElementById("devices-close")
@@ -435,6 +477,9 @@ export function initDevices(): void {
   document
     .getElementById("btn-pairing-cancel")
     ?.addEventListener("click", () => void cancelPairingOffer());
+  document
+    .getElementById("btn-pairing-copy")
+    ?.addEventListener("click", () => void copyPairingCode());
   document
     .getElementById("btn-rename-self")
     ?.addEventListener("click", () => void openOwnNameEditor());

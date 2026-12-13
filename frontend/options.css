@@ -62,7 +62,7 @@ html {
   display: flex;
   flex-direction: column;
 }
-.options-content h2 { margin: 0 0 6px; font-size: 1.05rem; }
+.options-content h2 { margin: 0 0 6px; font-size: 1.25rem; }
 .options-content .muted { color: var(--muted); font-size: 0.8rem; margin: 0 0 14px; }
 
 .opt-field {
@@ -89,7 +89,7 @@ html {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-.opt-hint { font-size: 0.72rem; color: var(--muted); line-height: 1.45; max-width: 460px; }
+.opt-hint { font-size: max(0.78rem, 12px); color: var(--muted); line-height: 1.45; max-width: 460px; }
 
 /* Footer: error + Save/Cancel */
 .options-footer {

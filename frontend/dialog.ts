@@ -269,6 +269,12 @@ function syncRepeatVisibility(): void {
   field<HTMLDivElement>("ev-every-wrap").hidden = freq === "NONE";
   field<HTMLDivElement>("ev-until-wrap").hidden = freq === "NONE";
   field<HTMLDivElement>("ev-byday-row").hidden = freq !== "WEEKLY";
+  // Until is required for a repeat; an empty date field looks like a value, so say so.
+  const untilHint = document.getElementById("ev-until-hint");
+  if (untilHint) {
+    untilHint.hidden =
+      !on || freq === "NONE" || field<HTMLInputElement>("ev-until").value !== "";
+  }
   const preview = document.getElementById("ev-rule-preview");
   if (!preview) return;
   if (!on || freq === "NONE") {
@@ -310,6 +316,19 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
     everyWrap.hidden = true;
     bydayRow.hidden = true;
     syncRepeatVisibility();
+    // Owner rule (2026-09-22): a ticked Repeat never sits next to "Does not
+    // repeat". Show the pattern in words instead of the unusable dropdown.
+    field<HTMLDivElement>("ev-repeat-row").hidden = true;
+    const hint = document.getElementById("ev-until-hint");
+    if (hint) hint.hidden = true;
+    const fixed = document.getElementById("ev-rule-fixed");
+    if (fixed) {
+      const words = describeRule(currentSeries.recurrenceRule);
+      // describeRule falls back to the raw rule text; never show that to the user.
+      const said = words === currentSeries.recurrenceRule ? "Repeats in a custom pattern" : words;
+      fixed.textContent = `${said}. This pattern can't be changed here; Tide keeps it as it is.`;
+      fixed.hidden = false;
+    }
     return;
   }
   repeatSel.disabled = false;
@@ -649,6 +668,9 @@ function openFor(date: Date, existing?: CalendarEvent): void {
   repeatSel.disabled = false;
   const noneOpt = repeatSel.querySelector<HTMLOptionElement>('option[value="NONE"]');
   if (noneOpt) noneOpt.disabled = false;
+  field<HTMLDivElement>("ev-repeat-row").hidden = false;
+  const fixedRule = document.getElementById("ev-rule-fixed");
+  if (fixedRule) fixedRule.hidden = true;
   clearRuleDraft();
   syncRepeatVisibility();
   syncRecurrenceLine(existing);
@@ -798,8 +820,10 @@ export function initDialog(): void {
       // next to a dropdown reading "Does not repeat" — that combination is
       // contradictory. The cleared draft starts at DAILY; the user picks a
       // different FREQ from there if they want one.
-      if (field<HTMLSelectElement>("ev-repeat").value === "NONE") {
-        field<HTMLSelectElement>("ev-repeat").value = "DAILY";
+      // A disabled dropdown means a pattern the builder can't show: it stays as stored.
+      const sel = field<HTMLSelectElement>("ev-repeat");
+      if (sel.value === "NONE" && !sel.disabled) {
+        sel.value = "DAILY";
       }
     } else {
       clearRuleDraft();

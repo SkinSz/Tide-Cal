@@ -272,8 +272,15 @@ export function expandSeriesEvents(
   return out;
 }
 
+// Drawn icons (one stroke family) instead of emoji, which WebKit renders as
+// colour pictograms that ignore the theme. Constant markup, never user data.
+const ICON_REPEAT =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>';
+const ICON_EDITED =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+
 /**
- * Append the read-only recurrence indicator to a chip: 🔁 glyph + tooltip
+ * Append the read-only recurrence indicator to a chip: repeat icon + tooltip
  * with the plain-language rule (raw RRULE fallback), plus a "changed
  * occurrence" marker when overrides exist (DC-12 §2.2).
  * `occurrence` (set on series-expansion chips) scopes the ✎ marker to THAT
@@ -290,14 +297,14 @@ function decorateRecurrence(
   const badge = recurrenceBadge(info);
   const glyph = document.createElement("span");
   glyph.className = "recurrence-glyph";
-  glyph.textContent = badge.glyph;
+  glyph.innerHTML = ICON_REPEAT;
   glyph.title = badge.tooltip;
   chip.appendChild(glyph);
   const showOverride = occurrence ? occurrence.edited : badge.hasOverride;
   if (showOverride) {
     const marker = document.createElement("span");
     marker.className = "override-marker";
-    marker.textContent = "✎";
+    marker.innerHTML = ICON_EDITED;
     marker.title = badge.tooltip;
     chip.appendChild(marker);
   }
@@ -324,6 +331,7 @@ function eventChip(
   // Every occurrence chip carries the 🔁 glyph + tooltip (occurrence metadata
   // scopes the ✎ "changed occurrence" marker to the overridden occurrence).
   decorateRecurrence(chip, ev, series, occurrenceOf(ev));
+  chip.title += "\nDouble-click to open";
   // UX contract (owner rule): single-click SELECTS, double-click OPENS the
   // edit dialog. Never open on single click. Delete key deletes (with the
   // dialog's two-step confirm), drag moves (week view).
@@ -429,6 +437,7 @@ function disarmDelete(chip: HTMLElement): void {
       : `${fmtTime(ev.startMs)} ${ev.title}`;
     chip.title = ev.title;
     decorateRecurrence(chip, ev, seriesLookup ?? new Map(), occurrenceOf(ev));
+    chip.title += "\nDouble-click to open";
   }
 }
 
@@ -683,13 +692,17 @@ function dayColumn(
 
   const list = document.createElement("div");
   list.className = "day-events";
-  for (const ev of events.filter((e) => {
-    const s = new Date(e.startMs);
-    const en = new Date(e.endMs - 1);
-    return s <= endOfDay(cell.date) && en >= startOfDay(cell.date);
-  })) {
-    const chip = eventChip(ev, ev.allDay || !sameDay(new Date(ev.startMs), cell.date), series);
-    list.appendChild(chip);
+  const dayEvents = events
+    .filter((e) => {
+      const s = new Date(e.startMs);
+      const en = new Date(e.endMs - 1);
+      return s <= endOfDay(cell.date) && en >= startOfDay(cell.date);
+    })
+    .map((ev) => ({ ev, banner: ev.allDay || !sameDay(new Date(ev.startMs), cell.date) }))
+    // Whole-day banners first, then by start time (the list arrives in storage order).
+    .sort((a, b) => Number(b.banner) - Number(a.banner) || a.ev.startMs - b.ev.startMs || a.ev.endMs - b.ev.endMs);
+  for (const { ev, banner } of dayEvents) {
+    list.appendChild(eventChip(ev, banner, series));
   }
   col.appendChild(list);
   wireDayKeyboard(col, cell);
@@ -1121,7 +1134,9 @@ function findTabStopDay(root: Element): HTMLElement | null {
 function wireDayKeyboard(col: HTMLElement, cell: DayCell): void {
   const isStop = sameDay(cell.date, tabStopDate);
   col.tabIndex = isStop ? 0 : -1;
-  col.setAttribute("role", "button");
+  // A group, not a button: a button's children are hidden from screen
+  // readers, which made every appointment inside the day unreachable.
+  col.setAttribute("role", "group");
   col.setAttribute("aria-label", dayLabelFor(cell));
   // Only the selected day's appointments are in the Tab order.
   eachDescendant(col, (c) => {

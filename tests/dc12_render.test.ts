@@ -295,7 +295,7 @@ describe("DC-12 render: calendar expands recurring series", () => {
 // ---------------------------------------------------------------------------
 
 describe("DC-12 render: occurrence chips carry glyph + tooltip, honour overrides", () => {
-  test("every rendered occurrence chip has the 🔁 glyph and a 'Recurring' tooltip", async () => {
+  test("every rendered occurrence chip has the repeat icon and a 'Recurring' tooltip", async () => {
     const { ev, baseDay } = dailyBase();
     events = [ev];
     seriesRows = [dailySeriesRow()];
@@ -307,7 +307,7 @@ describe("DC-12 render: occurrence chips carry glyph + tooltip, honour overrides
       const chip = chips[0]!;
       const glyph = chip.querySelector(".recurrence-glyph");
       expect(glyph, `glyph on day +${i}`).toBeDefined();
-      expect(glyph!.textContent).toBe("🔁");
+      expect((glyph as unknown as { innerHTML: string }).innerHTML).toContain("<svg");
       expect(glyph!.title.startsWith("Recurring — ")).toBe(true);
       expect(chip.title.startsWith("Recurring — ")).toBe(true);
     }

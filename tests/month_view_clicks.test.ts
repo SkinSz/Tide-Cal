@@ -391,10 +391,10 @@ function tabStop(grid: DomEl): { col: DomEl; index: number } {
 }
 
 describe("keyboard: days and appointments without a mouse", () => {
-  test("exactly one day is the tab stop, and it is a labelled button", async () => {
+  test("exactly one day is the tab stop, and it is a labelled group (its appointments stay visible to screen readers)", async () => {
     const grid = await renderMonth();
     const { col } = tabStop(grid);
-    expect(col.getAttribute("role")).toBe("button");
+    expect(col.getAttribute("role")).toBe("group");
     expect(col.getAttribute("aria-label")).toMatch(/\d{4}/);
   });
 

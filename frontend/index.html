@@ -37,7 +37,7 @@
         <span class="sync-errors-label"><span class="badge-glyph" aria-hidden="true">⛔ </span>Sync errors (<span id="sync-errors-count">0</span>)</span>
       </button>
       <span id="editing-off-line" class="muted" hidden></span>
-      <button id="btn-new" title="New event (N)" data-default-title="New event (N)">+ New event</button>
+      <button id="btn-new" class="primary" title="New event (N)" data-default-title="New event (N)">+ New event</button>
       <div class="seg">
         <button id="btn-month" aria-pressed="true" title="Month view (M)">Month</button>
         <button id="btn-week" aria-pressed="false" title="Week view (W)">Week</button>
@@ -55,15 +55,15 @@
       </div>
       <div class="menu-section">
         <h3>Calendar data</h3>
-        <button id="menu-import" title="Import events from an .ics file">
-          Import .ics…
+        <button id="menu-import" title="Add appointments from a calendar file (.ics)">
+          Import calendar file…
         </button>
-        <button id="menu-export">Export .ics…</button>
+        <button id="menu-export" title="Save your calendar as a calendar file (.ics)">Export calendar file…</button>
       </div>
       <!-- Owner request 2026-11-14: Devices moved here from the toolbar;
            Options reachable from the window, not only from the tray. -->
       <div class="menu-section">
-        <h3>Tide</h3>
+        <h3>Sync &amp; settings</h3>
         <button id="btn-devices" title="Pairing, paired devices and sync">Devices &amp; sync…</button>
         <button id="menu-conflicts" title="Appointments changed on two devices at once">Conflicts…</button>
         <button id="menu-sync-errors" title="Changes that could not be applied">Sync errors…</button>
@@ -77,7 +77,7 @@
       <div class="dlg-body">
         <h2 id="dialog-title">New event</h2>
         <label>Title
-          <input id="ev-title" required maxlength="200" />
+          <input type="text" id="ev-title" required maxlength="200" />
         </label>
         <label>Description
           <textarea id="ev-desc" rows="2"></textarea>
@@ -150,6 +150,7 @@
               <input type="date" id="ev-until" />
             </label>
           </div>
+          <p id="ev-rule-fixed" class="recurrence-info" hidden></p>
           <div id="ev-byday-row" hidden>
             <span class="byday-buttons" id="ev-byday">
               <button type="button" class="byday-toggle" data-day="MO" aria-label="Monday" aria-pressed="false">M</button>
@@ -161,6 +162,7 @@
               <button type="button" class="byday-toggle" data-day="SU" aria-label="Sunday" aria-pressed="false">S</button>
             </span>
           </div>
+          <p id="ev-until-hint" class="muted" hidden>Choose the last date of this series.</p>
           <p id="ev-rule-preview" class="recurrence-info" hidden></p>
         </div>
         <menu>
@@ -200,34 +202,50 @@
 
     <dialog id="devices-dialog">
       <div class="dlg-body devices-dlg">
-        <h2>Devices &amp; Sync</h2>
+        <h2>Devices &amp; sync</h2>
         <div class="devices-self">
           <span class="devices-self-line">This device: <strong id="self-device-name">…</strong>
             <button type="button" id="btn-rename-self">Rename</button>
-            <span class="muted">(id <span id="self-device-id">…</span>)</span></span>
+            <span class="device-id" hidden>(id <span id="self-device-id">…</span>)</span></span>
           <div id="self-name-editor"></div>
-          <div id="start-fresh-block"></div>
+          <!-- A restore warning moves the Start fresh block up here (devices.ts); otherwise it sits under "Recovery". -->
+          <div id="start-fresh-slot-top"></div>
           <span class="muted">listening on port <span id="self-listen-port">…</span></span>
         </div>
+        <h3>Pair another device</h3>
         <div class="pairing-grid">
           <fieldset>
-            <legend>Pair from this device</legend>
+            <legend>Start here…</legend>
+            <ol class="pairing-steps">
+              <li>Create a code on this device.</li>
+              <li>Copy it to the other device.</li>
+              <li>There, paste it under “…or enter a code”.</li>
+            </ol>
             <button type="button" id="btn-pairing-show" class="primary">Create code</button>
             <div id="pairing-step-show">
-              <textarea id="pairing-code-out" rows="8" readonly placeholder="Click “Create code” to generate a pairing code."></textarea>
-              <p class="muted">On the other device, open Devices &amp; sync and paste this code under “Enter pairing code”.</p>
-              <button type="button" id="btn-pairing-cancel" hidden>Cancel offer</button>
+              <textarea id="pairing-code-out" rows="5" readonly placeholder="The code appears here."></textarea>
+              <div class="pairing-code-actions">
+                <button type="button" id="btn-pairing-copy" hidden>Copy code</button>
+                <span id="pairing-copy-status" class="muted" role="status"></span>
+                <span class="spacer"></span>
+                <button type="button" id="btn-pairing-cancel" hidden>Cancel offer</button>
+              </div>
             </div>
           </fieldset>
           <fieldset>
-            <legend>Enter pairing code</legend>
-            <textarea id="pairing-code-in" rows="4" placeholder="Paste the pairing code from the other device."></textarea>
+            <legend>…or enter a code</legend>
+            <p class="muted pairing-in-help">Paste the code you created on your other device.</p>
+            <textarea id="pairing-code-in" rows="5" placeholder="Paste the code here."></textarea>
             <button type="button" id="btn-pairing-accept">Pair device</button>
           </fieldset>
         </div>
         <h3>Paired devices</h3>
         <div id="peers-list"></div>
         <button type="button" id="btn-paired-devices">Manage paired devices…</button>
+        <section id="devices-recovery">
+          <h3>Recovery</h3>
+          <div id="start-fresh-block"></div>
+        </section>
         <div id="devices-busy" hidden class="muted">Working…</div>
         <div id="firewall-notice" hidden class="muted">
           <span id="firewall-notice-text"></span>
