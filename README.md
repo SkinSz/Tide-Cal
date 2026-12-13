@@ -211,7 +211,7 @@ Synchronization needs the devices to be on the same local network. Nothing is se
 ## Known limitations
 
 - **Restoring a device from a backup is not supported.** If a device was restored from a backup or a copy of its data folder, use **Start fresh** in *Devices & sync*: the device gets a new identity and receives your calendar again from your other paired devices. Tide tries to detect a restore and warns you, but detection is best-effort.
-- **Unpairing removes only the direct link.** To remove a device completely, unpair it on each of your devices.
+- **Unpairing removes only the direct pairing link.** To remove a device completely, unpair it on every one of your devices.
 - **Interface language:** English only for now.
 
 ---
