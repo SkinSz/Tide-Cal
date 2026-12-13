@@ -861,3 +861,25 @@ dialog label.check select { padding-right: 26px; }
 #restore-banner button { color: #fff; border-color: rgba(255, 255, 255, 0.7); }
 #restore-banner button:hover { background: rgba(255, 255, 255, 0.15); }
 #restore-banner .muted { color: #fff; }
+
+/* Light theme: the whole-day column is a pale tint so the day's other
+   appointments stay readable (owner 2026-12-13, option a). */
+:root[data-theme="light"] .allday-banner {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  color: var(--accent);
+  opacity: 1;
+}
+/* Month view never cuts off appointments: rows share the window height but
+   never shrink below their own list (main scrolls instead). minmax(6rem, auto)
+   capped rows at 6rem in a short window, hiding appointments. */
+#calendar-grid:not(.week) { grid-auto-rows: minmax(min-content, 1fr); }
+#calendar-grid:not(.week) .day-col { min-height: 6rem; }
+/* Room for the Close button's focus ring inside the scrolling body. */
+#sync-errors-dialog .dlg-body { padding-right: 4px; padding-bottom: 4px; }
+/* An empty Until shows no date at all: WebKit's grey placeholder date (today)
+   looked like a value. The parts reappear while the field has focus. */
+#ev-until.is-empty:not(:focus)::-webkit-datetime-edit,
+#ev-until.is-empty:not(:focus)::-webkit-datetime-edit-month-field,
+#ev-until.is-empty:not(:focus)::-webkit-datetime-edit-day-field,
+#ev-until.is-empty:not(:focus)::-webkit-datetime-edit-year-field,
+#ev-until.is-empty:not(:focus)::-webkit-datetime-edit-text { color: transparent; }

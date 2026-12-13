@@ -126,10 +126,11 @@ function field(id: string): HTMLInputElement {
   return document.getElementById(id) as HTMLInputElement;
 }
 
-function showErr(msg: string): void {
+function showErr(msg: string, ok = false): void {
   const el = document.getElementById("options-error");
   if (!el) return;
   el.hidden = false;
+  el.classList.toggle("ok", ok);
   el.textContent = msg;
 }
 
@@ -273,9 +274,9 @@ async function saveSettings(): Promise<void> {
   }
   await applyGeneralLive(pending);
   if (Number(field("opt-backlog").value) !== Number(field("opt-backlog").dataset.savedAtLoad ?? "0")) {
-    showErr("Saved. The backlog limit takes effect after you restart Tide.");
+    showErr("Saved. The backlog limit takes effect after you restart Tide.", true);
   } else {
-    showErr("Saved.");
+    showErr("Saved.", true);
   }
   void refreshSavedMarker();
 }
@@ -328,6 +329,9 @@ function initNav(): void {
       document.querySelectorAll<HTMLElement>(".options-category").forEach((sec) => {
         sec.hidden = sec.dataset.categoryContent !== target;
       });
+      // Each page opens at its top, and About (read-only) shows no Save/Cancel.
+      document.querySelector(".options-content")?.scrollTo(0, 0);
+      document.querySelector(".options-footer")?.classList.toggle("read-only", target === "about");
       clearErr();
     });
   });

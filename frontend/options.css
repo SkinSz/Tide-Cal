@@ -73,7 +73,7 @@ html {
   max-width: 420px;
 }
 .opt-label { font-size: 0.82rem; font-weight: 600; }
-.opt-field input {
+.opt-field input:not([type="radio"]) {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -82,7 +82,7 @@ html {
   font-size: 0.85rem;
   width: 140px;
 }
-.opt-field input:focus { outline: 1px solid var(--accent); }
+.opt-field input:not([type="radio"]):focus { outline: 1px solid var(--accent); }
 .options-nav-item:focus-visible,
 .options-footer button:focus-visible,
 .opt-radio input:focus-visible {
@@ -139,3 +139,9 @@ html {
   cursor: pointer;
 }
 .opt-radio input { margin: 0; }
+
+/* A confirmation, not an error: the footer line reads "Saved." in the normal text colour. */
+#options-error.ok { color: var(--muted); }
+/* About has nothing to save. */
+.options-footer.read-only #options-save,
+.options-footer.read-only #options-cancel { visibility: hidden; }

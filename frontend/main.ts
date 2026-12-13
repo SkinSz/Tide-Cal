@@ -23,14 +23,15 @@ if ("__TAURI_INTERNALS__" in globalThis) {
   void (async () => {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const shell = await invoke<{ general_theme?: string; general_time_format?: string }>(
-        "get_settings",
-      );
-      if (shell.general_theme === "light" || shell.general_theme === "dark") {
-        setTheme(shell.general_theme);
+      // The shell answers with dotted keys (`general.theme`), see settingsFromShell.
+      const shell = await invoke<Record<string, unknown>>("get_settings");
+      const theme = shell["general.theme"];
+      const timeFormat = shell["general.time_format"];
+      if (theme === "light" || theme === "dark") {
+        setTheme(theme);
       }
-      if (shell.general_time_format === "12h" || shell.general_time_format === "24h") {
-        setTimeFormat(shell.general_time_format);
+      if (timeFormat === "12h" || timeFormat === "24h") {
+        setTimeFormat(timeFormat);
         void render();
       }
     } catch (err) {

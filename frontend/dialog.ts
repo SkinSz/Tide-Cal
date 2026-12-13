@@ -270,6 +270,8 @@ function syncRepeatVisibility(): void {
   field<HTMLDivElement>("ev-until-wrap").hidden = freq === "NONE";
   field<HTMLDivElement>("ev-byday-row").hidden = freq !== "WEEKLY";
   // Until is required for a repeat; an empty date field looks like a value, so say so.
+  const untilInput = field<HTMLInputElement>("ev-until");
+  untilInput.classList.toggle("is-empty", untilInput.value === "");
   const untilHint = document.getElementById("ev-until-hint");
   if (untilHint) {
     untilHint.hidden =

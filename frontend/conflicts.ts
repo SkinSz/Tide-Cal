@@ -913,6 +913,7 @@ async function renderList(): Promise<void> {
   listEl.replaceChildren();
   if (items.length === 0) {
     listEl.replaceChildren(emptyNote("No unresolved conflicts."));
+    detailEl.replaceChildren(); // nothing to select, so no "select a conflict" hint
     return;
   }
   const o = runtimeFormatOptions();
