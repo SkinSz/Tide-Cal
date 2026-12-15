@@ -1502,6 +1502,7 @@ export function quarantineRecord(
   // DC-07 G.4: the identity predicate (one definition, record_limits.usableOrigin) sets the origin columns; the bytes
   // of the row are charged to the origin, else to the delivering peer's unattributed bucket.
   const usable = usableOrigin(opts.rawRecord);
+  const rawText = JSON.stringify(opts.rawRecord);
   if (usable !== null) {
     // A duplicate-different-content warning is deduped only against its own
     // kind (an earlier row of another reason for the same (origin, seq)
@@ -1518,6 +1519,12 @@ export function quarantineRecord(
       )
       .get(usable.origin, usable.seq, WAITING_ON_CHANGE_REASON, sameKindOnly ? 1 : 0, DUPLICATE_DIFFERENT_CONTENT_REASON);
     if (existing !== undefined) return; // already quarantined: exactly one row
+  } else if ((opts.rawRecord as { tide_stub?: unknown } | null)?.tide_stub === undefined) {
+    // No usable origin: no skip row either, so the peer is asked for it again every session. Only the identical text
+    // is the same record. A stub without identity holds just a size, which two different records can share.
+    const existing = prep(db, "SELECT 1 FROM quarantine WHERE origin_device_id IS NULL AND raw_record = ? LIMIT 1")
+      .get(rawText);
+    if (existing !== undefined) return;
   }
   prep(db, `
     INSERT INTO quarantine
@@ -1526,7 +1533,7 @@ export function quarantineRecord(
     opts.reason,
     Date.now(),
     opts.senderDeviceId,
-    JSON.stringify(opts.rawRecord),
+    rawText,
     usable?.origin ?? null,
     usable?.seq ?? null,
     usable?.origin ?? `unattributed:${opts.deliveredBy ?? opts.senderDeviceId}`,

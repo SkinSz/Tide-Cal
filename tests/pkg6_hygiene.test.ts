@@ -235,6 +235,28 @@ describe("Pkg6 item 5 (F-5): quarantine re-delivery never creates a second row",
     }
   });
 
+  test("no usable origin (old-format id): the identical record is listed once, also after a skip; any difference is a new row", () => {
+    const db = openDatabase({ path: join(mkDir(), "t.db") });
+    try {
+      const old = { ...raw, device_id: "dev-f6d77e6c-1560-4dcc-b153-a9fa2f9260f6", change_id: "dev-f6d77e6c-1560-4dcc-b153-a9fa2f9260f6:2" };
+      const add = (rawRecord: unknown): void =>
+        quarantineRecord(db, { reason: "invalid_change_record:bad_id", senderDeviceId: "s", rawRecord, deliveredBy: "p" });
+      add(old);
+      add(old);
+      expect(countQuarantined(db)).toBe(1);
+      db.prepare("UPDATE quarantine SET resolved_at_hlc = 1, resolved_reason = 'user_deleted'").run();
+      add(old);
+      expect(countQuarantined(db), "a skipped record does not come back").toBe(1);
+      add({ ...old, payload: { value: { title: "other" } } });
+      expect(countQuarantined(db), "different content is never hidden").toBe(2);
+      add({ tide_stub: "too_large", size: 200000 });
+      add({ tide_stub: "too_large", size: 200000 });
+      expect(countQuarantined(db), "stubs without identity may be different records").toBe(4);
+    } finally {
+      db.close();
+    }
+  });
+
   test("engine-level: invalid record re-delivered across sessions after frontier advance -> 1 row", async () => {
     const core = new EventCore(join(mkDir(), "tide.db"), testDeviceId("core"));
     try {
