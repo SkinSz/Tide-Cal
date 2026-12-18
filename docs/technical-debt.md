@@ -182,6 +182,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-146 | Lost key file with a kept database: the schema 16 upgrade could re-trust devices the user removed | OPEN | TD-145 |
 | TD-147 | After a mistaken unpair the device must start fresh before it can be paired again | OPEN | TD-089, TD-145 |
 | TD-148 | Automatic sync: small known limits (queued second session, inbound sessions outside the per-peer lock, debounce minimum) | OPEN | - |
+| TD-149 | Android port: building plan and first spike | OPEN | - |
 
 Count per status:
 
@@ -1375,3 +1376,9 @@ Count per status:
 - **Title:** Automatic sync (start, changes made on this device, a device appearing on the network) is built with a few accepted limits. (a) Automatic attempts that find a session to the same device running are queued and start after it, so a manual Sync now can wait for one extra queued attempt. (b) Sessions started by the other device are not under the per-device lock, so one inbound and one outgoing session with the same device can overlap. (c) The sidecar accepts a change delay from 1 second, while the settings window allows 5 seconds. (d) The periodic background sweep, a network-change trigger and a trigger when the window comes to the front are not built; a change that could not be delivered waits for the next trigger.
 - **Priority:** 2/10 — LOW (no data is lost; delivery can be late)
 - **Status:** OPEN. Low debt. See the sync scheduling contract for the planned triggers.
+
+## TD-149 — Android port: building plan and first spike
+- **ID:** TD-149
+- **Title:** Tide has no Android build. The building plan is in [TD-149_android_port.md](TD-149_android_port.md): the recommended way to run the TypeScript core on a phone (Node as a library built from official source, with an embedded QuickJS core as the fallback), the changes per area, fourteen work packages (0 to 13) starting with a device spike that decides the core question; the core runs in its own private Android process, the platform rules for background work, reminders, local network and keys, a store release guide, and the open questions for the owner. Nothing is built; the research found no blocker, but the core on a real phone is not yet proven.
+- **Priority:** 5/10 — MEDIUM (a planned platform; no existing user is affected)
+- **Status:** OPEN. Plan written 2026-12-17, revised twice on 2026-12-18 after independent builder-side reviews. Next step: work package 0 (spike on a real phone). Owner questions are in section 8.2 of the plan.
