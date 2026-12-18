@@ -20,6 +20,8 @@ interface TideSettings {
   general_locale: string;
   /** Desktop notification for new conflicts / sync errors (owner 2026-11-23). */
   general_notify_attention: boolean;
+  /** A minimized window goes to the tray (Windows and X11). */
+  general_minimize_to_tray: boolean;
 }
 
 const DEFAULTS: TideSettings = {
@@ -31,6 +33,7 @@ const DEFAULTS: TideSettings = {
   general_time_format: "24h",
   general_locale: "system",
   general_notify_attention: true,
+  general_minimize_to_tray: false,
 };
 
 /**
@@ -51,6 +54,7 @@ const FLAT_TO_SHELL: Record<string, string> = {
   general_time_format: "general.time_format",
   general_locale: "general.locale",
   general_notify_attention: "general.notify_attention",
+  general_minimize_to_tray: "general.minimize_to_tray",
 };
 
 /** Shell -> frontend: accept the dotted IPC keys (fall back to flat keys). */
@@ -190,6 +194,58 @@ async function loadSettings(): Promise<void> {
   )) {
     radio.checked = radio.value === (notify ? "on" : "off");
   }
+  const minimize = document.getElementById("opt-minimize-to-tray") as HTMLInputElement | null;
+  if (minimize) minimize.checked = current.general_minimize_to_tray === true;
+  await loadAutostart();
+}
+
+type AutostartMode = "off" | "window" | "hidden";
+
+interface AutostartInfo {
+  mode: AutostartMode;
+  switched_off: boolean;
+  manual_line: string | null;
+  writable: boolean;
+}
+
+/** The mode the window showed when it opened; Save only writes the entry when it changed. */
+let autostartAtLoad: AutostartMode = "off";
+/** Switched off in the system: saving the shown choice must write it again (A.5.4). */
+let autostartSwitchedOff = false;
+/** The user clicked a start-with-the-computer choice: only then may Save undo a system switch-off (A.5.4). */
+let autostartTouched = false;
+
+function autostartRadios(): HTMLInputElement[] {
+  return [...document.querySelectorAll<HTMLInputElement>('input[name="opt-autostart"]')];
+}
+
+/** The start-with-the-computer entry is the only record of the choice: read it from the system. */
+async function loadAutostart(): Promise<void> {
+  if (!(await hasTauri())) return;
+  const note = document.getElementById("opt-autostart-note");
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const info = await invoke<AutostartInfo>("get_autostart");
+    autostartAtLoad = info.mode;
+    autostartSwitchedOff = info.switched_off;
+    autostartTouched = false;
+    for (const radio of autostartRadios()) {
+      radio.onclick = () => { autostartTouched = true; }; // click also fires on the already-selected choice
+      radio.checked = radio.value === info.mode;
+      radio.disabled = !info.writable;
+    }
+    const lines: string[] = [];
+    if (info.switched_off) {
+      lines.push("This was switched off in your system settings. Choose an option and save to switch it on again.");
+    }
+    if (info.manual_line) {
+      lines.push(`Your desktop does not start programs by itself. Add this line to its startup settings: ${info.manual_line}`);
+    }
+    if (!info.writable) lines.push("Available in the installed app only.");
+    if (note) note.textContent = lines.join(" ");
+  } catch (err) {
+    if (note) note.textContent = `Could not read the start-up setting: ${String(err)}`;
+  }
 }
 
 /** Read the General radios into the pending settings (defaults if unset). */
@@ -212,6 +268,8 @@ function readGeneral(pending: TideSettings): void {
     'input[name="opt-notify-attention"]:checked',
   );
   pending.general_notify_attention = notify?.value !== "off";
+  const minimize = document.getElementById("opt-minimize-to-tray") as HTMLInputElement | null;
+  pending.general_minimize_to_tray = minimize?.checked === true;
 }
 
 /**
@@ -267,6 +325,14 @@ async function saveSettings(): Promise<void> {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("set_settings", { settings: settingsToShell(pending) });
+      const chosen = document.querySelector<HTMLInputElement>('input[name="opt-autostart"]:checked');
+      const mode = chosen?.value as AutostartMode | undefined;
+      if (mode && !chosen?.disabled && (mode !== autostartAtLoad || (autostartSwitchedOff && autostartTouched && mode !== "off"))) {
+        await invoke("set_autostart", { mode });
+        autostartAtLoad = mode;
+        autostartSwitchedOff = false;
+        autostartTouched = false;
+      }
     } catch (err) {
       showErr(`Failed to save settings: ${String(err)}`);
       return;

@@ -210,3 +210,100 @@ D9 (DECIDED, owner 2026-08-31): The options window is a SEPARATE window
     growth as settings accumulate.
 D8 (OPEN, implementation detail, non-blocking): polling cadence for the
     SYNCING state (§3.2).
+
+==================================================
+APPENDIX A — AMENDMENT 2026-12-17: MINIMIZE TO TRAY, AUTO-START, ONE INSTANCE
+==================================================
+Status: APPROVED by project owner (2026-12-17). The four choices in A.8 are decided.
+
+Replaces: 2.2 and D3 (close always hides), 2.3 and 4.6 (fallback without a
+tray), "auto-start-on-login management" in 1 and 7, and the open Windows
+auto-start item of DC-15 4.2. Adds settings to DC-20. DC-15 D7 (no systemd
+unit, auto-start only when asked for) stays.
+
+A.1 THE WINDOW IS NEVER LOST
+    A.1.1 One check, "a tray can show Tide now", decides every hide. Windows:
+          always true. Linux: true while org.kde.StatusNotifierWatcher has an
+          owner and IsStatusNotifierHostRegistered is true. The state follows
+          D-Bus signals; it is not polled.
+    A.1.2 If the tray disappears while the window is hidden, the window is
+          shown at once.
+
+A.2 CLOSE BUTTON (X)
+    With a tray: hide, as today. Without: minimize. In both cases Tide keeps
+    running, with reminders and sync. Quit stays in the tray menu and in the
+    in-app menu.
+
+A.3 MINIMIZE TO TRAY
+    A.3.1 Options, General: "Minimize to tray", off by default.
+    A.3.2 When on and a tray is there, a minimized window is hidden. This
+          works on Windows and X11.
+    A.3.3 Under native Wayland an app is not told that it was minimized
+          (xdg-shell). There minimize stays a normal minimize. The setting
+          says so in plain words and no other button is added.
+
+A.4 ONE INSTANCE
+    A.4.1 A second start for the same data folder ends before it opens the
+          database or starts the backend, and the running window is shown
+          and focused. A second start with --hidden shows nothing.
+    A.4.2 Reason (measured 2026-12-17, two backends of 0.2.0 on one
+          database): the data stayed intact and synced correctly, but under
+          load 337 of 840 saves failed with "database is locked", a reminder
+          was shown twice, and the second backend could not accept syncs.
+    A.4.3 A development build and an installed build have different data
+          folders and may run side by side.
+    A.4.4 If the guard itself cannot be set up (for example no session bus),
+          Tide starts normally and logs it.
+
+A.5 AUTO-START
+    A.5.1 Options, General: "Start Tide with the computer": Off (default) /
+          On, with window / On, hidden in the tray.
+    A.5.2 Linux: one file com.tide.app.desktop in the user's XDG autostart
+          folder ($XDG_CONFIG_HOME/autostart, else ~/.config/autostart), with
+          the quoted absolute program path, TryExec, and --hidden for the
+          third choice.
+    A.5.3 Windows: one value "Tide" in
+          HKCU\Software\Microsoft\Windows\CurrentVersion\Run. No
+          administrator rights, no scheduled task.
+    A.5.4 That entry is the only record of the choice; there is no second
+          copy in the settings file. If the user switched it off in the
+          system (Task Manager, desktop settings), Options shows that, and
+          Tide does not switch it on again by itself.
+    A.5.5 If the program path changed (update, move), the entry is corrected
+          at the next start and keeps its choice. Development builds never
+          write an entry.
+    A.5.6 Uninstalling on Windows removes the value; an update keeps it. On
+          Linux TryExec makes a left-over entry harmless.
+    A.5.7 Sway, Hyprland and i3 do not read autostart entries by themselves.
+          There, Options shows the line to add to the desktop's own
+          configuration.
+
+A.6 HIDDEN START
+    A.6.1 With --hidden the window is not shown when a tray is there.
+    A.6.2 At login Tide can start before the tray. It then waits for the
+          tray to appear, at most 30 seconds, and shows the window if none
+          came. The calendar, reminders and sync run from the start.
+    A.6.3 Any other start shows the window.
+
+A.7 TESTS (block merge)
+    R1 decision table for close, minimize and hidden start, with and without
+       a tray, per platform
+    R2 a tray that appears, disappears and returns on a private session bus:
+       the window is never hidden without one
+    R3 two real starts on one data folder: one backend, the first window is
+       shown; also when both start at the same moment
+    R4 desktop entry and registry value: written, read back, changed,
+       removed; paths with spaces, quotes and percent signs; switched off by
+       the system; program path changed
+    R5 a settings file from 0.2.0 loads unchanged with the new default
+    R6 Windows uninstall removes the value, an update keeps it
+    Manual acceptance (owner): KDE on Wayland and Windows, each with login,
+    X, minimize and a second start.
+
+A.8 DECISIONS
+    Decided by the owner 2026-12-17: minimize to tray off by default; normal
+    minimize under Wayland; auto-start off by default with three choices;
+    X without a tray minimizes.
+    Technical: no auto-start plugin (it does not see a system switch-off and
+    needs a newer toolkit), Run value instead of Startup folder or Task
+    Scheduler, the entry as the only record.

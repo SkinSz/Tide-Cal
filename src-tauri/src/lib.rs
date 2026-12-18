@@ -30,7 +30,12 @@
 //   §6    persistence = ~/.config/tide/config.toml (DC-15 §3.2 layout),
 //         fail-open on malformed files (defaults), env vars win.
 
+mod autostart;
 mod logfile;
+mod one_instance;
+#[cfg(target_os = "linux")]
+mod tray_host;
+mod window_policy;
 mod sidecar;
 mod supervisor;
 // Step A (TD-113) test wiring only: compiled just with --features supervision_tests.
@@ -308,6 +313,25 @@ fn plain_sync_error(raw: &str, device_name: &str) -> String {
 /// Tray "Sync now" menu item handle, so the shell can grey it during flight.
 struct TraySyncItem(Mutex<Option<MenuItem<tauri::Wry>>>);
 
+/// DC-19 A.1.1: "a tray can show Tide now". Windows: always. Linux: kept live by tray_host.
+struct TrayState(AtomicBool);
+
+/// DC-19 A.3.1: the saved "Minimize to tray" choice, read by the window handler.
+struct MinimizeToTray(AtomicBool);
+
+fn tray_available(app: &AppHandle) -> bool {
+    app.try_state::<TrayState>().map(|s| s.0.load(Ordering::SeqCst)).unwrap_or(false)
+}
+
+/// Show, un-minimize and focus the main window (tray "Open Tide", a second start, tray loss).
+fn show_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DC-20 settings: persistence in ~/.config/tide/config.toml (DC-15 §3.2
 // layout; non-secret only), env-var-wins precedence, fail-open on malformed
@@ -348,6 +372,9 @@ struct TideSettings {
         rename = "general.notify_attention"
     )]
     general_notify_attention: bool,
+    /// General category (DC-19 A.3.1): a minimized window goes to the tray. Off by default.
+    #[serde(default, rename = "general.minimize_to_tray")]
+    general_minimize_to_tray: bool,
 }
 
 fn default_general_notify_attention() -> bool {
@@ -378,6 +405,7 @@ impl Default for TideSettings {
             general_time_format: "24h".to_string(),
             general_locale: "system".to_string(),
             general_notify_attention: true,
+            general_minimize_to_tray: false,
         }
     }
 }
@@ -798,6 +826,9 @@ async fn set_settings(
     settings: TideSettings,
 ) -> Result<TideSettings, String> {
     let clamped = settings.clamped();
+    if let Some(flag) = app.try_state::<MinimizeToTray>() {
+        flag.0.store(clamped.general_minimize_to_tray, Ordering::SeqCst);
+    }
     // Save and send happen under CONFIG_WRITE_LOCK (as push_saved_device_name does), so a restart
     // replay can never push an older value over a newer save. The lock is taken once here and the
     // write below does not take it again. The sidecar call never waits on this lock.
@@ -1771,11 +1802,7 @@ fn build_tray(app: &tauri::AppHandle) -> Result<(), String> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open-tide" => {
                 // §4.1: show + focus; always enabled. Best-effort under Wayland (§5.4).
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
+                show_main(app);
             }
             "sync-now" => {
                 if let Err(e) = trigger_sync_now(app) {
@@ -1848,6 +1875,46 @@ fn open_options_window(app: &tauri::AppHandle) {
 #[tauri::command]
 async fn open_options(app: tauri::AppHandle) {
     open_options_window(&app);
+}
+
+/// DC-19 A.5: what Options shows for "Start Tide with the computer".
+#[derive(Serialize)]
+struct AutostartInfo {
+    mode: autostart::Mode,
+    switched_off: bool,
+    /// A.5.7: the line to add on desktops that do not read autostart files.
+    manual_line: Option<String>,
+    /// A.5.5: a development build never writes an entry.
+    writable: bool,
+}
+
+fn autostart_info() -> Result<AutostartInfo, String> {
+    let st = autostart::state(autostart::platform_store()?.as_ref())?;
+    let exe = autostart::entry_exe(&effective_exe_path());
+    Ok(AutostartInfo {
+        mode: st.mode,
+        switched_off: st.switched_off,
+        manual_line: autostart::manual_line(
+            &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            &exe,
+        ),
+        writable: !autostart::is_development_build(&exe),
+    })
+}
+
+#[tauri::command]
+fn get_autostart() -> Result<AutostartInfo, String> {
+    autostart_info()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn set_autostart(mode: autostart::Mode) -> Result<AutostartInfo, String> {
+    let exe = autostart::entry_exe(&effective_exe_path());
+    if autostart::is_development_build(&exe) {
+        return Err("Starting with the computer is only available in the installed app.".to_string());
+    }
+    autostart::set(autostart::platform_store()?.as_ref(), &exe, mode)?;
+    autostart_info()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1953,15 +2020,6 @@ pub fn run() {
             // to the persistent log (and stdout in a debug build).
             log::info!("shell build {}", env!("TIDE_BUILD_COMMIT"));
 
-            // DC-19 §2.3: tray-less desktop (no StatusNotifier support) —
-            // degrade to a normal windowed app, never make the app
-            // unreachable. The in-app toolbar carries the same actions.
-            if let Err(e) = build_tray(app.handle()) {
-                log::warn!(
-                    "tray unavailable ({e}); continuing as a normal windowed app (DC-19 §2.3)"
-                );
-            }
-
             // The sidecar owns the authoritative TS domain-core database.
             // Dev-profile isolation (2026-09-07): the data dir derives from
             // profile_id() — a debug build operates entirely inside
@@ -1972,6 +2030,94 @@ pub fn run() {
                 .map(|p| p.join(profile_id()))
                 .unwrap_or(data_dir);
             std::fs::create_dir_all(&data_dir)?;
+
+            // DC-19 A.4: one instance per data folder, decided BEFORE the database is opened or the
+            // backend started (two backends on one database lose saves). A guard that cannot be set
+            // up never blocks the start (A.4.4).
+            let hidden_flag = std::env::args().any(|a| a == "--hidden");
+            match one_instance::acquire(&data_dir) {
+                one_instance::Outcome::Second => {
+                    if !hidden_flag && !one_instance::ask_first_to_show(&data_dir) {
+                        log::warn!("another Tide is running but did not answer");
+                    }
+                    log::info!("another Tide already uses this data folder; this start ends here");
+                    std::process::exit(0);
+                }
+                one_instance::Outcome::First(guard) => {
+                    let h = app.handle().clone();
+                    guard.serve(move || {
+                        let h2 = h.clone();
+                        let _ = h.run_on_main_thread(move || show_main(&h2));
+                    });
+                    app.manage(guard);
+                }
+                one_instance::Outcome::Unavailable(e) => {
+                    log::warn!("one-instance guard unavailable ({e}); starting normally");
+                }
+            }
+
+            // DC-19 A.1/A.6: the tray state, the saved minimize choice, and the first show.
+            app.manage(TrayState(AtomicBool::new(cfg!(windows))));
+            app.manage(MinimizeToTray(AtomicBool::new(
+                load_settings(app.handle()).general_minimize_to_tray,
+            )));
+            #[cfg(target_os = "linux")]
+            {
+                let h = app.handle().clone();
+                // The watch lives as long as the process.
+                let _ = tray_host::watch(move |ok| {
+                    if let Some(s) = h.try_state::<TrayState>() {
+                        s.0.store(ok, Ordering::SeqCst);
+                    }
+                    let visible = h
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(true);
+                    if window_policy::tray_change_shows(ok, visible) {
+                        log::info!("tray gone while the window was hidden: showing the window");
+                        show_main(&h);
+                    }
+                });
+            }
+            if window_policy::shows_at_start(hidden_flag) {
+                show_main(app.handle());
+            } else {
+                // A.6.2: login can come before the tray; wait for it, then show if none came.
+                let h = app.handle().clone();
+                let _ = std::thread::Builder::new().name("tide-hidden-start".into()).spawn(move || {
+                    std::thread::sleep(window_policy::HIDDEN_START_WAIT);
+                    let h2 = h.clone();
+                    let _ = h.run_on_main_thread(move || {
+                        let visible = h2
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(true);
+                        if window_policy::deadline_shows(tray_available(&h2), visible) {
+                            log::info!("no tray after the wait: showing the window");
+                            show_main(&h2);
+                        }
+                    });
+                });
+            }
+            // A.5.5: the entry follows the program path; a development build never writes one.
+            let exe = autostart::entry_exe(&effective_exe_path());
+            if !autostart::is_development_build(&exe) {
+                match autostart::platform_store().and_then(|s| autostart::reconcile(s.as_ref(), &exe)) {
+                    Ok(true) => log::info!("start-with-the-computer entry now points to {exe}"),
+                    Ok(false) => {}
+                    Err(e) => log::warn!("start-with-the-computer entry not checked: {e}"),
+                }
+            }
+
+            // DC-19 §2.3: tray-less desktop (no StatusNotifier support) —
+            // degrade to a normal windowed app, never make the app
+            // unreachable. The in-app toolbar carries the same actions.
+            if let Err(e) = build_tray(app.handle()) {
+                log::warn!(
+                    "tray unavailable ({e}); continuing as a normal windowed app (DC-19 §2.3)"
+                );
+            }
+
             let db_path = data_dir.join("tide-domain.db");
 
             // DC-21 (pkg10 review F1): manage the browse service BEFORE the
@@ -2286,14 +2432,44 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // DC-19 §2.2: closing the main window HIDES it. Quit is
-            // exclusively a menu action (§4.4); the process and sidecar stay
-            // alive. (Tray-less fallback §4.6 MAY instead quit on close;
-            // this build keeps hide always — the in-app Quit entry remains
-            // the fallback exit.)
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            // DC-19 A.2: closing the main window hides it to the tray, or minimizes it when no
+            // tray can show it again; Tide keeps running either way. Quit is a menu action (§4.4).
+            // A.3: with the setting on, a minimized window goes to the tray (Windows and X11).
+            let is_main = window.label() == "main";
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if !is_main {
+                        let _ = window.hide();
+                        return;
+                    }
+                    match window_policy::close_action(tray_available(window.app_handle())) {
+                        window_policy::CloseAction::Hide => {
+                            let _ = window.hide();
+                        }
+                        window_policy::CloseAction::Minimize => {
+                            let _ = window.minimize();
+                        }
+                    }
+                }
+                WindowEvent::Resized(_) if is_main => {
+                    let app = window.app_handle();
+                    let setting = app
+                        .try_state::<MinimizeToTray>()
+                        .map(|s| s.0.load(Ordering::SeqCst))
+                        .unwrap_or(false);
+                    if setting
+                        && window_policy::minimize_hides(
+                            window_policy::platform(),
+                            setting,
+                            tray_available(app),
+                            window.is_minimized().unwrap_or(false),
+                        )
+                    {
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2318,6 +2494,8 @@ pub fn run() {
             export_ics,
             import_ics,
             open_options,
+            get_autostart,
+            set_autostart,
             shell_build_info
         ])
         .run(tauri::generate_context!())
@@ -2420,6 +2598,39 @@ max_incremental_backlog = 1000.0
         assert!(out.contains(r#""general.notify_attention" = false"#));
         let back: TideSettings = toml::from_str(&out).expect("re-parse");
         assert!(!back.general_notify_attention);
+    }
+
+    // R5 (DC-19 A.3.1): a settings file written by 0.2.0 (no minimize key) loads unchanged
+    // and gets the new default, off; every old value survives a save of the new struct.
+    #[test]
+    fn r5_a3_1_settings_file_from_0_2_0_loads_with_minimize_off() {
+        let v020 = r#"
+sync_debounce_seconds = 20.0
+sweep_interval_minutes = 7.0
+max_concurrent_sessions = 2.0
+max_incremental_backlog = 5000.0
+"general.theme" = "light"
+"general.time_format" = "12h"
+"general.locale" = "de"
+"general.notify_attention" = false
+device_name = "Laptop"
+"#;
+        let s: TideSettings = toml::from_str(v020).expect("0.2.0 file parses");
+        assert!(!s.general_minimize_to_tray);
+        assert!(!TideSettings::default().general_minimize_to_tray);
+        assert_eq!(
+            (s.sync_debounce_seconds, s.sweep_interval_minutes, s.max_concurrent_sessions, s.max_incremental_backlog),
+            (20.0, 7.0, 2.0, 5000.0)
+        );
+        assert_eq!((s.general_theme.as_str(), s.general_time_format.as_str(), s.general_locale.as_str()), ("light", "12h", "de"));
+        assert!(!s.general_notify_attention);
+        let kept = settings_text_keeping_device_name(Some(v020), &s).expect("save keeps device name");
+        assert!(kept.contains("Laptop"));
+        let mut on = s.clone();
+        on.general_minimize_to_tray = true;
+        let text = toml::to_string_pretty(&on).unwrap();
+        assert!(text.contains(r#""general.minimize_to_tray" = true"#));
+        assert!(toml::from_str::<TideSettings>(&text).unwrap().general_minimize_to_tray);
     }
 
     #[test]

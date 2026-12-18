@@ -29,6 +29,16 @@ tauri-plugin-log = "2"
 mdns-sd = { version = "0.21.0", optional = true }
 tauri-plugin-dialog = "2.7.3"
 
+# One-instance lock (unix) and the tray-host watch (Linux); the Run value (Windows).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
 [features]
 # mdns is DEFAULT-ON as of 2026-11-13 (owner decision, bug #1b): without
 # browse the sidecar has no live endpoint source, so manual "Sync now"

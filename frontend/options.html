@@ -105,6 +105,29 @@
             </label>
             <span class="opt-hint">Tells you when appointments changed on two devices at once, or when changes from another device couldn't be applied. At most one message of each kind every 15 minutes. Appointment reminders are not affected.</span>
           </fieldset>
+          <div class="opt-field">
+            <label class="opt-radio">
+              <input type="checkbox" id="opt-minimize-to-tray" />
+              <span>Minimize to tray</span>
+            </label>
+            <span class="opt-hint">A minimized window goes to the tray instead of the taskbar. Works on Windows and on X11 desktops. Under Wayland an app is not told that its window was minimized, so there the minimize button stays a normal minimize; use the close button, which sends Tide to the tray.</span>
+          </div>
+          <fieldset class="opt-field opt-choice" id="opt-autostart-group">
+            <legend class="opt-label">Start Tide with the computer</legend>
+            <label class="opt-radio">
+              <input type="radio" name="opt-autostart" value="off" />
+              <span>Off</span>
+            </label>
+            <label class="opt-radio">
+              <input type="radio" name="opt-autostart" value="window" />
+              <span>On, with window</span>
+            </label>
+            <label class="opt-radio">
+              <input type="radio" name="opt-autostart" value="hidden" />
+              <span>On, hidden in the tray</span>
+            </label>
+            <span class="opt-hint" id="opt-autostart-note"></span>
+          </fieldset>
         </section>
         <section class="options-category" data-category-content="about" hidden>
           <h2>About</h2>
