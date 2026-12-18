@@ -74,6 +74,17 @@ describe("options window and shell wiring (A.3.1, A.5.1)", () => {
   const ts = read("frontend/options.ts");
   const lib = read("src-tauri/src/lib.rs");
 
+  it("shows a window hidden while minimized: un-minimize before show (A.3, A.4)", () => {
+    const body = lib.slice(lib.indexOf("fn show_main("), lib.indexOf("fn show_main(") + 600);
+    expect(body.indexOf("win.unminimize()")).toBeGreaterThan(-1);
+    expect(body.indexOf("win.unminimize()")).toBeLessThan(body.indexOf("win.show()"));
+  });
+
+  it("chooses XWayland on a Wayland desktop before GTK starts (A.3.3)", () => {
+    expect(lib.indexOf("window_policy::xwayland_backend(")).toBeGreaterThan(-1);
+    expect(lib.indexOf("window_policy::xwayland_backend(")).toBeLessThan(lib.indexOf("tauri::Builder::default()"));
+  });
+
   it("has the minimize checkbox and the three start choices", () => {
     expect(html).toContain('id="opt-minimize-to-tray"');
     for (const v of ["off", "window", "hidden"]) {

@@ -19,6 +19,13 @@ pub enum CloseAction {
     Minimize,
 }
 
+/// A.3.3: on a Wayland desktop Tide runs through XWayland, the only way it is told about a
+/// minimize. Only when XWayland is there (DISPLAY set) and the launch did not choose a backend.
+/// The value is "x11,wayland": if XWayland cannot be reached after all, GTK falls back to Wayland.
+pub fn xwayland_backend(wayland: bool, display: bool, backend_chosen: bool) -> Option<&'static str> {
+    (wayland && display && !backend_chosen).then_some("x11,wayland")
+}
+
 pub fn platform() -> Platform {
     if cfg!(windows) {
         return Platform::Windows;
@@ -113,6 +120,14 @@ mod tests {
         assert!(!minimize_hides(LinuxWayland, true, true, true), "A.3.3");
         assert!(!minimize_hides(Windows, false, true, true), "A.3.1 off by default");
         assert!(!minimize_hides(LinuxX11, true, false, true), "never hide without a tray");
+    }
+
+    #[test]
+    fn a3_3_wayland_desktop_uses_xwayland_with_fallback() {
+        assert_eq!(xwayland_backend(true, true, false), Some("x11,wayland"));
+        assert_eq!(xwayland_backend(true, false, false), None, "no XWayland: native Wayland");
+        assert_eq!(xwayland_backend(true, true, true), None, "a chosen GDK_BACKEND is kept");
+        assert_eq!(xwayland_backend(false, true, false), None, "X11 desktop: nothing to change");
     }
 
     #[test]

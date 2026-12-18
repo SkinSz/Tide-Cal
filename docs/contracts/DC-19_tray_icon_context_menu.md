@@ -239,8 +239,13 @@ A.3 MINIMIZE TO TRAY
     A.3.2 When on and a tray is there, a minimized window is hidden. This
           works on Windows and X11.
     A.3.3 Under native Wayland an app is not told that it was minimized
-          (xdg-shell). There minimize stays a normal minimize. The setting
-          says so in plain words and no other button is added.
+          (xdg-shell). So on a Wayland desktop Tide runs through XWayland
+          when it is available (DISPLAY set) and the launch did not choose
+          a GTK backend itself; the backend list "x11,wayland" falls back to
+          native Wayland if XWayland cannot be reached. Only under native
+          Wayland does minimize stay a normal minimize. The setting says so
+          in plain words and no other button is added. (Amended by the
+          owner 2026-12-18.)
 
 A.4 ONE INSTANCE
     A.4.1 A second start for the same data folder ends before it opens the

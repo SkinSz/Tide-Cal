@@ -326,8 +326,10 @@ fn tray_available(app: &AppHandle) -> bool {
 /// Show, un-minimize and focus the main window (tray "Open Tide", a second start, tray loss).
 fn show_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
+        // Un-minimize first: GTK keeps "minimized" across a hide, and a window shown still
+        // minimized is sent straight back to the tray by the minimize rule (A.3).
         let _ = win.unminimize();
+        let _ = win.show();
         let _ = win.set_focus();
     }
 }
@@ -1945,6 +1947,17 @@ pub fn run() {
             _ => {}
         }
     }
+    // DC-19 A.3.3 (owner 2026-12-18): on a Wayland desktop run through XWayland, so a minimize
+    // is reported and "Minimize to tray" works; native Wayland stays the fallback. Set before
+    // any GTK init, while the process is still single-threaded.
+    #[cfg(target_os = "linux")]
+    if let Some(b) = window_policy::xwayland_backend(
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("DISPLAY").is_some(),
+        std::env::var_os("GDK_BACKEND").is_some(),
+    ) {
+        std::env::set_var("GDK_BACKEND", b);
+    }
     // TD-011 bug 4 (window X / titlebar buttons hard to click on Wayland):
     // verified upstream, not ours — tao's client-side decorations on Wayland
     // stop the titlebar buttons from receiving hover/click events
@@ -2056,6 +2069,7 @@ pub fn run() {
                 }
             }
 
+            log::info!("display: {:?}, GDK_BACKEND={:?}", window_policy::platform(), std::env::var("GDK_BACKEND").ok());
             // DC-19 A.1/A.6: the tray state, the saved minimize choice, and the first show.
             app.manage(TrayState(AtomicBool::new(cfg!(windows))));
             app.manage(MinimizeToTray(AtomicBool::new(
