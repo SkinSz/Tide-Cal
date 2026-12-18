@@ -1,6 +1,6 @@
 # TD-149 — Android port: building plan
 
-Status: PLAN, revision 3 (research 2026-12-17, revised 2026-12-18 twice after independent reads of the plan from the builder's side). Nothing is built. Register entry: [TD-149](technical-debt.md).
+Status: PLAN, revision 4 (research 2026-12-17; revised 2026-12-18 after two independent reads of the plan from the builder's side; owner decisions of section 8.2 applied). Nothing is built. Register entry: [TD-149](technical-debt.md).
 Audience: a builder who knows Rust, Tauri 2, TypeScript and Android, but not this project's history.
 Authority: this plan changes no contract by itself. Section 4.4 lists the contract amendments each work package needs; none may be implemented before its amendment is approved (see `CLAUDE.md`, "Authority").
 
@@ -11,11 +11,13 @@ Evidence labels used throughout:
 - **INFERRED**: follows from observed facts, not tested.
 - **HYPOTHESIS**: plausible, must be tested; work package 0 tests the ones that matter most.
 
-Size scale (no calendar estimates where they cannot be justified): **S** = at most 3 files, no new subsystem; **M** = one new subsystem or 4 to 10 files; **L** = a new subsystem across Rust, Kotlin and TypeScript, or an open-ended device test loop. Calendar time fixed by someone else (store reviews, the closed-test period) is given in days and cited.
+Size scale (no calendar estimates where they cannot be justified): **S** = at most 3 files, no new subsystem; **M** = one new subsystem or 4 to 10 files; **L** = a new subsystem across Rust, Kotlin and TypeScript, or an open-ended device test loop. Calendar time fixed by someone else is given in days and cited.
+
+What changed in revision 4 (owner decisions, section 8.2): pairing by typed code **and** QR code in version 1 (new WP 13); distribution only as a signed APK on the GitHub releases page, with no Google Play account and no developer-verification account (section 7 rewritten, accepted risk stated); the project's own signing key with two offline backups; minimum Android version 12 (API 31); the device matrix and the older-version items were adjusted; Play-only steps were removed.
 
 What changed in revision 3: the lifetime of the core process follows Android's binding rules (no self-timer, no restart loop on fatal exit codes); the SQLite module is loaded by the loader, not by path; background sync no longer closes the core's input; the core starts in a no-Wi-Fi state; the reminder hand-over uses one file per delivered key; the channel uses two separate descriptors; the key-unreadable exit code gets its own supervisor handling; the signing text matches Google's three-key description.
 
-What changed in revision 2: the Node core now runs in its own private Android process (section 3.4, 3.5); version 1 packages, commands and acceptance tests were corrected against the code and the primary sources (section 5); the signing-key question was rechecked (section 7.5, owner question 3).
+What changed in revision 2: the Node core now runs in its own private Android process (section 3.4, 3.5); version 1 packages, commands and acceptance tests were corrected against the code and the primary sources (section 5); the signing-key question was rechecked (section 7.5).
 
 ---
 
@@ -31,26 +33,26 @@ A phone can be one more equal peer of a person's Tide devices: same appointment 
 |---|---|
 | Month and week views, create / edit / delete, repeating appointments, whole-day events, existing conflict screens | It is the product; the core already does it. |
 | Phone layout of every existing screen (section 4.3) | The current UI has fixed desktop widths and no breakpoints. |
-| Sync with the user's other devices on the same Wi-Fi: discovery, pairing by code (typed or pasted), unpair, start fresh, restore detection | Core of the product (DC-05, DC-08..11, DC-27). |
+| Sync with the user's other devices on the same Wi-Fi: discovery, pairing by **QR code or typed code**, unpair, start fresh, restore detection | Core of the product (DC-05, DC-08..11, DC-27). The desktop shows the pairing code also as a QR code, the phone scans it, typing stays as the fallback (WP 13). |
 | Reminders as Android notifications, delivered on time with the app closed (exact alarm, section 6.2) | A calendar without reliable reminders is not usable. |
 | Best-effort background sync about every hour while on Wi-Fi (periodic work), plus sync when the app opens and while it is visible | Keeps reminders for appointments made on another device from going stale. |
 | Open and share `.ics` files | Requested; the import and export code already exists (DC-18, DC-23). |
 | Light / Dark chosen manually (no "follow system" default), text size follows the system font scale, back button behaves like Android apps | Product rules and Android conventions. |
-| A link to the privacy policy inside the app (Options screen) | The store requires it (section 7.1 step 4). |
-| Distribution: Google Play (closed test, then production) and a signed APK on the releases page | Section 7. |
+| Distribution as a signed APK on the GitHub releases page; updates by installing a newer APK over the old one | Decided: no store (section 7). |
+| Minimum Android version 12 (API 31) | Decided (section 8.2). |
 
 ### 1.3 Version 1 leaves out (with reasons)
 
 | Left out | Reason |
 |---|---|
-| Always-on background service with a permanent notification | Needs a foreground service type declared and reviewed in the store, drains battery, and the Play policy bars battery-exemption prompts for a calendar (section 6.1). Revisit after v1 field data. Owner question 2. |
-| Scanning a QR code to pair | Needs the camera permission and a scanner component; pairing by code already works and is the desktop flow. Version 1.1. Owner question 1. |
-| Android Keystore wrapping of the identity key | Desktop does not do it either (key file with mode 0600, `src/network/sync_runtime.ts:60-69`); adding a Keystore key adds a new way to lose the identity inside the restore-detection flow. Version 1.1 (WP 13). |
+| Always-on background service with a permanent notification | Decided (section 8.2): drains battery and shows a permanent notification; a foreground service also needs a declared type (section 6.1). Revisit after v1 field data. |
+| Android Keystore wrapping of the identity key | Desktop does not do it either (key file with mode 0600, `src/network/sync_runtime.ts:60-69`); adding a Keystore key adds a new way to lose the identity inside the restore-detection flow. Version 1.1 (WP 14). |
 | Tablets, foldables, Wear OS, Android TV, widgets, Android Auto | Phone only. The generated manifest declares Android TV support (`LEANBACK_LAUNCHER`); remove it. |
-| 32-bit ABIs (armv7, x86) | Play needs a 64-bit version of every native library; 32-bit adds build and size cost for a small share of devices. Ship `arm64-v8a`; build `x86_64` only for the emulator. INFERRED decision; revisit if testers report 32-bit phones. |
+| 32-bit ABIs (armv7, x86) | 32-bit adds build, test and size cost (a second libnode build) for a small share of devices that run Android 12 or newer. Ship `arm64-v8a`; build `x86_64` only for the emulator. INFERRED decision; revisit if users report 32-bit phones. |
 | Sync over mobile data or the internet | Same-network sync is the project's threat model (DC-05); there is no relay. The app must not burn battery dialling LAN addresses on mobile data (section 6.3). |
 | F-Droid main repository | Not eligible with the current licence (section 7.4). |
-| Target API 37 | Needs the new local-network permission flow (WP 13). Play requires 36 until at least the next August (section 7.1). |
+| Target API 37 | Needs the new local-network permission flow (WP 14). No store forces a target level now; target 36 is the generated default. Android raises the lowest target level it still installs only slowly (INFERRED; not read), so this can wait, but not forever. |
+| Google Play, F-Droid, any store | Decided (section 8.2); the signed APK on the releases page is the only channel. |
 
 ---
 
@@ -62,7 +64,7 @@ Every command below is marked **checked** (run on the research machine, or its s
 
 ### 2.1 Why JDK 21 and not the installed 25
 
-`tauri android init` (Tauri CLI 2.11.4) generates Android Gradle Plugin 8.11.0, Gradle 8.14.3, Kotlin 1.9.25, `compileSdk = 36`, `targetSdk = 36`, `minSdk = 24` (OBSERVED in `gen/android`, experiment E8). Gradle 8.14 runs on Java 24 at most (PROVEN: https://docs.gradle.org/current/userguide/compatibility.html, read 2026-12-17). JDK 25 is therefore not usable with the generated wrapper; install JDK 21 (a full JDK).
+`tauri android init` (Tauri CLI 2.11.4) generates Android Gradle Plugin 8.11.0, Gradle 8.14.3, Kotlin 1.9.25, `compileSdk = 36`, `targetSdk = 36`, `minSdk = 24` (OBSERVED in `gen/android`, experiment E8; WP 1 sets it to 31). Gradle 8.14 runs on Java 24 at most (PROVEN: https://docs.gradle.org/current/userguide/compatibility.html, read 2026-12-17). JDK 25 is therefore not usable with the generated wrapper; install JDK 21 (a full JDK).
 
 ### 2.2 Commands
 
@@ -118,6 +120,8 @@ export CC_x86_64_linux_android=$NDK_BIN/x86_64-linux-android26-clang   AR_x86_64
 # 7. Emulator (untested; check each line)
 ls -l /dev/kvm                                                           # expect crw-rw-rw- (or you are in group kvm)
 avdmanager create avd -n tide16k -k "system-images;android-35;google_apis_ps16k;x86_64"
+sdkmanager "system-images;android-31;google_apis;x86_64"           # Android 12, the minimum version; listed, not installed
+avdmanager create avd -n tide12 -k "system-images;android-31;google_apis;x86_64"
 emulator -avd tide16k -no-snapshot &                                    # then: adb shell getconf PAGE_SIZE  -> 16384
 
 # 8. Project tools
@@ -149,22 +153,20 @@ Plan for 40 GB free for everything. The research machine's scratch space is RAM-
 
 ### 2.4 Hardware
 
-- **A real Android phone is needed**, arm64, Android 14 or newer. WP 0 pass criteria include real-device checks: Doze, reboot, battery restrictions, real Wi-Fi multicast and a 16 KB device (Pixel 8 or newer can boot in 16 KB mode from developer options, per the page-sizes document). A second phone from a maker known for aggressive app killing is needed before WP 12 (section 6.2).
+- **A real Android phone is needed**, arm64, Android 14 or newer. WP 0 pass criteria include real-device checks: Doze, reboot, battery restrictions, real Wi-Fi multicast and a 16 KB device (Pixel 8 or newer can boot in 16 KB mode from developer options, per the page-sizes document). A second phone from a maker known for aggressive app killing is needed before WP 12 (section 6.2). A phone with a working camera is needed for WP 13 (the QR scan); emulators cannot scan a desktop screen.
 - Emulators cannot prove: Wi-Fi multicast to a physical LAN peer, maker battery killers, exact-alarm behaviour on a locked device, flash write speed.
 - A USB cable and `adb` wireless debugging are enough; no rooted device.
 
 ### 2.5 Accounts, money, registrations
 
-| Item | Cost | Needed for | When |
-|---|---|---|---|
-| Google Play developer account | US$25 one time (PROVEN: https://support.google.com/googleplay/android-developer/answer/6112435, read 2026-12-17) | Play release | Register early: identity checks take time (duration not stated by Google) |
-| Government ID and a card in the legal name | - | Play account verification ("may require", same page) | Same |
-| An Android phone with the Play Console mobile app | - | Personal accounts must verify device access before publishing (same page) | Before first publish |
-| 12 people with Google accounts and Android phones, opted in to a closed test for 14 continuous days | - | New personal accounts only (PROVEN: https://support.google.com/googleplay/android-developer/answer/14151465, read 2026-12-17) | Start the 14 days as soon as WP 10 produces a signed bundle |
-| Public web page with the privacy policy | free | Store listing requires a public https policy URL, not a PDF (PROVEN: https://support.google.com/googleplay/android-developer/answer/9859455, read 2026-12-17) | Before first upload |
-| Android Developer Console, Full Distribution | US$25 (https://developer.android.com/developer-verification/guides/faq) | Only if the APK is distributed **without** a Play account | Not needed if the Play account registers the package (section 7.3) |
+**None are needed.** Decided (section 8.2): no Google Play account, no developer-verification account (not even the free limited one), no store.
 
-No other purchase is needed. Android SDK, NDK, Gradle, Kotlin, Tauri and Rust are free and need no sign-up.
+| Item | Cost | Needed for | Note |
+|---|---|---|---|
+| The project's own signing key (a Java keystore file) | free | Signing every APK | Generated once with `keytool`; **two offline backups** and a protected passphrase (section 7.5). Not an account. |
+| GitHub releases page | free (already used for the desktop installers) | Publishing the signed APK with a SHA-256 next to it | Section 7. |
+
+No purchase is needed. Android SDK, NDK, Gradle, Kotlin, Tauri and Rust are free and need no sign-up. The accepted risk of having no verified developer registration is stated in section 7.3.
 
 ---
 
@@ -212,7 +214,7 @@ Criteria: **One core** (same code, so sync behaves identically and the existing 
 | Sync SQLite | Yes: better-sqlite3 cross-built | **No**: command round trips are asynchronous; the core needs synchronous `transaction()` (measured 20,200 calls per 1,000 events) | Yes if Rust supplies a better-sqlite3 look-alike over rusqlite (compiles for Android, PROVEN E9) | Yes, as (a) | n/a |
 | Background (web view gone) | Yes: a bound service in its own process; no UI needed | **No**: the web view is not running; an OPFS database is unreadable for Kotlin/Rust | Yes, in the Rust process | Yes, separate process; child processes of apps are subject to the Android 12+ "phantom process" limit (INFERRED, secondary sources) | Yes |
 | Size | libnode 57 MB zip for 3 ABIs (Node 18) or 90 MB (Node 24 fork); arm64 only is a fraction; full ICU data adds to it; plus `libbetter_sqlite3.so` | Smallest | About +1 to 2 MB engine; plus Rust code | As (a), plus an executable that must be extracted | Small |
-| Store rules | Code is inside the APK: allowed | Allowed | Allowed | Allowed if inside the APK; Android 10 says apps "should load only the binary code that's embedded within an app's APK file" and cannot `execve` files in the app home directory (PROVEN: Android 10 behaviour changes) | Allowed |
+| Install rules (no store) | Code is inside the APK: allowed | Allowed | Allowed | Allowed if inside the APK; Android 10 (a platform rule, not a store rule) says apps "should load only the binary code that's embedded within an app's APK file" and cannot `execve` files in the app home directory (PROVEN: Android 10 behaviour changes) | Allowed |
 | Effort | M-L: own libnode build and JNI loader; a bound service and a socket channel | L: shim layer for fs/net/crypto/SQLite; not recommended | L: host bindings for `fs`, `net`, `crypto`, `Buffer`, timers, `Intl`, Noise, SQLite; changes the frozen Noise decision | M-L: same Node build as (a) plus exec rules | XL |
 | Main risk | Upstream is stale (below); Node is not an Android-supported platform; time-zone data must be built in | Breaks the synchronous model | Behaviour differences between engines; no `WebAssembly`, no `Intl`; a project, not a spike | Exec policy, phantom process killer, 16 KB alignment of an executable | Behavioural drift between platforms |
 
@@ -332,12 +334,12 @@ The extra moving parts are small and testable (WP 0 criterion P10); the lifecycl
 | File dialogs | `plugin-dialog` `open`/`save` | Replace by share and "open with" flows | DC-18, DC-23 |
 | Theme | manual Light/Dark `theme.ts`; `localStorage` cache `main.ts:18-45` | Keep manual; set status and navigation bar colours; edge-to-edge is enforced for apps targeting 35 and up (INFERRED, check in WP 6) | DC-20 |
 | Accessibility | chips focusable (`calendar.ts:338`), buttons partly labelled | Touch targets of at least 48 dp, content descriptions, TalkBack pass; font scale and display size at maximum | - |
-| Privacy policy | none | Options screen shows a "Privacy policy" link that opens the public https page through the host `openUrl` command (WP 3) | - |
-| Capabilities | `capabilities/default.json` lists `dialog:allow-*`, window `main` | Add custom plugin permissions | - |
+| Pairing code | `devices.ts:304-306` shows the offer text (`qr_text`, DC-05 §5.1 calls it the QR payload) in a text box; `devices.ts:320-326` accepts pasted text | The same text is also drawn as a **QR code** on every platform (new, WP 13); on Android a "Scan QR code" button fills the input and starts the same accept call; typing stays as the fallback | DC-05, DC-28 |
+| Capabilities | `capabilities/default.json` lists `dialog:allow-*`, window `main` | Add custom plugin permissions and the scanner's (`barcode-scanner:allow-scan` and the permission commands, WP 13) | - |
 
 ### 4.4 Contract amendments (one list)
 
-DC-05 (pairing UX: code now, QR later; key custody note), DC-07 (data location on Android), DC-11 (multicast lock, NsdManager as fallback, local-network permission), DC-13 (mobile scheduler, process supervision over a channel, `core_exit`), DC-15 (Android packaging and data layout), DC-17 §7A (record the spike outcome), DC-18 and DC-23 (content URIs, share), DC-19 (no tray on Android), DC-20 (options as a screen, phone layout, privacy link), DC-22 (Android delivery by alarm, `reminders_upcoming`, delivered-key hand-over), DC-25 (Android custody, v1.1), DC-26 (refresh on resume), DC-27 (uninstall and new phone wording), DC-28 (device name suggestion). A short new contract, "DC-29 Android platform" (number is a suggestion), should hold the Android-only rules (process model, permissions, manifest, backup rules, background policy) so the others stay short.
+DC-05 and the contract that owns the Devices dialog (pairing UX: QR display on all platforms, QR scan on Android, typed code as fallback; camera permission; key custody note), DC-07 (data location on Android), DC-11 (multicast lock, NsdManager as fallback, local-network permission), DC-13 (mobile scheduler, process supervision over a channel, `core_exit`), DC-15 (Android packaging and data layout), DC-17 §7A (record the spike outcome), DC-18 and DC-23 (content URIs, share), DC-19 (no tray on Android), DC-20 (options as a screen, phone layout), DC-22 (Android delivery by alarm, `reminders_upcoming`, delivered-key hand-over), DC-25 (Android custody, v1.1), DC-26 (refresh on resume), DC-27 (uninstall and new phone wording), DC-28 (device name suggestion). A short new contract, "DC-29 Android platform" (number is a suggestion), should hold the Android-only rules (process model, permissions, manifest, backup rules, background policy) so the others stay short.
 
 ---
 
@@ -345,7 +347,7 @@ DC-05 (pairing UX: code now, QR later; key custody note), DC-07 (data location o
 
 Rules for every package: the section 2.2 baseline (`npm test`, `npx tsc --noEmit`, `cargo check`, `cargo check --target x86_64-pc-windows-gnu`) stays green with the same pass counts; a new frontend-to-backend op needs the three seams (sidecar case, Rust `sync_op` `ALLOWED` list, command in `generate_handler!`) in one commit; new payload fields go into the Rust input struct. A package is not done until its definition-of-done command prints the stated result. Pass thresholds below are team-chosen and are changed only with measured evidence.
 
-Order: **WP 0 first, alone**, together with WP 11 (writing only) and WP 1 (build skeleton, no Node). WP 2 to 6 follow as two or three streams after WP 0 passes.
+Order: **WP 0 first, alone**, together with WP 11 (writing only), WP 1 (build skeleton, no Node) and the desktop half of WP 13 (QR display, no Android dependency). WP 2 to 6 follow as two or three streams after WP 0 passes.
 
 Named safety tests (each lives in the package that introduces the risk): **T-EXIT** (WP 0, WP 3), **T-KEY** (WP 4), **T-REM** (WP 7), **T-CLONE** (WP 5).
 
@@ -385,7 +387,7 @@ Named safety tests (each lives in the package that introduces the risk): **T-EXI
 - **Purpose:** the unchanged Tide shell builds and starts on Android with a stub backend; desktop builds stay as they are.
 - **Files:** `src-tauri/tauri.android.conf.json` (new), `src-tauri/tauri.conf.json` (Android keys only if needed), `src-tauri/gen/android/**` (new, committed except build outputs; the generated folder has its own `.gitignore`), `src-tauri/src/lib.rs` (cfg gates, path helper), `src-tauri/Cargo.toml`, `.github/workflows/android.yml` (build only).
 - **Steps:**
-  1. **Write the platform config first**, then run `npx tauri android init`: `tauri.android.conf.json` with `"bundle": {"resources": {"resources/runtime-node/node.exe": null}, "android": {"minSdkVersion": 26}}` (merge-patch semantics: `null` removes the key, section 4.1). `LICENSE.md` needs no change. Putting `minSdkVersion` in the Tauri config prevents a later regeneration from resetting it to 24. Drop the `LEANBACK` entry from the generated manifest; set `android:allowBackup="false"`.
+  1. **Write the platform config first**, then run `npx tauri android init`: `tauri.android.conf.json` with `"bundle": {"resources": {"resources/runtime-node/node.exe": null}, "android": {"minSdkVersion": 31}}` (merge-patch semantics: `null` removes the key, section 4.1). `LICENSE.md` needs no change. Putting `minSdkVersion` in the Tauri config prevents a later regeneration from resetting it to 24. Version 31 is Android 12, the decided minimum (section 8.2). Drop the `LEANBACK` entry from the generated manifest; set `android:allowBackup="false"`.
   2. Gate with `#[cfg(desktop)]`: tray imports and functions (`lib.rs:105-106,1740-1823,1959`), `unminimize` (`1827`), `set_icon` (`1907`), the close-hides handler (`2288-2297`), options window (`1824-1851`). Expect further compile errors beyond these four; fix them as they appear.
   3. **One path helper** for data, log, config and journal paths: on Android the app's own `getNoBackupFilesDir()` with no parent/profile step (replaces the pattern at `lib.rs:249-254,448-451,467,526,1967-1972` on that target only).
   4. Make the core handle optional until WP 2 (stub returns an empty list).
@@ -437,11 +439,10 @@ Named safety tests (each lives in the package that introduces the risk): **T-EXI
   - `armReminderAlarm(atEpochMs: Long, token: String): Unit` / `cancelReminderAlarm(): Unit`: one exact alarm via `setExactAndAllowWhileIdle`; the receiver reads the cached fire list file (WP 7) so it works with no core.
   - `schedulePeriodicSync(minutes: Int): Unit` / `cancelPeriodicSync()`: WorkManager periodic work (minimum 15 minutes); the worker binds `CoreService` and calls `headlessSync(60)`.
   - `readUri(uri: String): String` (UTF-8, 8 MiB bound as `import_ics`), `writeUri(uri: String, text: String): Long`, `shareFile(name: String, text: String, mime: "text/calendar")`.
-  - `openUrl(url: String): Unit`: `ACTION_VIEW` for the privacy policy link.
-  - `openBatterySettings(): Unit`: `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` only (the direct-exemption intent is not acceptable for a calendar under Play policy, section 6.1).
+  - `openBatterySettings(): Unit`: `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` only (no store policy applies any more, but the direct-exemption prompt is not used in version 1: section 6.1).
   - Events to JS: `tide://android-back`, `tide://android-resume`, `tide://share-in` (`{ uri: String, mime: String }`).
 - **Headless client (`HeadlessSync.kt`)**: used when no activity exists (background job). Inside the service it uses request ids from 10^12: waits for `ping`, sends `network_state`, feeds discovered peers (`NsdManager` events converted to `mdns_event` notifications in the format of `sidecar.rs:249`; last-known endpoints are used when discovery finds nothing), sends `sync_now`, waits for the answer within the budget, then returns from `headlessSync`; the worker unbinds. It **never** closes the core's input (the same input serves the open UI; closing it ends the core, `sidecar_server.ts:2758-2768`). The service closes the core only in `onDestroy`, when no external channel and no job remain. Id routing is in section 3.4, including `"id": null`.
-- **Manifest:** `INTERNET`, `CHANGE_WIFI_MULTICAST_STATE`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `USE_EXACT_ALARM`, **`SCHEDULE_EXACT_ALARM` with `android:maxSdkVersion="32"`** (section 6.2), `RECEIVE_BOOT_COMPLETED`; `<service android:name=".CoreService" android:process=":core" android:exported="false"/>` with no intent filter; receivers for `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, `TIMEZONE_CHANGED`, `TIME_SET`; intent filters for `VIEW` and `SEND` with `text/calendar` and `.ics`; `FileProvider` (already generated).
+- **Manifest:** `INTERNET`, `CHANGE_WIFI_MULTICAST_STATE`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `USE_EXACT_ALARM`, **`SCHEDULE_EXACT_ALARM` with `android:maxSdkVersion="32"`** (section 6.2), `RECEIVE_BOOT_COMPLETED`, `CAMERA` (only for the QR scan, requested at the first tap on "Scan QR code", WP 13); `<service android:name=".CoreService" android:process=":core" android:exported="false"/>` with no intent filter; receivers for `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, `TIMEZONE_CHANGED`, `TIME_SET`; intent filters for `VIEW` and `SEND` with `text/calendar` and `.ics`; `FileProvider` (already generated).
 - **Tests:** instrumented tests on the emulator for each command; **T-EXIT** again at service level: `kill -9` of `:core` and `process.exit` inside the core (code other than 76 to 79) both lead to a clean rebind with no second Node, and a core exit with 77 produces exactly one start and one plain error message, not a loop; an instrumented test that `openChannel()` carries an 8 MiB request without error; manual device checks in WP 12.
 - **Definition of done:** after `npx tauri android build --debug --target x86_64` succeeds, `cd src-tauri/gen/android && ./gradlew :app:connectedUniversalDebugAndroidTest -PabiList=x86_64 -ParchList=x86_64 -PtargetList=x86_64` exit 0 on the emulator (the task name carries the flavor; confirm with `./gradlew :app:tasks --all` in WP 1 and use the recorded name); a debug build starts the core through `startCore` and `list_events` returns.
 - **Size:** L. **Depends on:** WP 0 (pass), WP 1, WP 2. **Parallel:** WP 4, WP 6 on separate files.
@@ -467,7 +468,7 @@ Named safety tests (each lives in the package that introduces the risk): **T-EXI
 
 - **Purpose:** the identity and database can never be cloned silently by a restore or a device transfer, and the cases that cannot be blocked are detected as early as the code allows.
 - **Files:** `gen/android` manifest and `res/xml/data_extraction_rules.xml`, `res/xml/backup_rules.xml`, WP 3 `dataDir`; `scripts/android/check_backup.sh` (new).
-- **Steps:** `android:allowBackup="false"`; `android:dataExtractionRules` excluding every domain from both `<cloud-backup>` and `<device-transfer>`; `android:fullBackupContent` for Android 11 and lower; database, key file and markers in `getNoBackupFilesDir()` (always excluded: PROVEN, https://developer.android.com/identity/data/autobackup, read 2026-12-17). The same page says `allowBackup="false"` may not stop device-to-device transfer on some makers, hence the explicit rules.
+- **Steps:** `android:allowBackup="false"`; `android:dataExtractionRules` excluding every domain from both `<cloud-backup>` and `<device-transfer>`; database, key file and markers in `getNoBackupFilesDir()` (always excluded: PROVEN, https://developer.android.com/identity/data/autobackup, read 2026-12-17). The same page says `allowBackup="false"` may not stop device-to-device transfer on some makers, hence the explicit rules. With minSdk 31 only `dataExtractionRules` (Android 12 and newer) is needed; the older `fullBackupContent` file is not. Decided (section 8.2): Google backup is never used for Tide data; a new phone starts empty and pairs again.
 - **T-CLONE (what the existing code detects, from `startupRestoreChecks`, `sidecar_server.ts:2311-2367`):**
   - (a) An older database with the current `sent_mark` file: start-up warning (`mark > own`), sync paused.
   - (b) A database with a different key and at least one paired peer: mismatch, sync off.
@@ -481,11 +482,11 @@ Named safety tests (each lives in the package that introduces the risk): **T-EXI
 
 - **Purpose:** every existing screen is usable on a phone.
 - **Files:** `frontend/style.css`, `frontend/options.css`, `frontend/index.html`, `frontend/main.ts`, `frontend/menu.ts`, `frontend/calendar.ts`, `frontend/dialog.ts`, `frontend/devices.ts`, `frontend/paired_devices.ts`, `frontend/conflicts.ts`, `frontend/sync_errors.ts`, `frontend/options.ts` (+ options screen inside `index.html`).
-- **Steps:** breakpoints at 600 px and 840 px; month grid as dots plus day agenda below 600 px; dialogs as full-screen sheets (remove the fixed minimums at `style.css:267,308,579`); tap instead of double-click (`calendar.ts:346`); information from `title=` into visible text or long press; Options as an in-app screen (`menu.ts:13,76`; reuse `options.ts`); back handling (4.3); swipe previous/next; touch targets of at least 48 dp; font scale to 200 %; manual Light/Dark; desktop layout unchanged above 840 px; **a "Privacy policy" link in the Options screen** that calls `openUrl` (WP 3) and is hidden on desktop.
-- **Interface:** none new; uses events `tide://android-back` and `tide://android-resume` and command `openUrl` from WP 3 (stubbed in the browser dev server).
-- **Tests:** vitest DOM tests for the breakpoint structure and for the link (calls `openUrl` with the configured URL); screenshots at 360x800, 412x915 and 800x600 in `ui:dev`, checked by the owner himself (house rule); emulator run with font scale 2.0 and TalkBack for focus order.
+- **Steps:** breakpoints at 600 px and 840 px; month grid as dots plus day agenda below 600 px; dialogs as full-screen sheets (remove the fixed minimums at `style.css:267,308,579`); tap instead of double-click (`calendar.ts:346`); information from `title=` into visible text or long press; Options as an in-app screen (`menu.ts:13,76`; reuse `options.ts`); back handling (4.3); swipe previous/next; touch targets of at least 48 dp; font scale to 200 %; manual Light/Dark; desktop layout unchanged above 840 px.
+- **Interface:** none new; uses events `tide://android-back` and `tide://android-resume` from WP 3 (stubbed in the browser dev server).
+- **Tests:** vitest DOM tests for the breakpoint structure; screenshots at 360x800, 412x915 and 800x600 in `ui:dev`, checked by the owner himself (house rule); emulator run with font scale 2.0 and TalkBack for focus order.
 - **Definition of done:** `npm run ui:build` exit 0; `npm test` exit 0; screenshots of every screen at 360x800 attached to the review.
-- **Size:** L. **Depends on:** nothing for most of it; back, resume and the link need WP 3. **Parallel:** with WP 2 to 5.
+- **Size:** L. **Depends on:** nothing for most of it; back and resume need WP 3. **Parallel:** with WP 2 to 5.
 
 ### WP 7: Reminders and notifications on Android
 
@@ -498,7 +499,7 @@ Named safety tests (each lives in the package that introduces the risk): **T-EXI
   4. At the next core start the keys are imported (WP 4) **before** any list is built, so nothing is shown twice. The core never delivers on Android: this removes the case where the 30-second tick and the alarm both fire. Reason for the rule (OBSERVED): the core's guard is loaded only from the database (`reminder_runtime.ts:25-35`) and its first check runs in `main()` before any request.
   5. Receivers for boot, package replaced, time and time-zone change re-arm from the file and ask the core to rebuild it at its next run.
   6. `POST_NOTIFICATIONS` is requested when the first reminder is created, not at launch. Channel "Reminders" at high importance, "Needs attention" low.
-  7. Android 12 and 12L: `canScheduleExactAlarms()`; if false, fall back to `setAndAllowWhileIdle` and show a visible hint with a button to the "Alarms & reminders" settings screen (section 6.2).
+  7. Android 12 and 12L (API 31 and 32, the lowest supported versions): `canScheduleExactAlarms()`; if false, fall back to `setAndAllowWhileIdle` and show a visible hint with a button to the "Alarms & reminders" settings screen (section 6.2).
 - **Why one alarm:** `setExactAndAllowWhileIdle` fires at most once per nine minutes per app in Doze (Doze page), so the receiver delivers all due fires in one batch.
 - **T-REM:** deliveries are counted in an append-only receiver log (`reminder_receiver.log`, debug builds), not with `dumpsys`, because a second post with the same notification id replaces the first and `dumpsys` would show one. With the core stopped, an alarm fires and one notification is posted; then the core starts: **exactly one** notification in total for that key (count with `adb shell dumpsys notification --noredact | grep -c <tag>` and the log); repeated for a missed reminder after reboot. A second run with the core alive while the alarm fires shows one notification, not two.
 - **Tests:** vitest for `reminders_upcoming` and the key import (WP 4); instrumented test for the receiver reading a fixture file; device: create reminders for +2, +5 and +20 minutes, lock the phone, force Doze, check times; reboot; update the APK in place; change the time zone; run the Android 12 emulator image once.
@@ -523,13 +524,19 @@ Named safety tests (each lives in the package that introduces the risk): **T-EXI
 - **Definition of done:** a recorded device run: import of the 1,000-event file reports `Created: 1000`; the exported file re-imports with `Created: 0, Skipped: 1000` (idempotent by UID).
 - **Size:** M. **Depends on:** WP 3, WP 6.
 
-### WP 10: Release engineering
+### WP 10: Release engineering (signed APK, no store)
 
-- **Purpose:** signed, aligned, reproducible artifacts for every channel.
-- **Files:** `.github/workflows/android-release.yml`, `scripts/android/check_16kb.sh`, `src-tauri/tauri.android.conf.json` (version code), licence notices.
-- **Steps:** one release key policy (section 7.5; the owner decides who holds it); `tauri android build --aab --target aarch64` and `--apk`; versionCode: Tauri derives `major*1000000 + minor*1000 + patch` from `version` (PROVEN: https://v2.tauri.app/distribute/google-play/, read 2026-12-17), so `0.3.0` gives 3000; set `bundle.android.versionCode` explicitly when two uploads share a version; checks in `check_16kb.sh`: `zipalign -c -P 16 -v 4`, `llvm-objdump` alignment of every `.so`, and `bundletool dump config --bundle=<aab>` expecting `PAGE_ALIGNMENT_16K`; third-party licence screen and file (dependency licences were **not** reviewed in this research: HYPOTHESIS that all are permissive); size gate (P5 limit); Node security-update procedure for our libnode build.
-- **Definition of done:** `scripts/android/check_16kb.sh app-release.aab` exit 0 and prints "ALIGNED" for every `arm64-v8a` library; the AAB uploads to Play internal testing without warnings.
-- **Size:** M. **Depends on:** WP 1, WP 3; signing decision from the owner.
+- **Purpose:** a signed, 16 KB aligned APK that a user can verify and install over an older one, built by the owner's machine with the project's own key.
+- **Files:** `src-tauri/gen/android/app/build.gradle.kts` (signing config), `scripts/android/check_apk.sh` (new), `src-tauri/tauri.android.conf.json` (version code), `.github/workflows/android.yml` (unsigned build check only, no key), licence notices, README install text.
+- **Steps:**
+  1. **Key (once, by the owner, never through an agent or CI):** `keytool -genkey -v -keystore <path>/tide-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias tide-release` (command form from https://v2.tauri.app/distribute/sign/android/, read 2026-12-18). Keep the `.jks` file and `keystore.properties` (`password`, `keyAlias`, `storeFile`) outside the repository and out of source control, as that page requires. Make **two offline backups** in two places and keep the passphrase apart from them (section 7.5).
+  2. **Signing config:** the Gradle `signingConfigs` block of the Tauri guide reads `keystore.properties` from `src-tauri/gen/android/` and signs the `release` build type. GitHub Actions never gets the key: the workflow only proves that an **unsigned** release build still compiles. (A CI-signed build would copy the key into GitHub secrets, which the owner did not decide.)
+  3. **Build:** `npx tauri android build --apk --target aarch64` on the owner's machine (check the flags with `npx tauri android build --help`). versionCode: Tauri derives `major*1000000 + minor*1000 + patch` from `version` (PROVEN: https://v2.tauri.app/distribute/google-play/, read 2026-12-17), so `0.3.0` gives 3000; set `bundle.android.versionCode` explicitly when two builds share a version. A device refuses an update whose versionCode is not higher (INFERRED, standard Android behaviour; test in WP 12).
+  4. **Checks in `scripts/android/check_apk.sh`:** `apksigner verify --verbose --print-certs <apk>` prints the expected certificate SHA-256 (the value is also written in the README); `zipalign -c -P 16 -v 4 <apk>` prints "Verification successful"; `llvm-objdump -p` shows `align 2**14` for every LOAD segment of every `.so`; `sha256sum <apk>` is written to the release notes. Size gate: the P5 limit (arm64 APK at most 100 MB, team-chosen).
+  5. Third-party licence screen and file (dependency licences were **not** reviewed in this research: HYPOTHESIS that all are permissive); Node security-update procedure for our libnode build.
+  6. **Publish** the APK, its SHA-256 and the signing certificate fingerprint on the GitHub releases page (section 7.1).
+- **Definition of done:** `scripts/android/check_apk.sh app-universal-release.apk` exit 0, printing the expected certificate digest, `Verification successful` and `ALIGNED` for every arm64 library; installing the APK over the previous build on the phone keeps the calendar data (WP 12).
+- **Size:** M. **Depends on:** WP 1, WP 3; the key exists (owner, step 1).
 
 ### WP 11: Contract amendments
 
@@ -538,16 +545,32 @@ Named safety tests (each lives in the package that introduces the risk): **T-EXI
 - **Definition of done:** each amendment approved by the project owner before its package merges; `grep -n "Android" docs/contracts/DC-13*.md docs/contracts/DC-17*.md` shows the new text.
 - **Size:** M (writing). **Depends on:** WP 0 outcome for DC-17 and DC-13. **Parallel:** with everything.
 
-### WP 12: Device and store test campaign
+### WP 12: Device test campaign and release candidate
 
-- **Purpose:** prove behaviour on real devices and satisfy the store's test period.
-- **Steps:** device matrix (at least: one Pixel with a 16 KB mode, one Samsung, one Xiaomi or OnePlus; Android 12, 14, 15, 16 and the Android 17 preview); scripts from WP 5, 7, 8, 9; install the universal APK downloaded from Play Console once on Android 12, 16 and 17 devices (if owner question 3 is answered B); upload to Play closed testing; 12 testers for 14 continuous days; apply for production access (review "usually seven days or less").
-- **Definition of done:** a results table per device, no data-loss defects open, closed test criteria met in Play Console ("Apply for production" available).
-- **Size:** L (calendar time set by the store). **Depends on:** WP 10.
+- **Purpose:** prove behaviour on real devices before the first APK is published; there is no store test period to satisfy.
+- **Steps:** device matrix (at least: **one phone on Android 12 or 12L** or the `tide12` emulator for the exact-alarm fallback, one Pixel with a 16 KB mode on a current Android, one Samsung, one Xiaomi or OnePlus; Android 14, 15, 16 and the Android 17 preview where a device exists; the lowest supported version is 12); scripts from WP 5, 7, 8, 9, 13; **update path:** install build N, create data, install build N+1 (higher versionCode, same key) over it with the system installer, check that data, identity and paired devices are kept, and that reminder alarms are re-armed (`MY_PACKAGE_REPLACED`); install from a downloaded file with "Install unknown apps" allowed for the browser or file manager used, and write down the exact screens and warnings Android shows (they go into the README); a build signed with a different key must be refused as an update (expected, documents section 7.5).
+- **Definition of done:** a results table per device, no data-loss defects open, the update-path scenario passes on at least two devices, and the README install text matches what the screens showed.
+- **Size:** L. **Depends on:** WP 10.
 
-### WP 13: After version 1
+### WP 13: QR pairing (version 1)
 
-QR pairing (camera permission, scanner); Keystore wrapping of the identity key with an AES-256-GCM key in the Android Keystore, stored without a user-authentication requirement, with its own restore tests (Ed25519 directly in the Keystore is HYPOTHESIS only: AOSP commits show Ed25519 support added during the Android 13 cycle and later reverts, https://gitlab.e.foundation/e/os/android_frameworks_base/-/commit/711efaa0297f845c60a1de0acce680493f90bf02, no API level in official documents; do not depend on it); target API 37 and the `ACCESS_LOCAL_NETWORK` flow (section 6.3); always-on service if owners want it; touch drag; tablets.
+- **Purpose:** the desktop and the phone show the pairing code also as a QR code; the phone scans it with its camera; typing the code stays as the fallback.
+- **Files:** `frontend/devices.ts` and the Devices dialog markup in `frontend/index.html`, `frontend/style.css`, new `frontend/qr.ts` and `frontend/scan.ts`, `package.json` (add `qrcode-generator` 2.0.4: MIT licence and no dependencies per the npm registry, read 2026-12-18), `src-tauri/Cargo.toml` (mobile-only `tauri-plugin-barcode-scanner`, added with `--target 'cfg(any(target_os = "android", target_os = "ios"))'` as the plugin page recommends), `src-tauri/src/lib.rs` (plugin init under `#[cfg(mobile)]`), `src-tauri/capabilities/` (mobile capability with `barcode-scanner:allow-scan` and the permission commands), manifest `CAMERA` (WP 3).
+- **Facts (OBSERVED):** the pairing text already is the QR payload of DC-05 §5.1 (`pairing_offer` returns `qr_text`; `acceptPairingPayload` takes `qrText`); today the desktop shows it only in a text box (`devices.ts:304-306`) and accepts pasted text (`devices.ts:320-326`). No new core operation is needed, so the three-seam rule is not triggered.
+- **Steps:**
+  1. **Measure first:** a unit test builds a real offer (`createPairingOffer`) and records the length of `qr_text` and the QR version needed at error-correction levels L, M and Q; choose the highest level that keeps the version at most 20 (team-chosen limit so that a laptop screen scans reliably); record the numbers in the test.
+  2. `renderQrSvg(text: string): string` in `frontend/qr.ts` (via `qrcode-generator`): black modules on a white square with a quiet zone of at least 4 modules, **independent of the Light or Dark theme** (scanners need contrast). Shown next to the text box on every platform while the offer is open; removed when the existing status polling reports the offer as ended (`CODE_INVALID_TEXT` path).
+  3. `scanPairingCode(): Promise<string | null>` in `frontend/scan.ts`: on Android it requests the camera permission (first tap only, with the plain sentence "Tide uses the camera only to read the pairing code"), then calls `scan({ windowed: true, formats: [Format.QRCode] })` of `@tauri-apps/plugin-barcode-scanner` and returns the scanned text; `null` means cancelled, denied or unavailable. The "Scan QR code" button is shown only where the plugin exists (Android).
+  4. Wiring: the scanned text goes into the existing input (`pairing-code-in`) and the existing `acceptPairing()` runs unchanged: the same safety-number confirmation, the same refusal text for a code that is not valid. A phone can also show its own offer as a QR for another phone; a desktop has no camera requirement and types the phone's code.
+  5. **Dependency decision (test, not assumption):** the official plugin's Android part depends on CameraX 1.5.1 and `com.google.android.gms:play-services-mlkit-barcode-scanning:18.1.0` (OBSERVED in the plugin's `build.gradle.kts` on the `v2` branch, read 2026-12-18), so it needs Google Play services on the phone. HYPOTHESIS: the recognition model may need a first download; the scan must work with mobile data off and no internet on the Wi-Fi, because the product is LAN-only. If that test fails, or on a phone without Play services, replace the scanner by an own Kotlin component (CameraX plus the ZXing core library, Apache-2.0, licence not read) behind the same `scanPairingCode()` interface.
+- **Interfaces:** `renderQrSvg(text: string): string`; `scanPairingCode(): Promise<string | null>`.
+- **Tests:** vitest: the SVG for the real offer text has the expected module count and quiet zone, and its colours do not change with the theme; the Devices dialog shows the QR while the offer is open and removes it afterwards; the scan button is hidden on desktop. Device (real phone with a camera, Android 12 and a current version): scan the desktop QR with **mobile data off**; the scanned string equals `qr_text` byte for byte (the debug build logs the SHA-256 of both and the script compares them); pairing completes and both screens show the same safety number; a QR that is not a Tide code gives the existing refusal text; camera permission denied gives the typed-code hint; phone-to-phone scan; typing the phone's code on a desktop still works.
+- **Definition of done:** `npm test` exit 0 (pass counts before and after recorded); `npm run ui:build` exit 0; the recorded device run above passes; the desktop QR is checked visually by the owner himself (house rule). The QR payload equals the typed code, so no pairing or crypto logic changes; the owner decides whether this still needs a blind review.
+- **Size:** M. **Depends on:** DC-05 amendment (WP 11); the scan part needs WP 3 and WP 6; the desktop QR display has no dependency and can start at once.
+
+### WP 14: After version 1
+
+Keystore wrapping of the identity key with an AES-256-GCM key in the Android Keystore, stored without a user-authentication requirement, with its own restore tests (Ed25519 directly in the Keystore is HYPOTHESIS only: AOSP commits show Ed25519 support added during the Android 13 cycle and later reverts, https://gitlab.e.foundation/e/os/android_frameworks_base/-/commit/711efaa0297f845c60a1de0acce680493f90bf02, no API level in official documents; do not depend on it); target API 37 and the `ACCESS_LOCAL_NETWORK` flow (section 6.3); always-on service if owners want it; touch drag; tablets; an update notice (section 7.2).
 
 ---
 
@@ -557,31 +580,31 @@ QR pairing (camera permission, scanner); Keystore wrapping of the identity key w
 
 - **Doze** suspends network access, ignores wake locks, defers standard alarms, does not run `JobScheduler`; `WorkManager` uses `JobScheduler`, so periodic work waits for a maintenance window (https://developer.android.com/training/monitoring-device-state/doze-standby). `setExactAndAllowWhileIdle` fires at most once per nine minutes per app.
 - **WorkManager periodic** work has a 15 minute minimum interval (https://developer.android.com/develop/background-work/services/alarms, "flexInterval (15 minutes minimum)").
-- **Foreground services:** since Android 12 an app cannot start one from the background except in listed cases; exact-alarm delivery and `BOOT_COMPLETED`/`MY_PACKAGE_REPLACED` receivers are among them (https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start). Since Android 14 every foreground service declares a type, declared also in Play Console (App content) (https://developer.android.com/develop/background-work/services/fgs/service-types). The type that fits a LAN peer is `connectedDevice`, whose prerequisite list includes `CHANGE_WIFI_MULTICAST_STATE`; `specialUse` is reviewed free-form. Version 1 starts none. The bound `CoreService` of section 3.4 is **not** a foreground service; whether the system keeps `:core` alive for the 60-second budget while a WorkManager job binds it is HYPOTHESIS, tested by P6.
-- **Battery-exemption prompts:** Play policy prohibits requesting direct exemption (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) "unless the core function of the app is adversely affected"; the acceptable-use table lists messaging, safety and automation apps, not calendars. Use only the settings screen intent, started by the user.
+- **Foreground services:** since Android 12 an app cannot start one from the background except in listed cases; exact-alarm delivery and `BOOT_COMPLETED`/`MY_PACKAGE_REPLACED` receivers are among them (https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start). Since Android 14 every foreground service declares a type (https://developer.android.com/develop/background-work/services/fgs/service-types). The type that fits a LAN peer is `connectedDevice`, whose prerequisite list includes `CHANGE_WIFI_MULTICAST_STATE`; `specialUse` is reviewed free-form. Version 1 starts none. The bound `CoreService` of section 3.4 is **not** a foreground service; whether the system keeps `:core` alive for the 60-second budget while a WorkManager job binds it is HYPOTHESIS, tested by P6.
+- **Battery-exemption prompts:** the direct exemption request (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) is restricted by Google Play policy ("unless the core function of the app is adversely affected"); with no store that policy no longer binds us, but version 1 still uses only the settings screen intent, started by the user. Asking for the direct exemption is a later option if field data shows missed reminders.
 - **What this means:** the phone cannot be a server that is always reachable. Incoming sync works while Tide is on screen and during the short background sync windows (the core lives only while a client is bound, section 3.4, and Android can pause a background process at any time: INFERRED, not read on a primary page); otherwise the **phone dials out** (on open, on change, when Wi-Fi connects, and in periodic windows), which works because desktops stay listening. The user text must say "your phone syncs when you open Tide and about every hour on Wi-Fi", not "always".
 
 ### 6.2 Reminders
 
-- **`USE_EXACT_ALARM` starts with Android 13.** PROVEN (https://developer.android.com/develop/background-work/services/alarms/schedule, read 2026-12-18): apps targeting Android 12 or higher must declare an "Alarms & reminders" permission; for apps targeting 13 (API 33) or higher "you have the option to declare either the `SCHEDULE_EXACT_ALARM` or the `USE_EXACT_ALARM` permission". `USE_EXACT_ALARM` is granted automatically, cannot be revoked, and is subject to a Play policy that allows it for "a calendar app that shows event notifications" (https://support.google.com/googleplay/android-developer/answer/9888170, read 2026-12-17; declaration form required). `SCHEDULE_EXACT_ALARM` is user-granted, not pre-granted on fresh installs, and denied after a backup restore to Android 14.
-- **Decision:** declare `USE_EXACT_ALARM` **and** `<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>` so that Android 12 and 12L (minSdk is 26) also work. On Android 12 call `canScheduleExactAlarms()`; if false, fall back to an inexact alarm (`setAndAllowWhileIdle`, up to one hour late on Android 12+, per the same page) with a visible hint and a button to the system screen. Receive `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` and re-arm. Android 12 is part of the test matrix (WP 7, WP 12). The permission pair is the same in the APK outside Play.
+- **`USE_EXACT_ALARM` starts with Android 13.** PROVEN (https://developer.android.com/develop/background-work/services/alarms/schedule, read 2026-12-18): apps targeting Android 12 or higher must declare an "Alarms & reminders" permission; for apps targeting 13 (API 33) or higher "you have the option to declare either the `SCHEDULE_EXACT_ALARM` or the `USE_EXACT_ALARM` permission". `USE_EXACT_ALARM` is granted automatically and cannot be revoked; the only restriction the page names is a Google Play policy (which allows it for "a calendar app that shows event notifications"; https://support.google.com/googleplay/android-developer/answer/9888170, read 2026-12-17). Outside Play there is no declaration form and no review; INFERRED that the system grants it the same way for a sideloaded app (the permission page describes no store check; test on a device). `SCHEDULE_EXACT_ALARM` is user-granted, not pre-granted on fresh installs, and denied after a backup restore to Android 14.
+- **Decision:** declare `USE_EXACT_ALARM` **and** `<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>` so that Android 12 and 12L (API 31 and 32, which are the lowest supported versions: minSdk is 31) also work. Re-derived for minSdk 31 against the same page: the pair does not shrink, because API 31 and 32 are still supported; what drops out is only Android 11 and older, which needed no permission at all. On Android 12 call `canScheduleExactAlarms()`; if false, fall back to an inexact alarm (`setAndAllowWhileIdle`, up to one hour late on Android 12+, per the same page) with a visible hint and a button to the system screen. Receive `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` and re-arm. Android 12 is part of the test matrix (WP 7, WP 12; emulator image `tide12`). INFERRED, to test: on an Android 12 device the permission is granted by default for an app that declares it, as the page restricts pre-granting to apps targeting 13 and higher on newer systems; the `canScheduleExactAlarms()` check covers both outcomes.
 - Alarms are cancelled at shutdown by default; re-arm from `BOOT_COMPLETED` (needs `RECEIVE_BOOT_COMPLETED`; works only after the user started the app once). Package update, time and time-zone change broadcasts re-arm too (cancel-on-update is INFERRED; test it).
-- `POST_NOTIFICATIONS` is a runtime permission on Android 13 and newer; ask at the first reminder and explain in plain words if refused. Tauri's notification plugin (2.8.1) can schedule notifications with AlarmManager and restores them after boot (read from its Android sources, 2026-12-17), but it keeps a second copy of the schedule outside the core; recurring appointments change by edit and sync, so the single-alarm design avoids two sources of truth. The plugin may still be used for posting.
+- `POST_NOTIFICATIONS` is a runtime permission on Android 13 and newer (on Android 12 notifications need no permission); ask at the first reminder and explain in plain words if refused. Tauri's notification plugin (2.8.1) can schedule notifications with AlarmManager and restores them after boot (read from its Android sources, 2026-12-17), but it keeps a second copy of the schedule outside the core; recurring appointments change by edit and sync, so the single-alarm design avoids two sources of truth. The plugin may still be used for posting.
 - **Makers that kill apps:** the "dontkillmyapp" ranking lists Huawei, Xiaomi, OnePlus, Samsung and Meizu at the top (https://dontkillmyapp.com/, read 2026-12-17, undated). Alarms can be dropped there. Mitigation: a self-check in Options ("Reminders may be late on this phone", with a button to the battery settings) and the device matrix in WP 12.
 
 ### 6.3 Local network
 
 - **Multicast:** the Wi-Fi stack filters multicast unless an app holds a `WifiManager.MulticastLock`; holding it costs battery and it is released when the app exits (https://developer.android.com/reference/android/net/wifi/WifiManager.MulticastLock). Hold it only while discovering or announcing.
 - **NsdManager** (system mDNS) is the fallback if mdns-sd misbehaves on a vendor build, and the discovery path of the headless job (no Tauri runtime there); DC-11 §7 already names it.
-- **Local network permission:** with target API 36 or lower an app with `INTERNET` gets local network access implicitly. For target 37, `ACCESS_LOCAL_NETWORK` becomes a runtime permission in the Nearby devices group and **both** outgoing TCP, **accepting** incoming TCP, and UDP multicast send and receive need it; denied TCP shows as timeouts, UDP as `EPERM`. The system service picker avoids the permission for discovery only, which is not enough for a peer that also accepts connections (https://developer.android.com/privacy-and-security/local-network-permission, read 2026-12-17). v1 targets 36; WP 13 adds the flow and the prompt text ("Allow Tide to find your other devices on this network").
+- **Local network permission:** with target API 36 or lower an app with `INTERNET` gets local network access implicitly. For target 37, `ACCESS_LOCAL_NETWORK` becomes a runtime permission in the Nearby devices group and **both** outgoing TCP, **accepting** incoming TCP, and UDP multicast send and receive need it; denied TCP shows as timeouts, UDP as `EPERM`. The system service picker avoids the permission for discovery only, which is not enough for a peer that also accepts connections (https://developer.android.com/privacy-and-security/local-network-permission, read 2026-12-17). v1 targets 36; WP 14 adds the flow and the prompt text ("Allow Tide to find your other devices on this network").
 - **IPv6, mobile data, VPN:** the pairing payload advertises one IPv4 address; the host supplies the Wi-Fi address through `network_state`. Sync is Wi-Fi only; no dial attempts on mobile data. A VPN or private DNS can hide LAN peers; the "Sync now" error text already names unreachable peers.
-- **Pairing by code:** unchanged (`makePairingPayload` `sync_runtime.ts:641-656`). QR is WP 13.
+- **Pairing:** the code text is unchanged (`makePairingPayload` `sync_runtime.ts:641-656`); it is shown as a QR code too and scanned by the phone camera (WP 13); typing stays as the fallback.
 - **Incoming connections with the screen off:** possible only while `:core` runs and the device is not in Doze. Do not promise it.
 
 ### 6.4 Keys, backup and uninstall
 
 - **Today:** identity key in `device_identity.key` (0600) next to the database (OBSERVED); the database is not encrypted. DC-25 (approved) wants OS keystore custody; it is not built on Linux or Windows either.
-- **Android Keystore facts (PROVEN, https://developer.android.com/privacy-and-security/keystore, read 2026-12-17):** keys can be non-exportable and hardware bound; AES is supported also in StrongBox. The document does not list Ed25519. So the future design (WP 13): keep generating the Ed25519 seed with the existing noble library, encrypt it with an AES-256-GCM key held in the Keystore, store only the ciphertext. Not in v1.
+- **Android Keystore facts (PROVEN, https://developer.android.com/privacy-and-security/keystore, read 2026-12-17):** keys can be non-exportable and hardware bound; AES is supported also in StrongBox. The document does not list Ed25519. So the future design (WP 14): keep generating the Ed25519 seed with the existing noble library, encrypt it with an AES-256-GCM key held in the Keystore, store only the ciphertext. Not in v1.
 - **Cloud backup and device transfer** copy app files by default and exclude `getNoBackupFilesDir()` and cache (https://developer.android.com/identity/data/autobackup). A restored copy of the database without its identity, or with a cloned identity, is the situation the restore-detection code exists for (`restore_state.ts`, TD-146). Decision: keep everything in `noBackupFilesDir` and switch backup off in both directions (WP 5), and be honest that case (c) of T-CLONE is only detected at the first peer session. Consequences the user must be told: a new phone starts empty and is paired as a new device; if the old phone was the only device, export a calendar file first; uninstall deletes the data and the identity, and the other devices keep listing the old identity until the user unpairs it (DC-27).
 - **Data folder:** `getNoBackupFilesDir()`; the web view's localStorage (theme cache) stays in the normal location and is harmless.
 
@@ -589,122 +612,102 @@ QR pairing (camera permission, scanner); Keystore wrapping of the identity key w
 
 ## 7. Release guide, step by step
 
-### 7.1 Google Play (first)
+Decided (section 8.2): **the only channel is a signed APK on the GitHub releases page.** No Google Play account, no developer-verification account (not even the free limited one), no F-Droid.
 
-1. Create the developer account (US$25, personal or organization). Identity: government ID and a card in the legal name may be required; install the Play Console mobile app on a real phone to verify device access (support page 6112435). Organizations need a D-U-N-S number, free, "can take up to 28 days" (https://developer.android.com/developer-verification/guides/faq).
-2. **Closed test requirement:** for personal accounts created after 2023-11-13, at least **12 testers opted in continuously for 14 days**, then "Apply for production"; review "usually takes seven days or less" (support page 14151465). Organization accounts are outside this rule per that page's wording. Minimum calendar time from the first closed-test upload: **14 days plus up to 7 days**, plus Google's review of the first release ("up to seven days or longer in exceptional cases", support page 6334282).
-3. Create the app. Use an App Bundle (`.aab`) and Play App Signing (support page 9842756). **Default signing key:** "Your app will be automatically enrolled in quantum-ready, hybrid signing with Google-generated keys" (the page says the app then uses "three distinct keys": a classical RSA 4096-bit key and a post-quantum ML-DSA-65 key; devices on Android 17 or higher verify with APK signature scheme v3.2, older devices keep verifying with the classical signature blocks; hybrid signing "is not compatible with v4 signing", the scheme for fast incremental installs; same page, read 2026-12-18). You may instead supply your own key ("Custom keys must be RSA 2048-bit or higher"), but only "before a release is rolled out in the open testing or production track". A lost upload key can be reset. AAB being mandatory for new apps is INFERRED from long-standing policy; Tauri documents `--aab` for Play.
-4. **App content declarations** (support page 9859455): privacy policy URL (public https, not a PDF, **also linked inside the app**: WP 6), ads (No), content rating questionnaire, target audience, data safety form, plus the foreground service declaration if a service is ever added and the **exact alarm declaration** (form at https://goo.gle/play-permission-decl-form, policy page 9888170). Data safety answers for Tide: no data collected or shared by the developer; data stays on the device and travels only between the user's own devices over encrypted local connections. These must match the policy text (HYPOTHESIS that "no data collected" is accepted for on-device-only data; confirm in the form).
-5. **Target API:** new apps and updates must target Android 16 (API 36) from **2026-08-31**; an extension to 2026-11-01 existed (support page 11926878). Target 36 now. The next level (37) is expected in August 2027 by the yearly pattern (INFERRED). **16 KB:** apps targeting API 35 and higher must support 16 KB pages on 64-bit devices, and "starting February 1, 2027" updates that do not are blocked (page-sizes document).
-6. Store listing assets: title, short and full description, app icon, feature graphic, at least two phone screenshots, category (Productivity). Exact pixel sizes were **not** read from Google's pages (INFERRED from memory: icon 512x512, feature graphic 1024x500); read them in Play Console.
-7. Upload to internal testing, then closed testing; fix pre-launch report findings; production release. Every upload needs a higher versionCode than any before it (WP 10).
-8. Costs and waits:
+### 7.1 Publishing an APK on the releases page
 
-| Step | Cost | Waiting |
-|---|---|---|
-| Play account | US$25 once | identity check: not published by Google |
-| Closed test | free | 14 continuous days with 12 testers |
-| Production application | free | usually 7 days or less |
-| First review of the app | free | up to 7 days or longer |
-| Privacy policy page | free | none |
-| Total before the first public release | US$25 | at least about 3 weeks after the first closed-test upload, if testers are in place |
+1. **Once:** the owner creates the signing key and two offline backups (WP 10 step 1, section 7.5). The key never goes to CI, a store or an agent.
+2. **Each release:** raise `version`; build on the owner's machine (`npx tauri android build --apk --target aarch64`, signed by the Gradle config of WP 10); run `scripts/android/check_apk.sh` (certificate digest, 16 KB alignment, size gate); run the WP 12 update-path test on a phone; publish the APK on the releases page together with its **SHA-256** and the **signing certificate SHA-256 fingerprint** (the same way the desktop installers publish a hash).
+3. **Install (README text, to be confirmed by WP 12):** download the APK; Android asks to allow "Install unknown apps" for the app used to open it (browser or file manager); compare the SHA-256; install. Android may show a warning for an app that did not come from a store (INFERRED; WP 12 records the real screens).
+4. **Update:** download the newer APK and install it over the old one. It works because the package name and the signing key are the same and the versionCode is higher (INFERRED, standard Android behaviour; WP 12 tests it); calendar data, identity and pairings stay. There is **no automatic update**: a phone stays on its version until the user installs a new one. If a desktop is updated to a sync protocol version the phone does not speak, sync is refused with the existing incompatible-version message (OBSERVED: `IncompatibleVersionError` in the sync code), so the README says "update the phone when the desktop is updated". An update notice inside the app is possible later (WP 14) but needs an internet request the product does not make today.
+5. **No store means none of these:** listing, screenshots, privacy-policy URL, data safety form, content rating, review waits, closed test with testers, target-API deadlines as a gate, exact-alarm declaration form.
 
-### 7.2 Version codes and updates
+### 7.2 Version codes
 
-`versionCode` must rise on every upload to any channel that shares the signing key; keep one counter. The APK on the releases page uses the same number so a user can move from the APK to Play and back without a downgrade block.
+`versionCode` must rise on every release; keep one counter (WP 10 step 3). A lower number is refused as an update (INFERRED, standard behaviour).
 
-### 7.3 Plain APK on the releases page
+### 7.3 Accepted risk: developer verification (decided, to be revisited in 2027)
 
-- Build `--apk`, sign according to 7.5, publish with a SHA-256 next to it, as the Windows installer page does for its hash.
-- **Developer verification** (https://developer.android.com/developer-verification and its FAQ, read 2026-12-17): since **2026-09-30** apps from participating stores in Brazil, Indonesia, Singapore and Thailand on certified Android 8+ devices must be registered; "verification capability will be expanded globally for all apps on certified Android devices in 2027" (no exact date); the 2026-09-30 rule applies only to the listed stores, so a sideloaded APK is not blocked yet, but the plan assumes it will be. Registering means package name plus signing key. Ways: the Play Console account (registers apps automatically when Play App Signing is used), the Android Developer Console (US$25, government ID), or a limited-distribution account (free, up to 50 devices, no ID, for students and hobbyists). Users can still install unregistered apps through the one-time "advanced flow" (developer mode, confirmation, restart, a 24 hour wait); installs by `adb` are unaffected; unregistered apps can only be updated while the advanced flow is on.
-- Tell users plainly in the README: Android shows a warning for sideloaded apps; prefer Play.
+Google's developer verification (https://developer.android.com/developer-verification and its FAQ, read 2026-12-17): since **2026-09-30** apps from participating stores in Brazil, Indonesia, Singapore and Thailand on certified Android 8+ devices must come from a registered developer; "verification capability will be expanded globally for all apps on certified Android devices in 2027" (no exact date given); as of the July 2026 FAQ, sideloading from outside the listed stores is not enforced yet. Registering means package name plus signing key, through the Android Developer Console (US$25 and government ID) or a limited-distribution account (free, up to 50 devices, no ID).
+
+**The owner decided to register nowhere.** The accepted risk, stated plainly: **from 2027 Google may block installing apps from unverified developers on certified Android devices**, or require users to go through the "advanced flow" (developer mode, a confirmation, a restart and a 24 hour wait, then install; ADB installs are unaffected; an unregistered app can only be updated while the advanced flow is on, per the FAQ). Tide on the phone would then become hard or impossible to install for ordinary users on those devices. **To be revisited when the rollout date and rules are known.** Keeping the same signing key from the first release keeps the later option of registering the existing package open (registration is by package name plus key).
 
 ### 7.4 F-Droid
 
-- The F-Droid main repository requires that "all applications in the repository must be Free, Libre and Open Source Software", judged by DFSG, FSF and OSI standards, builds from source with a fully FLOSS toolchain, bans proprietary tracking and Google services (https://f-droid.org/docs/Inclusion_Policy/, read 2026-12-17). The repository licence is a **source-available non-commercial** licence whose section 4 says it "is not an Open Source license as defined by the Open Source Initiative" (`LICENSE.md`). **Result: not eligible** unless the licence changes (owner question 4). Mechanics for completeness: a merge request with `metadata/<id>.yml` to `fdroiddata`, review, build on F-Droid's server; "around 24 to 48 hours" after the merge if the build is clean (https://f-droid.org/docs/Submitting_to_F-Droid_Quick_Start_Guide/). F-Droid signs with its own key unless the build is reproducible, which would make it a different channel from Play (7.5).
-- **Alternative that needs no one's approval:** a self-hosted F-Droid-format repository (static files plus `fdroidserver`) signed with our key; users add its address. Not part of v1.
+Not used (decided). For the record: the F-Droid main repository requires that "all applications in the repository must be Free, Libre and Open Source Software" (https://f-droid.org/docs/Inclusion_Policy/, read 2026-12-17), and the repository licence is a **source-available non-commercial** licence whose section 4 says it "is not an Open Source license as defined by the Open Source Initiative" (`LICENSE.md`). Not eligible while the licence stays unchanged (decided: unchanged).
 
-### 7.5 One signing key or several (rechecked 2026-12-18)
+### 7.5 Signing key (decided: the project's own key, two offline backups)
 
-- **What Google's page says (https://support.google.com/googleplay/android-developer/answer/9842756):** if you distribute elsewhere and want one key everywhere, there are two ways: (1) let Google generate the key and **download the signed universal APK from Play Console or the Play Developer API**; (2) generate your own key for all stores and give Google a copy. Own keys must be RSA 2048-bit or higher and can be supplied only before the release reaches open testing or production.
-- **What this changes against revision 1:** the default is now a Google-generated hybrid key. An APK that **we** sign with our own key is then a **different key** from Play's, and the two channels cannot update each other. So "one key for Play and APK" has exactly two valid forms:
-  - **A. Own key.** Generate it ourselves, supply it to Google before open testing, sign the APK with the same key. Gives up the default hybrid signing: the page does not say whether hybrid signing works with a supplied key (it says only, for a self-hosted Cloud setup, that quantum-ready hybrid signing "may not be available"), so assume it does not (INFERRED); HYPOTHESIS that this has no user-visible effect on Android 16 and older. The owner carries the key: two offline backups and a protected passphrase; a lost key cannot be repaired for the APK channel (Play's upload-key reset covers only the upload key); a leaked key lets anyone publish a trusted update.
-  - **B. Google key.** Keep the default; for the releases page, download the signed universal APK from Play Console after each release. The APK channel then always trails Play and depends on the Play account, but there is no key for the owner to lose. The downloaded APK carries the hybrid signatures (three keys); whether it installs and updates on every device was not verified, so WP 12 installs it once on Android 12, 16 and 17 devices. Developer verification and any service that checks the app's identity need **all three** fingerprints under B.
-- Either way, one key means a user can move between channels without losing data; two keys mean a user must uninstall first, which deletes the local database and the device identity (WP 5), so the device is paired again as a new device. Developer verification registers this key (FAQ above). F-Droid builds would carry F-Droid's key. **The choice must be made before the first upload to open testing or production** (closed testing may start on the default key); after that the page offers no way to change the key, so for the APK channel the choice is effectively permanent (INFERRED from "only before"). Owner question 3.
-- Package name: `com.tide.app` is already set (`tauri.conf.json`); debug builds get `.debug`. Registering the package name in the developer verification program is part of 7.3.
+- One RSA key created with `keytool` (WP 10), used for every APK. There is no Play App Signing, so Google never holds a copy.
+- **Custody:** the keystore file and its passphrase are kept by the owner in **two offline backups in separate places**, with the passphrase stored apart from the files. The key is never put in the repository, in GitHub secrets or in a chat.
+- **If the key is lost:** no new build can update installed copies. Android refuses an update signed with a different key, so users must uninstall first, which deletes the local database and the device identity (WP 5); each phone then pairs again as a new device and the other devices keep listing the old identity until it is unpaired (DC-27). Android has a key-rotation mechanism in APK Signature Scheme v3; it was not researched here and cannot be relied on after the key is lost.
+- **If the key leaks:** anyone can publish an update that Android accepts as ours. Treat the key like a root certificate authority key.
+- Package name: `com.tide.app` is already set (`tauri.conf.json`); debug builds get `.debug` and a different signature, so they never replace a release build.
 
 ### 7.6 Licence situation
 
-- **Repository:** "Tide Source-Available Non-Commercial License": personal, educational and non-profit use allowed; commercial use needs a separate written licence; distribution of copies is allowed for non-commercial use with the licence included and the recipient receiving the same rights (sections 2, 7); not OSI open source (section 4); trademarks excluded (section 9). OBSERVED in `LICENSE.md`; legal effect not assessed here.
-- **Consequences:** (1) Play and a releases page accept it (neither requires an open-source licence); the store listing must show or link the licence and an in-app licences screen must include it. (2) F-Droid main and other FLOSS-only repositories are closed. (3) Charging money, ads or a paid listing would be Commercial Use by whoever does it; the copyright holder can license themselves, but the text should be decided deliberately before a paid or ad-supported release. (4) Third-party licences must be collected (WP 10); not reviewed here: Tauri, wry, mdns-sd, rusqlite and SQLite, Node, better-sqlite3, `noise-c.wasm` (0BSD, from its `package.json`), `@noble/*`, ICU data (permissive licence, not read), AndroidX and Kotlin are expected to be permissive (HYPOTHESIS); the community libnode forks show "Other" licence metadata, another reason to build our own libnode from official source.
+- **Repository:** "Tide Source-Available Non-Commercial License": personal, educational and non-profit use allowed; commercial use needs a separate written licence; distribution of copies is allowed for non-commercial use with the licence included and the recipient receiving the same rights (sections 2, 7); not OSI open source (section 4); trademarks excluded (section 9). OBSERVED in `LICENSE.md`; legal effect not assessed here. Decided: unchanged.
+- **Consequences:** (1) A releases page does not require an open-source licence; the APK carries the licence text and an in-app licences screen includes it. (2) F-Droid main and other FLOSS-only repositories are closed. (3) Charging money or ads would be Commercial Use by whoever does it; decide deliberately before any paid or ad-supported release. (4) Third-party licences must be collected (WP 10); not reviewed here: Tauri, wry, mdns-sd, rusqlite and SQLite, Node, better-sqlite3, `noise-c.wasm` (0BSD, from its `package.json`), `@noble/*`, `qrcode-generator` (MIT per the npm registry), ICU data (permissive licence, not read), AndroidX, CameraX, Google Play services client libraries (if the official scanner plugin stays: its terms were not read), ZXing and Kotlin; expected to be permissive except possibly the Play services client libraries (HYPOTHESIS); the community libnode forks show "Other" licence metadata, another reason to build our own libnode from official source.
 
 ---
 
-## 8. Decided technically; open questions; what is not settled
+## 8. Decided technically; decided by the owner; what is not settled
 
 ### 8.1 Decided technically (with reason)
 
 1. **Node as a library built by us (option a), unchanged `sidecar.mjs`, in a private non-exported service in its own process (`:core`), channel by inherited pipe descriptors (separate input and blocking output), lifetime equal to the binding.** Same engine, synchronous SQLite, same tests; a core exit or restart never takes the UI down; one owner of the database. Reason: sections 3.2 to 3.5.
 2. **No fallback inside the spike.** If WP 0 fails, stop and report; option (c) is a separate project needing owner approval and a spec amendment.
 3. **Full ICU in our Node build.** The six `Intl.DateTimeFormat` sites need it (P9).
-4. **Version 1 targets API 36, minSdk 26, arm64-v8a (+ x86_64 for emulator only).** Play requires 36 now; notification channels need 26.
-5. **`USE_EXACT_ALARM` plus `SCHEDULE_EXACT_ALARM` (max SDK 32), one outstanding alarm, receiver works without the core, the Kotlin alarm is the only deliverer.** Policy allows calendar apps; Android 12 needs the older permission; reminders must not depend on a live Node process and must not show twice.
-6. **No foreground service, no battery-exemption prompt in v1.** Policy and battery cost; periodic work covers staleness.
+4. **Version 1 targets API 36, minSdk 31 (Android 12), arm64-v8a (+ x86_64 for emulator only).** 36 is the generated default and no store forces another level; 31 is the owner's decision (section 8.2); 64-bit only saves a second libnode build.
+5. **`USE_EXACT_ALARM` plus `SCHEDULE_EXACT_ALARM` (max SDK 32), one outstanding alarm, receiver works without the core, the Kotlin alarm is the only deliverer.** The permission page allows exact alarms for calendar apps; Android 12 and 12L (API 31, 32) need the older permission; reminders must not depend on a live Node process and must not show twice.
+6. **No foreground service, no battery-exemption prompt in v1.** Owner decision (no permanent notification) and battery cost; periodic work covers staleness.
 7. **mdns-sd with a multicast lock while the UI exists; `NsdManager` for the headless job and as a fallback.** One discovery implementation across desktop platforms (DC-11).
-8. **Identity key stays a file in `noBackupFilesDir`, written atomically; backups and device transfer off.** Parity with desktop; a clone of an identity is the dangerous case. Keystore wrapping deferred to WP 13.
+8. **Identity key stays a file in `noBackupFilesDir`, written atomically; backups and device transfer off.** Parity with desktop; a clone of an identity is the dangerous case. Keystore wrapping deferred to WP 14.
 9. **Options become an in-app screen; no second window.**
 10. **`import_ics`/`export_ics` get content-URI variants through Kotlin; the core ops are untouched.**
 11. **`gen/android` is committed.** We edit the manifest, resources and Kotlin there; a script documents how to regenerate (INFERRED that this is the right practice; upstream's recommendation was not re-read).
 12. **Phone dials out; the phone is never promised to be reachable.**
 13. **Native SQLite module shipped as `libbetter_sqlite3.so` in `jniLibs`.** Inside the checked, aligned APK.
+14. **QR code from the existing pairing text, drawn with `qrcode-generator`, scanned with the official Tauri barcode-scanner plugin first; own CameraX plus ZXing component if the plugin needs internet or is unusable.** No change to the pairing protocol (WP 13).
+15. **APKs are signed on the owner's machine, not in CI.** The key stays offline (WP 10, section 7.5).
 
-### 8.2 Open questions for the owner (only what a user sees, money, accounts, legal identity)
+### 8.2 Decided by the owner (2026-12-18)
 
-1. **Pairing the phone.** Today you type or paste a pairing code on the second device.
-   - A. Code only in version 1 (recommended): works the same as desktop; QR comes in 1.1.
-   - B. QR scanning in version 1: pointing the phone camera at the desktop screen, like linking a messaging app; needs the camera permission and delays the first release.
-   - C. Both from the start.
-2. **Syncing while the phone is in your pocket.** Example: you add a dentist visit on the laptop at noon; when does the phone remind you at 3 pm?
-   - A. The phone syncs when you open Tide and about every hour on Wi-Fi, no permanent notification (recommended): reminders for items made elsewhere can be late if the phone had no Wi-Fi window.
-   - B. A permanent "Tide is syncing" notification, phone always reachable: more reliable, uses more battery, needs a store declaration and review.
-3. **Who holds the signing key (changed in revision 2).** Example: you reinstall your laptop; where is the key that proves updates are really yours? Google now creates a key for you by default.
-   - A. You make your own key, give Google a copy, and keep two offline backups; the same key signs the Play app and the APK on the releases page: you can build the APK yourself at any time; you carry the loss risk and probably give up the default extra post-quantum protection; the choice cannot be changed later.
-   - B. Let Google keep the key (the default) and take the APK for the releases page from Play after each release (recommended for a first release): nothing for you to lose or back up; the APK is only available after the Play upload and depends on your Play account; the choice cannot be changed later for the APK channel.
-   - Either answer is needed before the first public (open or production) release; closed testing can start without it.
-4. **Licence and store channels.** Example: someone asks "can I get Tide from F-Droid?"
-   - A. Keep the current licence; Play plus the APK on the releases page only (recommended).
-   - B. Move to an open-source licence to allow F-Droid: opens the project to commercial reuse by others; a legal and personal decision.
-   - C. Keep the licence and run our own small F-Droid-style repository later.
-5. **Play account type and 12 testers.** Example: you need 12 people with Android phones to try the app for two weeks before Google lets it go public.
-   - A. Personal account, you recruit 12 testers (recommended if 12 people are at hand): US$25, no company needed.
-   - B. Organization account: no 12-tester rule per Google's page, but needs a registered entity and a D-U-N-S number (free, up to 28 days).
-   - C. Skip Play at first; releases page only: no waiting; Android warns users on install and the 2027 verification rules apply.
-6. **Changing phones.** Example: you buy a new phone.
-   - A. The new phone starts empty and pairs again; the calendar comes back from your other devices; the app says so and suggests exporting a calendar file first if the old phone was your only device (recommended).
-   - B. Allow Google backup to copy the calendar: restores a copy of the old identity next to the old phone, which the sync protocol must treat as a restore warning; not recommended.
-7. **Minimum Android version.** A. Android 8 and newer (recommended): covers current phones, matches the developer-verification range; Android 12 and 12L are included and tested (alarm permission differs there). B. Android 7 (Tauri default): reaches a few more old phones; no notification channels.
+These replace the open questions of earlier revisions. Each line says what it changes in this plan.
+
+1. **Pairing: typed code and QR code, both in version 1.** The desktop shows the same pairing code also as a QR code; the phone scans it with its camera; typing stays as the fallback. Plan: new WP 13, camera permission in WP 3, QR display on all platforms, scanner on Android (sections 1.2, 4.3, WP 13).
+2. **Pocket sync: the phone syncs when Tide is opened and about every hour on Wi-Fi; no permanent notification.** Plan: sections 1.3, 6.1, WP 8.
+3. **Signing: the project's own signing key, two offline backups; no Play App Signing.** Plan: section 7.5, WP 10.
+4. **Licence unchanged; no F-Droid.** Plan: sections 7.4, 7.6.
+5. **No Google Play account and no developer-verification account (not even the free limited one). Distribution: a signed APK on the GitHub releases page only.** Accepted risk: from 2027 Google's developer verification may block installing unverified apps on certified devices; to be revisited then. Plan: section 7 rewritten; Play-only steps removed (closed test, listing, data safety, review timings, target-API deadlines as a gate, exact-alarm declaration, privacy-policy link in the app); kept because they still matter for a sideloaded APK: 16 KB pages, signing, install from unknown sources, the update path without a store (WP 10, WP 12).
+6. **Changing phones: never Google backup.** A new phone starts empty and pairs again. Plan: WP 5, section 6.4, DC-27 wording.
+7. **Minimum Android version: 12 (API 31).** Plan: minSdk 31 (WP 1); older-version items removed (`fullBackupContent`, notification-channel reasoning, 32-bit and Android 8 to 11 notes); the exact-alarm permission split was re-derived and stays, because API 31 and 32 are supported (section 6.2); the device matrix has Android 12 as its lowest entry (WP 12, emulator `tide12`).
+
+Consequences the owner may want to look at later (not open questions): there is no automatic update on the phone (section 7.1 step 4); and after 2027 the phone app may need the advanced install flow (section 7.3).
 
 ### 8.3 What is not settled
 
 - **Whether libnode with full ICU plus our better-sqlite3 runs on a phone at all, and whether a private `:core` process behaves as designed** (WP 0, P1 to P10). Nothing was run on Android hardware or an emulator; no Gradle build was run.
-- That `process.exit` in libnode ends the whole `:core` process, and that a socket from an inherited descriptor works in libnode (HYPOTHESIS).
+- That `process.exit` in libnode ends the whole `:core` process, and that a descriptor inherited from the service works as `process.stdin` in libnode (HYPOTHESIS).
 - Whether `better-sqlite3` 12.11.1 can be cross-built against Node 24 headers, and that the object form of `nativeBinding` plus `process.dlopen` works on Android (the object form is in `database.js:53-55` of 12.11.1, read; the dlopen path is untested).
 - The core on Node 24 (never run; WP 0 step 2).
 - A **Gradle build** of the generated project (scratch is a 7 GB RAM disk). The JDK 21 requirement comes from Gradle's compatibility table; the JDK 21 package source was verified from repository metadata (E11, E12) but not installed.
 - The Gradle task name with flavors (`connectedUniversalDebugAndroidTest` is derived from the template's flavor setup; confirm with `tasks --all`).
 - Real SQLite commit speed on phone flash; import time on a phone.
 - Ed25519 in the Android Keystore by API level (no official statement found).
-- Play listing asset sizes, data-safety acceptance for "collects nothing", AAB being mandatory, identity-verification duration, first-release review time (Google gives only "seven days or longer").
-- Whether the Google-signed hybrid universal APK installs everywhere (section 7.5).
-- Exact date of the 2027 global developer-verification rollout.
+- What Android 12 to 17 show when a user installs and updates a sideloaded APK (the screens and warnings; WP 12 records them), and whether an update over an old build keeps all data (INFERRED).
+- Whether the official barcode-scanner plugin works with no internet (its Android part depends on Google Play services; WP 13) and which licence terms those client libraries carry.
+- The length of a real pairing offer and the QR version it needs (WP 13 step 1 measures it).
+- Whether the system grants `USE_EXACT_ALARM` to a sideloaded app exactly as to a store app (INFERRED; WP 7 device test) and whether `SCHEDULE_EXACT_ALARM` is granted by default on Android 12.
+- How APK Signature Scheme v3 key rotation could soften a lost key (not researched).
+- Exact date and rules of the 2027 global developer-verification rollout (accepted risk, section 7.3).
 - Dependency and ICU licence review.
 - Phantom-process limits and `execve` rules from primary Android documents (only secondary sources; matters only for fallback (d)).
-- Whether HTML5 drag events fire from touch in the Android WebView; the WebView version floor for the Vite output on Android 8 to 10.
+- Whether HTML5 drag events fire from touch in the Android WebView; the WebView version floor for the Vite output on Android 12 (the WebView updates separately, so the floor is expected to be current; untested).
 - Whether the system keeps a bound, non-foreground `:core` alive long enough for a background sync (P6).
 - Android 17 behaviours beyond the local-network document.
 - Whether the full-ICU Node build works on the fogtape recipe as documented (NDK r27d `27.3.13750724`, Ubuntu 24.04, Python 3.13; `docs/BUILDING.md`, read 2026-12-18): documented, not run.
 - Whether a bound, non-foreground `:core` can be paused by Android while a background sync runs (INFERRED; not on a primary page read).
-- Whether Android 17 devices accept the hybrid-signed universal APK from Play (WP 12).
 
 ---
 
@@ -748,11 +751,11 @@ Android and Google:
 - https://developer.android.com/reference/android/net/wifi/WifiManager.MulticastLock
 - https://developer.android.com/develop/connectivity/wifi/use-nsd
 - https://developer.android.com/developer-verification and `/guides/faq`
-- https://support.google.com/googleplay/android-developer/answer/6112435, 14151465, 11926878, 9888170, 9859455, 9842756 (re-read 2026-12-18), 6334282
+- Google Play support pages (answers 6112435, 14151465, 11926878, 9888170, 9859455, 9842756, 6334282) were read for the earlier revisions and are **not used** after the owner's decision; answer 9888170 is still cited in section 6.2 for the exact-alarm permission policy. The earlier details are in the first committed version of this document (commit `ec94f62`).
 - https://dontkillmyapp.com/
 
 Tauri:
-- https://v2.tauri.app/start/prerequisites/, https://v2.tauri.app/distribute/google-play/, https://v2.tauri.app/plugin/notification/, `/plugin/dialog/`, `/plugin/deep-linking/`
+- https://v2.tauri.app/start/prerequisites/, https://v2.tauri.app/distribute/google-play/ (versionCode rule only), https://v2.tauri.app/distribute/sign/android/ (keytool, `keystore.properties`, Gradle signing; read 2026-12-18), https://v2.tauri.app/plugin/barcode-scanner/ (read 2026-12-18), https://raw.githubusercontent.com/tauri-apps/plugins-workspace/v2/plugins/barcode-scanner/android/build.gradle.kts (CameraX 1.5.1, ML Kit via Google Play services 18.1.0, minSdk 24; read 2026-12-18), https://www.npmjs.com/package/qrcode-generator (registry metadata read with `npm view` 2026-12-18: version 2.0.4, MIT, no dependencies), https://v2.tauri.app/plugin/notification/, `/plugin/dialog/`, `/plugin/deep-linking/`
 - https://github.com/tauri-apps/tauri/issues/9774 (sidecars on mobile)
 - Tauri notification plugin Android sources (`TauriNotificationManager.kt`, `NotificationStorage.kt`)
 
