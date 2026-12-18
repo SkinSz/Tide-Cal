@@ -288,8 +288,8 @@ describe("T4: recurrence", () => {
             recurrence_id: "20260914T090000",
             cancelled: false,
             title: "Moved standup",
-            start_wall: "10:00:00",
-            end_wall: "10:30:00",
+            start_wall: "2026-09-14T10:00", // CHANGED (DC-18 A.6): the full wall clock the window writes
+            end_wall: "2026-09-14T10:30",
             tz_id: "Europe/Berlin",
           },
         ],
@@ -299,12 +299,41 @@ describe("T4: recurrence", () => {
     expect(vevents).toBe(2);
     const uidLines = props.filter((p) => p === "UID:evt-ser");
     expect(uidLines.length).toBe(2);
-    const rec = props.find((p) => p.startsWith("RECURRENCE-ID:"));
-    expect(rec).toBe("RECURRENCE-ID:20260914T090000"); // ORIGINAL start (R2)
+    // CHANGED (DC-18 A.6): RECURRENCE-ID has the form of the series' DTSTART (TZID for a zoned series)
+    const rec = props.find((p) => p.startsWith("RECURRENCE-ID"));
+    expect(rec).toBe("RECURRENCE-ID;TZID=Europe/Berlin:20260914T090000"); // ORIGINAL start (R2)
     expect(props.some((p) => p === "SUMMARY:Moved standup")).toBe(true);
     // Overridden start_wall 10:00 anchored on the RECURRENCE-ID's own date
     // (Sep 14 — the occurrence's date, NOT the base's Sep 7).
     expect(props.some((p) => p.startsWith("DTSTART;TZID=Europe/Berlin:20260914T100000"))).toBe(true);
+  });
+
+  test("DC-18 A.6: a time alone in start_wall (imports before 2026-12-16) is still read as a time on that date", () => {
+    const out = exportToIcs(
+      base([seriesBase], {
+        series: [{ series_id: "ser-1", base_event_id: "evt-ser", recurrence_rule: "FREQ=WEEKLY" }],
+        overrides: [{ series_id: "ser-1", recurrence_id: "20260914T090000", cancelled: false, title: "Old form", start_wall: "10:00:00", end_wall: "10:30:00", tz_id: "Europe/Berlin" }],
+      }),
+    );
+    const { props } = parseIcs(out);
+    expect(props.some((p) => p.startsWith("DTSTART;TZID=Europe/Berlin:20260914T100000"))).toBe(true);
+    expect(props.some((p) => p.startsWith("DTEND;TZID=Europe/Berlin:20260914T103000"))).toBe(true);
+  });
+
+  test("DC-18 A.6: a changed date on ANOTHER day and one past midnight are written with their real start and end", () => {
+    const out = exportToIcs(
+      base([seriesBase], {
+        series: [{ series_id: "ser-1", base_event_id: "evt-ser", recurrence_rule: "FREQ=WEEKLY" }],
+        overrides: [
+          { series_id: "ser-1", recurrence_id: "20260914T090000", cancelled: false, title: "Other day", start_wall: "2026-09-15T16:00", end_wall: "2026-09-15T16:30", tz_id: "Europe/Berlin" },
+          { series_id: "ser-1", recurrence_id: "20260921T090000", cancelled: false, title: "Past midnight", start_wall: "2026-09-21T23:30", end_wall: "2026-09-22T00:30", tz_id: "Europe/Berlin" },
+        ],
+      }),
+    );
+    const { props } = parseIcs(out);
+    for (const w of ["DTSTART;TZID=Europe/Berlin:20260915T160000", "DTEND;TZID=Europe/Berlin:20260915T163000", "DTSTART;TZID=Europe/Berlin:20260921T233000", "DTEND;TZID=Europe/Berlin:20260922T003000"]) {
+      expect(props.some((p) => p.startsWith(w)), w).toBe(true);
+    }
   });
 
   test("cancelled occurrence -> STATUS:CANCELLED representation, still exported", () => {

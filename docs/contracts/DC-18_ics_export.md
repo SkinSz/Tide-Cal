@@ -5,6 +5,8 @@ Status: APPROVED by project owner (2026-08-29). Implementation NOT yet
 Implementation: AUTHORIZED by the owner 2026-09-08 and IMPLEMENTED
         (4b5e6a8); shipped in v0.1.1. The design-only wording above is
         historical.
+        Amendment A (reminders): APPROVED by project owner (2026-12-16),
+        implementation authorized. See Appendix A at the end.
 
 Depends on: Architecture Spec v0.3 §6 (Calendar Domain), §26 (External
             Calendar Formats); DC-01; DC-07 (SQLite schema, v5)
@@ -234,3 +236,47 @@ table, the all-day exclusive-DTEND rule, the recurrence/override/
 cancellation representation, reminders-deferred (§3.5), and the
 zero-dependency exporter stance (§5). Implementation follows only
 after approval, per the standing workflow.
+
+==================================================
+APPENDIX A — AMENDMENT 2026-12-15: REMINDERS IN THE EXPORT
+==================================================
+Status: APPROVED by project owner (2026-12-16).
+Replaces: 3.5 and the VALARM line of 7.
+Counterpart for import: DC-23 Appendix A.
+
+A.1 Each switched-on reminder is written as one VALARM inside the VEVENT of
+    its appointment (for a series: the VEVENT that carries the RRULE) with
+    ACTION:DISPLAY, DESCRIPTION = the escaped title, and a TRIGGER relative
+    to the start. The exporter stays a pure function and read-only.
+A.2 Timed appointment: TRIGGER:-PT<minutes>M, and TRIGGER:PT0S for 0.
+    Whole-day appointment: the time from at_time (or the 20:00 default) on
+    the day before until 00:00 of the first day, so 20:00 is TRIGGER:-PT4H
+    and 00:00 is TRIGGER:-P1D.
+A.3 A switched-off reminder is NOT a VALARM, because another app would ring
+    it. It is written as the property X-TIDE-REMINDER-OFF of the VEVENT with
+    the minutes ("30") or, for a whole-day appointment, the time ("20:00").
+    Other apps ignore unknown X- properties (RFC 5545 3.8.8.2).
+A.4 A changed date of a series carries the same VALARM as its series, so it
+    also reminds in apps that treat it as a separate appointment (same
+    ACTION and TRIGGER; DESCRIPTION is the title of that date). A cancelled
+    date carries none.
+A.5 The UID stays the Tide event_id. Accepted limit: an appointment that came
+    from another app and is exported back may appear there a second time,
+    because Tide does not store the original UID.
+A.6 RECURRENCE-ID has the same form as the DTSTART of its series (RFC 5545
+    3.8.4.4): with TZID for a zoned series, VALUE=DATE for a whole-day series,
+    UTC for a UTC series. Before, it was always written without a zone, which
+    other apps may not match to the series. The end of a changed or cancelled
+    date without an end of its own is its start plus the length of the series'
+    appointment, also over several days
+    (before, the end of the FIRST date was written, so the end lay before the
+    start).
+    A changed date is written with its real new start and end, also on
+    another day or past midnight, from the stored full wall clock. A time
+    alone (from imports before 2026-12-16) is read as a time on that date.
+A.7 Tests: X1 each form of A.2 read back by an independent parser to the same
+    moment; X2 A.3; X3 A.4; X4 an appointment without a reminder is
+    byte-identical to the export before this amendment (except DTSTAMP and
+    the lines A.6 corrects);
+    X5 round trip = DC-23 M7; X6 A.6 for a
+    zoned, a UTC and a whole-day series, one and several days long.

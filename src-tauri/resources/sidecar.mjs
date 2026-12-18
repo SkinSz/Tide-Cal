@@ -1,10 +1,10 @@
 // src/application/build_info.ts
 function getBuildInfo() {
   return {
-    version: "0.1.1",
-    commit: "6ad94af548cae627ebdbcb6533a2daeccfaf9e81",
+    version: "0.2.0",
+    commit: "8030948512669feeb4929b806f39f89d4dd93b3b",
     dirty: !0,
-    label: "6ad94af548ca-dirty"
+    label: "803094851266-dirty"
   };
 }
 
@@ -468,10 +468,11 @@ function deviceNameViews(rows, selfDeviceId) {
 
 // src/application/reminder_engine.ts
 var DEFAULT_ALL_DAY_REMINDER_TIME = "20:00";
+var FIRST_SEEN_MARGIN_MS = 3e4;
 function rebuildSchedule(events, reminders, nowMs, lastTickMs, onTimeFromMs, firstSeen) {
   let lateKey = (key2, fireAt) => {
     let seen = firstSeen?.get(key2);
-    return seen !== void 0 && seen - fireAt > 3e4;
+    return seen !== void 0 && seen - fireAt > FIRST_SEEN_MARGIN_MS;
   }, out = [], byEntity = new Map(events.map((e) => [e.entity_id, e]));
   for (let rem of reminders) {
     let ev = byEntity.get(rem.entity_id);
@@ -671,11 +672,12 @@ function expandOccurrences(series, windowStartId, windowEndId, stats) {
           base.getUTCSeconds()
         )
       );
-      if (d.setUTCDate(base.getUTCDate()), d.getUTCDate() !== base.getUTCDate()) {
+      if (d.setUTCDate(base.getUTCDate()), Number.isNaN(d.getTime()) || yi > hardCap * rule.interval) break;
+      if (d.getUTCDate() !== base.getUTCDate()) {
         examined();
         continue;
       }
-      if (rule.until !== null && dateOnlyId(d) > rule.until || yi > hardCap * rule.interval) break;
+      if (rule.until !== null && dateOnlyId(d) > rule.until) break;
       if (pastWindow(d)) {
         examined();
         break;
@@ -696,7 +698,8 @@ function expandOccurrences(series, windowStartId, windowEndId, stats) {
         base.getUTCSeconds()
       )
     );
-    if (d.setUTCDate(dayOfMonth), d.getUTCDate() !== dayOfMonth) {
+    if (d.setUTCDate(dayOfMonth), Number.isNaN(d.getTime()) || mi > hardCap * rule.interval) break;
+    if (d.getUTCDate() !== dayOfMonth) {
       examined();
       continue;
     }
@@ -872,7 +875,7 @@ function applyWithFirstSeen(db, record, apply) {
   try {
     if (result = apply(), eventAfter = affectedEvent(db, record) ?? eventBefore, candidates = [], eventAfter !== null)
       for (let [key2, f] of scheduledTimes(db, eventAfter, nowMs)) {
-        if (nowMs - f.fire_at_ms <= 3e4) continue;
+        if (nowMs - f.fire_at_ms <= FIRST_SEEN_MARGIN_MS) continue;
         let end = f.event_end_ms;
         end === void 0 || end <= nowMs || candidates.push([key2, f]);
       }
@@ -2763,7 +2766,7 @@ function isUniqueViolation(err2) {
   return (err2 instanceof Error ? err2.message : String(err2)).includes("UNIQUE constraint failed");
 }
 function quarantineRecord(db, opts) {
-  let usable2 = usableOrigin(opts.rawRecord);
+  let usable2 = usableOrigin(opts.rawRecord), rawText = JSON.stringify(opts.rawRecord);
   if (usable2 !== null) {
     let sameKindOnly = opts.reason === DUPLICATE_DIFFERENT_CONTENT_REASON;
     if (db.prepare(
@@ -2773,7 +2776,8 @@ function quarantineRecord(db, opts) {
            AND (? = 0 OR quarantine_reason = ?)
          LIMIT 1`
     ).get(usable2.origin, usable2.seq, WAITING_ON_CHANGE_REASON, sameKindOnly ? 1 : 0, DUPLICATE_DIFFERENT_CONTENT_REASON) !== void 0) return;
-  }
+  } else if (opts.rawRecord?.tide_stub === void 0 && prep(db, "SELECT 1 FROM quarantine WHERE origin_device_id IS NULL AND raw_record = ? LIMIT 1").get(rawText) !== void 0)
+    return;
   prep(db, `
     INSERT INTO quarantine
       (quarantine_reason, received_at_hlc, sender_device_id, raw_record, origin_device_id, origin_seq, charged_to)
@@ -2781,7 +2785,7 @@ function quarantineRecord(db, opts) {
     opts.reason,
     Date.now(),
     opts.senderDeviceId,
-    JSON.stringify(opts.rawRecord),
+    rawText,
     usable2?.origin ?? null,
     usable2?.seq ?? null,
     usable2?.origin ?? `unattributed:${opts.deliveredBy ?? opts.senderDeviceId}`
@@ -4967,7 +4971,7 @@ var EventCore = class {
    * Any EXTRA reminders (added concurrently on other devices) are removed as
    * ordinary member_remove changes, so saving keeps exactly one everywhere.
    */
-  setReminder(eventId, reminder) {
+  setReminder(eventId, reminder, newMemberId) {
     if (!Number.isInteger(reminder.minutesBefore) || reminder.minutesBefore < 0)
       throw new Error("setReminder: minutes_before must be a non-negative integer");
     let atTime = reminder.atTime ?? null;
@@ -4979,7 +4983,7 @@ var EventCore = class {
       minutes_before: reminder.minutesBefore,
       enabled: reminder.enabled ? 1 : 0,
       ...atTime !== null ? { at_time: atTime } : {}
-    }, keep = ids[0], memberId = keep ?? `rem-${randomUUID2()}`, hlc = this.hlc.now();
+    }, keep = ids[0], memberId = keep ?? newMemberId ?? `rem-${randomUUID2()}`, hlc = this.hlc.now();
     if (this.liveDeleteFor(eventId)) {
       this.writeBundle(eventId, {
         members: /* @__PURE__ */ new Map([[`reminders.${memberId}`, { minutes_before: reminder.minutesBefore, enabled: reminder.enabled, at_time: atTime }]])
@@ -8573,6 +8577,19 @@ function foldLine(line) {
  `);
 }
 var p2 = (n2) => String(n2).padStart(2, "0");
+function reminderTrigger(allDay, minutesBefore, atTime) {
+  if (!allDay) return minutesBefore === 0 ? "PT0S" : `-PT${minutesBefore}M`;
+  let [h2, m] = (atTime ?? "20:00").split(":").map(Number), before = 1440 - (h2 * 60 + m);
+  if (before >= 1440) return "-P1D";
+  let hh = Math.floor(before / 60), mm = before % 60;
+  return `-PT${hh > 0 ? `${hh}H` : ""}${mm > 0 ? `${mm}M` : ""}`;
+}
+function reminderParts(r, allDay, title) {
+  return r === void 0 ? { off: [], alarm: [] } : r.enabled ? {
+    off: [],
+    alarm: ["BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${escapeText(title)}`, `TRIGGER:${reminderTrigger(allDay, r.minutes_before, r.at_time)}`, "END:VALARM"]
+  } : { off: [`X-TIDE-REMINDER-OFF:${allDay ? r.at_time ?? "20:00" : r.minutes_before}`], alarm: [] };
+}
 function utcStamp(ms) {
   let d = new Date(ms);
   return `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}T${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}Z`;
@@ -8631,6 +8648,10 @@ function isIANAZone(tz) {
 function exclusiveEndDate(inclusiveYYYYMMDD) {
   let [y, m, d] = inclusiveYYYYMMDD.split("-").map(Number), dt = new Date(Date.UTC(y, m - 1, d));
   return dt.setUTCDate(dt.getUTCDate() + 1), `${dt.getUTCFullYear()}-${p2(dt.getUTCMonth() + 1)}-${p2(dt.getUTCDate())}`;
+}
+function dateEndOf(occurrenceDate, base) {
+  let ms = (d) => Date.parse(`${d}T00:00:00Z`), spanDays = Math.round((ms(base.end_date) - ms(base.start_date ?? base.end_date)) / 864e5);
+  return exclusiveEndDate(new Date(ms(occurrenceDate) + spanDays * 864e5).toISOString().slice(0, 10));
 }
 function vtimezone(tz, aroundMs) {
   let lines = ["BEGIN:VTIMEZONE", `TZID:${tz}`], o0 = tzOffsetMs(aroundMs, tz), year = 365.25 * 864e5;
@@ -8696,8 +8717,19 @@ function fmtOffset(ms) {
   let sign = ms < 0 ? "-" : "+", a = Math.abs(ms), totalMin = Math.round(a / 6e4), h2 = Math.floor(totalMin / 60), m = totalMin % 60;
   return `${sign}${p2(h2)}${p2(m)}`;
 }
+function ruleDatesAmong(e, rule, keys) {
+  if (keys.length === 0) return /* @__PURE__ */ new Set();
+  let dayOf = (k) => `${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6, 8)}`, sorted = [...keys].sort(), date = e.all_day ? e.start_date : isIANAZone(e.tz_id) && e.utc_start_ms != null ? localDateOf(e.utc_start_ms, e.tz_id) : null;
+  if (!date) return null;
+  let start = `${date}T${e.all_day ? "00:00:00" : (e.start_wall ?? "00:00:00").slice(0, 8)}`;
+  try {
+    return new Set(expandOccurrences({ series_id: "", base_start_wall: start, tz_id: e.tz_id ?? "", recurrence_rule: rule }, dayOf(sorted[0]), dayOf(sorted[sorted.length - 1])));
+  } catch {
+    return null;
+  }
+}
 function exportToIcs(input) {
-  let calendars = new Map(input.calendars.map((c) => [c.calendar_id, c.title])), seriesByBase = new Map(input.series.map((s) => [s.base_event_id, s])), overridesBySeries = /* @__PURE__ */ new Map();
+  let calendars = new Map(input.calendars.map((c) => [c.calendar_id, c.title])), seriesByBase = new Map(input.series.map((s) => [s.base_event_id, s])), remByEvent = new Map((input.reminders ?? []).map((r) => [r.event_id, r])), overridesBySeries = /* @__PURE__ */ new Map();
   for (let o of input.overrides) {
     let list = overridesBySeries.get(o.series_id);
     list || overridesBySeries.set(o.series_id, list = []), list.push(o);
@@ -8714,9 +8746,10 @@ function exportToIcs(input) {
   let dtstamp = utcStamp(input.nowMs);
   for (let e of input.events) {
     let series = seriesByBase.get(e.event_id), calTitle = calendars.get(e.calendar_id);
-    if (lines.push(...vevent(e, calTitle, dtstamp, series?.recurrence_rule)), !!series)
-      for (let o of overridesBySeries.get(series.series_id) ?? [])
-        lines.push(...overrideVevent(e, series, o, calTitle, dtstamp));
+    if (lines.push(...vevent(e, calTitle, dtstamp, series?.recurrence_rule, remByEvent.get(e.event_id))), !series) continue;
+    let ovs = overridesBySeries.get(series.series_id) ?? [], ruleDates = ruleDatesAmong(e, series.recurrence_rule, ovs.filter((o) => o.cancelled).map((o) => o.recurrence_id));
+    for (let o of ovs)
+      o.cancelled && ruleDates !== null && !ruleDates.has(o.recurrence_id) || lines.push(...overrideVevent(e, series, o, calTitle, dtstamp, remByEvent.get(e.event_id)));
   }
   return lines.push("END:VCALENDAR"), lines.map(foldLine).join(`\r
 `) + `\r
@@ -8741,7 +8774,7 @@ function wallToUtcMs(localMidnightUtcMs, hh, mi, ss, tz) {
   }
   return u;
 }
-function vevent(e, calTitle, dtstamp, recurrenceRule) {
+function vevent(e, calTitle, dtstamp, recurrenceRule, reminder) {
   let lines = ["BEGIN:VEVENT"];
   lines.push(`UID:${escapeText(e.event_id)}`), lines.push(`DTSTAMP:${dtstamp}`), lines.push("SEQUENCE:0"), recurrenceRule !== void 0 && lines.push(`RRULE:${conformRRule(recurrenceRule, e)}`);
   let anomalies = [];
@@ -8754,15 +8787,18 @@ function vevent(e, calTitle, dtstamp, recurrenceRule) {
   lines.push(`SUMMARY:${escapeText(e.title)}`), e.description !== "" && lines.push(`DESCRIPTION:${escapeText(e.description)}`), calTitle !== void 0 && lines.push(`X-TIDE-CALENDAR:${escapeText(calTitle)}`);
   for (let i = 0; i < anomalies.length; i++)
     lines.push(`X-TIDE-ERROR${anomalies.length > 1 ? `-${i + 1}` : ""}:${escapeText(anomalies[i])}`);
-  return lines.push("END:VEVENT"), lines;
+  let rem = reminderParts(reminder, e.all_day, e.title);
+  return lines.push(...rem.off, ...rem.alarm), lines.push("END:VEVENT"), lines;
 }
-function overrideVevent(base, series, o, calTitle, dtstamp) {
+function overrideVevent(base, series, o, calTitle, dtstamp, reminder) {
   let lines = ["BEGIN:VEVENT"];
   lines.push(`UID:${escapeText(base.event_id)}`), lines.push(`DTSTAMP:${dtstamp}`), lines.push("SEQUENCE:0");
   let anomalies = [], effTz = isIANAZone(o.tz_id) ? o.tz_id : isIANAZone(base.tz_id) ? base.tz_id : null, ridDate = o.recurrence_id.slice(0, 8), occurrenceDate = `${ridDate.slice(0, 4)}-${ridDate.slice(4, 6)}-${ridDate.slice(6, 8)}`;
-  if (lines.push(`RECURRENCE-ID:${o.recurrence_id}`), o.cancelled) {
+  if (lines.push(
+    base.all_day ? `RECURRENCE-ID;VALUE=DATE:${ridDate}` : isIANAZone(base.tz_id) ? `RECURRENCE-ID;TZID=${base.tz_id}:${o.recurrence_id}` : `RECURRENCE-ID:${o.recurrence_id}Z`
+  ), o.cancelled) {
     if (lines.push("STATUS:CANCELLED"), base.all_day && base.end_date)
-      lines.push(`DTSTART;VALUE=DATE:${occurrenceDate.replace(/-/g, "")}`), lines.push(`DTEND;VALUE=DATE:${exclusiveEndDate(base.end_date).replace(/-/g, "")}`);
+      lines.push(`DTSTART;VALUE=DATE:${occurrenceDate.replace(/-/g, "")}`), lines.push(`DTEND;VALUE=DATE:${dateEndOf(occurrenceDate, base).replace(/-/g, "")}`);
     else if (base.utc_start_ms != null && base.utc_end_ms != null) {
       let baseUtcDate = new Date(base.utc_start_ms).toISOString().slice(0, 10), [by, bm, bd] = baseUtcDate.split("-").map(Number), [oy, om, od] = occurrenceDate.split("-").map(Number), dayDeltaMs = Date.UTC(oy, om - 1, od) - Date.UTC(by, bm - 1, bd);
       lines.push(`DTSTART:${utcStamp(base.utc_start_ms + dayDeltaMs)}`), lines.push(`DTEND:${utcStamp(base.utc_end_ms + dayDeltaMs)}`);
@@ -8771,11 +8807,30 @@ function overrideVevent(base, series, o, calTitle, dtstamp) {
     lines.push(`SUMMARY:${escapeText(o.title ?? base.title)}`);
   } else {
     let title = o.title ?? base.title, startWall = o.start_wall ?? base.start_wall, endWall = o.end_wall ?? base.end_wall, tz = effTz;
-    if (base.all_day)
-      base.start_date && base.end_date ? (base.start_date, lines.push(`DTSTART;VALUE=DATE:${occurrenceDate.replace(/-/g, "")}`), lines.push(`DTEND;VALUE=DATE:${exclusiveEndDate(base.end_date).replace(/-/g, "")}`)) : anomalies.push("modified all-day override: base missing date columns"), lines.push(`SUMMARY:${escapeText(title)}`);
-    else if (tz && startWall && endWall) {
-      let s = zonedEpochMs(occurrenceDate, startWall, tz), en = zonedEpochMs(occurrenceDate, endWall, tz);
-      Number.isFinite(s) && Number.isFinite(en) ? (lines.push(`DTSTART;TZID=${tz}:${wallStamp(occurrenceDate, startWall)}`), lines.push(`DTEND;TZID=${tz}:${wallStamp(occurrenceDate, endWall)}`)) : anomalies.push("modified override: wall times not resolvable"), lines.push(`SUMMARY:${escapeText(title)}`);
+    if (base.all_day) {
+      if (base.start_date && base.end_date) {
+        let day = o.start_wall && o.start_wall.includes("T") ? o.start_wall.slice(0, 10) : occurrenceDate, endEx = dateEndOf(day, base);
+        if (o.end_wall && o.end_wall.includes("T")) {
+          let ed2 = o.end_wall.slice(0, 10);
+          endEx = o.end_wall.slice(11, 16) === "00:00" && ed2 > day ? ed2 : exclusiveEndDate(ed2);
+        }
+        lines.push(`DTSTART;VALUE=DATE:${day.replace(/-/g, "")}`), lines.push(`DTEND;VALUE=DATE:${endEx.replace(/-/g, "")}`);
+      } else
+        anomalies.push("modified all-day override: base missing date columns");
+      lines.push(`SUMMARY:${escapeText(title)}`);
+    } else if (tz && startWall && endWall) {
+      let splitWall = (w, day) => {
+        let i = w.indexOf("T"), time = i < 0 ? w : w.slice(i + 1);
+        return { day: i < 0 ? day : w.slice(0, i), time: time.length === 5 ? `${time}:00` : time };
+      }, sp = splitWall(startWall, occurrenceDate), ep = splitWall(endWall, sp.day);
+      !endWall.includes("T") && ep.time < sp.time && (ep = { ...ep, day: new Date(Date.parse(`${sp.day}T00:00:00Z`) + 864e5).toISOString().slice(0, 10) });
+      let s = zonedEpochMs(sp.day, sp.time, tz);
+      if (o.end_wall == null && Number.isFinite(s) && base.utc_start_ms != null && base.utc_end_ms != null) {
+        let w = localWallStamp(s + (base.utc_end_ms - base.utc_start_ms), tz);
+        ep = { day: `${w.slice(0, 4)}-${w.slice(4, 6)}-${w.slice(6, 8)}`, time: `${w.slice(9, 11)}:${w.slice(11, 13)}:${w.slice(13, 15)}` };
+      }
+      let en = zonedEpochMs(ep.day, ep.time, tz);
+      Number.isFinite(s) && Number.isFinite(en) ? (lines.push(`DTSTART;TZID=${tz}:${wallStamp(sp.day, sp.time)}`), lines.push(`DTEND;TZID=${tz}:${wallStamp(ep.day, ep.time)}`)) : anomalies.push("modified override: wall times not resolvable"), lines.push(`SUMMARY:${escapeText(title)}`);
     } else if (base.utc_start_ms != null && base.utc_end_ms != null) {
       let baseUtcDate = new Date(base.utc_start_ms).toISOString().slice(0, 10), [by, bm, bd] = baseUtcDate.split("-").map(Number), [oy, om, od] = occurrenceDate.split("-").map(Number), dayDeltaMs = Date.UTC(oy, om - 1, od) - Date.UTC(by, bm - 1, bd);
       lines.push(`DTSTART:${utcStamp(base.utc_start_ms + dayDeltaMs)}`), lines.push(`DTEND:${utcStamp(base.utc_end_ms + dayDeltaMs)}`), lines.push(`SUMMARY:${escapeText(title)}`);
@@ -8785,7 +8840,7 @@ function overrideVevent(base, series, o, calTitle, dtstamp) {
   calTitle !== void 0 && lines.push(`X-TIDE-CALENDAR:${escapeText(calTitle)}`);
   for (let i = 0; i < anomalies.length; i++)
     lines.push(`X-TIDE-ERROR${anomalies.length > 1 ? `-${i + 1}` : ""}:${escapeText(anomalies[i])}`);
-  return lines.push("END:VEVENT"), lines;
+  return o.cancelled || lines.push(...reminderParts(reminder, base.all_day, o.title ?? base.title).alarm), lines.push("END:VEVENT"), lines;
 }
 function buildExportInput(core, nowMs) {
   let events = core.db.prepare(
@@ -8799,13 +8854,192 @@ function buildExportInput(core, nowMs) {
   ).all(), overrides = core.db.prepare(
     `SELECT series_id, recurrence_id, cancelled, title, start_wall, end_wall, tz_id
        FROM occurrence_overrides ORDER BY series_id, recurrence_id`
-  ).all().map((o) => ({ ...o, cancelled: o.cancelled !== 0 }));
-  return { calendars, events, series, overrides, nowMs };
+  ).all().map((o) => ({ ...o, cancelled: o.cancelled !== 0 })), reminders = core.db.prepare(
+    `SELECT entity_id AS event_id, minutes_before, enabled, at_time FROM reminders r
+       WHERE member_id = (SELECT MIN(member_id) FROM reminders WHERE entity_id = r.entity_id)
+         AND entity_id IN (SELECT event_id FROM events)`
+  ).all().map((r) => ({ ...r, enabled: r.enabled !== 0 }));
+  return { calendars, events, series, overrides, reminders, nowMs };
 }
 
 // src/interop/ics_import.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-var MAX_FILE_BYTES = 8 * 1024 * 1024, MAX_LINES = 2e5, MAX_EVENTS = 5e4;
+import { createHash as createHash4 } from "node:crypto";
+
+// src/interop/windows_zones.ts
+var WINDOWS_ZONES = {
+  "Dateline Standard Time": "Etc/GMT+12",
+  "UTC-11": "Etc/GMT+11",
+  "Aleutian Standard Time": "America/Adak",
+  "Hawaiian Standard Time": "Pacific/Honolulu",
+  "Marquesas Standard Time": "Pacific/Marquesas",
+  "Alaskan Standard Time": "America/Anchorage",
+  "UTC-09": "Etc/GMT+9",
+  "Pacific Standard Time (Mexico)": "America/Tijuana",
+  "UTC-08": "Etc/GMT+8",
+  "Pacific Standard Time": "America/Los_Angeles",
+  "US Mountain Standard Time": "America/Phoenix",
+  "Mountain Standard Time": "America/Denver",
+  "Yukon Standard Time": "America/Whitehorse",
+  "Central America Standard Time": "America/Guatemala",
+  "Central Standard Time": "America/Chicago",
+  "Easter Island Standard Time": "Pacific/Easter",
+  "Central Standard Time (Mexico)": "America/Mexico_City",
+  "Canada Central Standard Time": "America/Regina",
+  "SA Pacific Standard Time": "America/Bogota",
+  "Eastern Standard Time (Mexico)": "America/Cancun",
+  "Eastern Standard Time": "America/New_York",
+  "Haiti Standard Time": "America/Port-au-Prince",
+  "Cuba Standard Time": "America/Havana",
+  "US Eastern Standard Time": "America/Indianapolis",
+  "Turks And Caicos Standard Time": "America/Grand_Turk",
+  "Paraguay Standard Time": "America/Asuncion",
+  "Atlantic Standard Time": "America/Halifax",
+  "Venezuela Standard Time": "America/Caracas",
+  "Central Brazilian Standard Time": "America/Cuiaba",
+  "SA Western Standard Time": "America/La_Paz",
+  "Pacific SA Standard Time": "America/Santiago",
+  "Newfoundland Standard Time": "America/St_Johns",
+  "Tocantins Standard Time": "America/Araguaina",
+  "E. South America Standard Time": "America/Sao_Paulo",
+  "SA Eastern Standard Time": "America/Cayenne",
+  "Argentina Standard Time": "America/Buenos_Aires",
+  "Montevideo Standard Time": "America/Montevideo",
+  "Magallanes Standard Time": "America/Punta_Arenas",
+  "Saint Pierre Standard Time": "America/Miquelon",
+  "Bahia Standard Time": "America/Bahia",
+  "UTC-02": "Etc/GMT+2",
+  "Azores Standard Time": "Atlantic/Azores",
+  "Cape Verde Standard Time": "Atlantic/Cape_Verde",
+  UTC: "Etc/UTC",
+  "GMT Standard Time": "Europe/London",
+  "Greenwich Standard Time": "Atlantic/Reykjavik",
+  "Sao Tome Standard Time": "Africa/Sao_Tome",
+  "Morocco Standard Time": "Africa/Casablanca",
+  "W. Europe Standard Time": "Europe/Berlin",
+  "Central Europe Standard Time": "Europe/Budapest",
+  "Romance Standard Time": "Europe/Paris",
+  "Central European Standard Time": "Europe/Warsaw",
+  "W. Central Africa Standard Time": "Africa/Lagos",
+  "GTB Standard Time": "Europe/Bucharest",
+  "Middle East Standard Time": "Asia/Beirut",
+  "Egypt Standard Time": "Africa/Cairo",
+  "E. Europe Standard Time": "Europe/Chisinau",
+  "Syria Standard Time": "Asia/Damascus",
+  "West Bank Standard Time": "Asia/Hebron",
+  "South Africa Standard Time": "Africa/Johannesburg",
+  "FLE Standard Time": "Europe/Kiev",
+  "Israel Standard Time": "Asia/Jerusalem",
+  "South Sudan Standard Time": "Africa/Juba",
+  "Kaliningrad Standard Time": "Europe/Kaliningrad",
+  "Sudan Standard Time": "Africa/Khartoum",
+  "Libya Standard Time": "Africa/Tripoli",
+  "Namibia Standard Time": "Africa/Windhoek",
+  "Jordan Standard Time": "Asia/Amman",
+  "Arabic Standard Time": "Asia/Baghdad",
+  "Turkey Standard Time": "Europe/Istanbul",
+  "Arab Standard Time": "Asia/Riyadh",
+  "Belarus Standard Time": "Europe/Minsk",
+  "Russian Standard Time": "Europe/Moscow",
+  "E. Africa Standard Time": "Africa/Nairobi",
+  "Iran Standard Time": "Asia/Tehran",
+  "Arabian Standard Time": "Asia/Dubai",
+  "Astrakhan Standard Time": "Europe/Astrakhan",
+  "Azerbaijan Standard Time": "Asia/Baku",
+  "Russia Time Zone 3": "Europe/Samara",
+  "Mauritius Standard Time": "Indian/Mauritius",
+  "Saratov Standard Time": "Europe/Saratov",
+  "Georgian Standard Time": "Asia/Tbilisi",
+  "Volgograd Standard Time": "Europe/Volgograd",
+  "Caucasus Standard Time": "Asia/Yerevan",
+  "Afghanistan Standard Time": "Asia/Kabul",
+  "West Asia Standard Time": "Asia/Tashkent",
+  "Ekaterinburg Standard Time": "Asia/Yekaterinburg",
+  "Pakistan Standard Time": "Asia/Karachi",
+  "Qyzylorda Standard Time": "Asia/Qyzylorda",
+  "India Standard Time": "Asia/Kolkata",
+  "Sri Lanka Standard Time": "Asia/Colombo",
+  "Nepal Standard Time": "Asia/Kathmandu",
+  "Central Asia Standard Time": "Asia/Almaty",
+  "Bangladesh Standard Time": "Asia/Dhaka",
+  "Omsk Standard Time": "Asia/Omsk",
+  "Myanmar Standard Time": "Asia/Yangon",
+  "SE Asia Standard Time": "Asia/Bangkok",
+  "Altai Standard Time": "Asia/Barnaul",
+  "W. Mongolia Standard Time": "Asia/Hovd",
+  "North Asia Standard Time": "Asia/Krasnoyarsk",
+  "N. Central Asia Standard Time": "Asia/Novosibirsk",
+  "Tomsk Standard Time": "Asia/Tomsk",
+  "China Standard Time": "Asia/Shanghai",
+  "North Asia East Standard Time": "Asia/Irkutsk",
+  "Singapore Standard Time": "Asia/Singapore",
+  "W. Australia Standard Time": "Australia/Perth",
+  "Taipei Standard Time": "Asia/Taipei",
+  "Ulaanbaatar Standard Time": "Asia/Ulaanbaatar",
+  "Aus Central W. Standard Time": "Australia/Eucla",
+  "Transbaikal Standard Time": "Asia/Chita",
+  "Tokyo Standard Time": "Asia/Tokyo",
+  "North Korea Standard Time": "Asia/Pyongyang",
+  "Korea Standard Time": "Asia/Seoul",
+  "Yakutsk Standard Time": "Asia/Yakutsk",
+  "Cen. Australia Standard Time": "Australia/Adelaide",
+  "AUS Central Standard Time": "Australia/Darwin",
+  "E. Australia Standard Time": "Australia/Brisbane",
+  "AUS Eastern Standard Time": "Australia/Sydney",
+  "West Pacific Standard Time": "Pacific/Port_Moresby",
+  "Tasmania Standard Time": "Australia/Hobart",
+  "Vladivostok Standard Time": "Asia/Vladivostok",
+  "Lord Howe Standard Time": "Australia/Lord_Howe",
+  "Bougainville Standard Time": "Pacific/Bougainville",
+  "Russia Time Zone 10": "Asia/Srednekolymsk",
+  "Magadan Standard Time": "Asia/Magadan",
+  "Norfolk Standard Time": "Pacific/Norfolk",
+  "Sakhalin Standard Time": "Asia/Sakhalin",
+  "Central Pacific Standard Time": "Pacific/Guadalcanal",
+  "Russia Time Zone 11": "Asia/Kamchatka",
+  "New Zealand Standard Time": "Pacific/Auckland",
+  "UTC+12": "Etc/GMT-12",
+  "Fiji Standard Time": "Pacific/Fiji",
+  "Chatham Islands Standard Time": "Pacific/Chatham",
+  "UTC+13": "Etc/GMT-13",
+  "Tonga Standard Time": "Pacific/Tongatapu",
+  "Samoa Standard Time": "Pacific/Apia",
+  "Line Islands Standard Time": "Pacific/Kiritimati"
+};
+
+// src/interop/ics_import.ts
+var LOSS_KINDS = [
+  "reminder",
+  "repeat",
+  "removed-date",
+  "timezone",
+  "hour-off",
+  "changed-date",
+  "place",
+  "attendees",
+  "attachments",
+  "links",
+  "categories",
+  "damaged",
+  "repeat-kept",
+  "kept-date",
+  "extra-date",
+  "first-date",
+  "other"
+], MAX_LOSS_TITLES = 20;
+function groupLosses(losses) {
+  let out = [];
+  for (let kind of LOSS_KINDS) {
+    let seen = /* @__PURE__ */ new Set(), titles = [], n2 = 0;
+    for (let l of losses) {
+      if (l.kind !== kind) continue;
+      let key2 = l.uid === "" ? `#${n2}` : l.uid;
+      seen.has(key2) || (seen.add(key2), n2++, l.title !== "" && titles.length < MAX_LOSS_TITLES && !titles.includes(l.title) && titles.push(l.title));
+    }
+    n2 > 0 && out.push({ kind, count: n2, titles });
+  }
+  return out;
+}
+var MAX_FILE_BYTES = 8 * 1024 * 1024, MAX_LINES = 2e5, MAX_EVENTS = 5e4, MAX_ALARMS = 20, MAX_EXDATES = 2e3;
 function failHard(reason) {
   throw new Error(`ics import: ${reason}`);
 }
@@ -8819,7 +9053,7 @@ function parseIcs(text) {
   let lines = [];
   for (let raw of lines0)
     (raw.startsWith(" ") || raw.startsWith("	")) && lines.length > 0 ? lines[lines.length - 1] += raw.slice(1) : lines.push(raw);
-  let events = [], inVtimezone = !1, current = null, inForeignComponent = !1, foreignName = "";
+  let events = [], inVtimezone = !1, current = null, alarm = null, inForeignComponent = !1, foreignName = "", damaged = !1;
   for (let line of lines) {
     if (line === "BEGIN:VTIMEZONE") {
       inVtimezone = !0;
@@ -8829,23 +9063,25 @@ function parseIcs(text) {
       inVtimezone = !1;
       continue;
     }
-    if (inVtimezone) continue;
+    if (inVtimezone && line === "BEGIN:VEVENT" && (inVtimezone = !1, damaged = !0), inVtimezone) continue;
     if (line.startsWith("BEGIN:")) {
       let comp = line.slice(6).trim().toUpperCase();
-      comp === "VEVENT" && current === null && !inForeignComponent ? (events.length >= MAX_EVENTS && failHard(`too many VEVENTs (> ${MAX_EVENTS})`), current = { props: [] }) : comp === "VEVENT" && (current !== null || inForeignComponent) ? skipped.push({ kind: "VEVENT", detail: "nested or misplaced VEVENT ignored" }) : comp !== "VCALENDAR" && (inForeignComponent = !0, foreignName = comp);
+      comp === "VALARM" && current !== null && !inForeignComponent ? alarm = [] : comp === "VEVENT" && current === null && !inForeignComponent ? (events.length >= MAX_EVENTS && failHard(`too many VEVENTs (> ${MAX_EVENTS})`), current = { props: [], alarms: [], alarmsDropped: 0 }) : comp === "VEVENT" && (current !== null || inForeignComponent) ? (skipped.push({ kind: "VEVENT", detail: "nested or misplaced VEVENT ignored" }), current !== null && (damaged = !0)) : comp !== "VCALENDAR" && (inForeignComponent = !0, foreignName = comp);
       continue;
     }
     if (line.startsWith("END:")) {
       let comp = line.slice(4).trim().toUpperCase();
-      if (comp === "VEVENT" && current !== null) {
-        let ev = buildParsedEvent(current.props, skipped);
-        ev && events.push(ev), current = null;
+      if (comp === "VALARM" && alarm !== null && current !== null)
+        current.alarms.length < MAX_ALARMS ? current.alarms.push(alarm) : current.alarmsDropped++, alarm = null;
+      else if (comp === "VEVENT" && current !== null) {
+        let ev = buildParsedEvent(current.props, current.alarms, current.alarmsDropped, skipped);
+        ev && events.push(ev), current = null, alarm = null;
       } else inForeignComponent && comp === foreignName && (inForeignComponent = !1);
       continue;
     }
     let colon = propertyColon(line);
     if (colon < 0) {
-      line.trim().length > 0 && skipped.push({ kind: "line", detail: `unparseable line ignored: ${line.slice(0, 60)}` });
+      line.trim().length > 0 && skipped.push({ kind: "line", detail: `unparseable line ignored: ${line.slice(0, 60)}`, lossKind: "other" });
       continue;
     }
     let left = line.slice(0, colon), value = line.slice(colon + 1), semi = left.indexOf(";"), name = (semi >= 0 ? left.slice(0, semi) : left).trim().toUpperCase(), params = semi >= 0 ? left.slice(semi + 1) : "";
@@ -8857,8 +9093,9 @@ function parseIcs(text) {
       name !== "VERSION" && name !== "PRODID" && name !== "CALSCALE" && skipped.push({ kind: "property", detail: `${name} outside a component ignored` });
       continue;
     }
-    current.props.push({ name, params, value });
+    (alarm ?? current.props).push({ name, params, value });
   }
+  (current !== null || inVtimezone) && (damaged = !0), damaged && skipped.push({ kind: "file", detail: "the file is damaged: an appointment or time zone block is not closed", lossKind: "damaged" });
   let seen = /* @__PURE__ */ new Set(), deduped = [];
   for (let e of events) {
     if (e.recurrenceId === null) {
@@ -8881,8 +9118,58 @@ function propertyColon(line) {
   }
   return -1;
 }
-function buildParsedEvent(props, skipped) {
-  let uid = "", summary = "", description = "", dtstart = null, dtend = null, rrule = null, recurrenceId = null, cancelled = !1;
+var HOUSEKEEPING = /* @__PURE__ */ new Set(["CREATED", "LAST-MODIFIED", "TRANSP", "CLASS", "PRIORITY"]), IGNORED_LOSS = {
+  ATTENDEE: "attendees",
+  ORGANIZER: "attendees",
+  ATTACH: "attachments",
+  URL: "links",
+  RDATE: "extra-date",
+  CATEGORIES: "categories"
+}, lossKindOf = (name) => HOUSEKEEPING.has(name) || name.startsWith("X-") ? void 0 : IGNORED_LOSS[name] ?? "other";
+function parseDuration(v) {
+  let m = /^([+-])?P(?:(\d{1,6})W)?(?:(\d{1,6})D)?(?:T(?:(\d{1,6})H)?(?:(\d{1,6})M)?(?:(\d{1,6})S)?)?$/i.exec(v.trim());
+  if (!m || v.trim().replace(/^[+-]?P/i, "").replace(/^T/i, "") === "") return null;
+  let n2 = (x) => x ? Number(x) : 0, sec = n2(m[2]) * 604800 + n2(m[3]) * 86400 + n2(m[4]) * 3600 + n2(m[5]) * 60 + n2(m[6]);
+  return m[1] === "-" ? -sec : sec;
+}
+function zoneFromTzid(name) {
+  if (isIANAZoneGuard(name)) return name;
+  let w = Object.hasOwn(WINDOWS_ZONES, name) ? WINDOWS_ZONES[name] : void 0;
+  if (typeof w == "string" && isIANAZoneGuard(w)) return w;
+  if (name.startsWith("/")) {
+    let parts = name.split("/");
+    for (let i = 1; i < parts.length - 1; i++) {
+      let tail = parts.slice(i).join("/");
+      if (isIANAZoneGuard(tail)) return tail;
+    }
+  }
+  return null;
+}
+function tzidParam(params) {
+  let m = /TZID=("[^"]+"|[^;:]+)/i.exec(params);
+  return m ? m[1].replace(/"/g, "").trim() : null;
+}
+function buildParsedEvent(props, alarmProps, alarmsDropped, skipped) {
+  let uid = "", summary = "", description = "", location = "", dtstart = null, dtend = null, durationSec = null, rrule = null, recurrenceId = null, recurrenceMoment = null, cancelled = !1, reminderOff = null, exdates = [], exdatesDropped = 0, notes = [], noted = /* @__PURE__ */ new Set(), note = (kind, detail, lossKind) => {
+    noted.has(detail) || (noted.add(detail), notes.push({ kind, detail, lossKind }));
+  }, flush = () => {
+    for (let n2 of notes) skipped.push({ ...n2, uid, title: summary });
+  }, zoneOf = (params) => {
+    let t = tzidParam(params);
+    if (t === null) return timezoneId();
+    let z = zoneFromTzid(t);
+    return z !== null ? z : (note("timezone", `TZID "${t}" unknown \u2014 falling back to UTC`, "timezone"), "UTC");
+  }, moment = (value, params) => {
+    let v = value.trim();
+    if (/VALUE=DATE(?!-)/i.test(params) || /^\d{8}$/.test(v)) {
+      let date = dateFromIcs(v);
+      return date ? { date, utcMs: null } : null;
+    }
+    if (!/Z$/i.test(v) && tzidParam(params) === null)
+      return parseDateTime(v, "UTC") === null ? null : { date: dateFromIcs(v), utcMs: null, floating: v };
+    let ms = parseDateTime(v, zoneOf(params));
+    return ms === null ? null : { date: dateFromIcs(v), utcMs: ms };
+  };
   for (let p of props)
     switch (p.name) {
       case "UID":
@@ -8894,46 +9181,80 @@ function buildParsedEvent(props, skipped) {
       case "DESCRIPTION":
         description = unescapeText(p.value);
         break;
+      case "LOCATION":
+        location = unescapeText(p.value).trim().replace(/\s*\r?\n\s*/g, ", ");
+        break;
+      // A.8: always one line
       case "DTSTART":
         dtstart = { value: p.value, params: p.params };
         break;
       case "DTEND":
         dtend = { value: p.value, params: p.params };
         break;
+      case "DURATION":
+        durationSec = parseDuration(p.value);
+        break;
       case "RRULE":
         rrule = p.value.trim();
         break;
       case "RECURRENCE-ID":
-        recurrenceId = p.value.trim();
+        recurrenceId = p.value.trim(), /RANGE=THISANDFUTURE/i.test(p.params) && note("property", "RECURRENCE-ID RANGE=THISANDFUTURE not supported \u2014 treated as one date", "other"), recurrenceMoment = moment(p.value, p.params);
+        break;
+      case "EXDATE": {
+        let room = MAX_EXDATES - exdates.length, parts = p.value.split(",", room + 1);
+        for (let part of parts.slice(0, room)) {
+          let m = part.trim() === "" ? null : moment(part, p.params);
+          m ? exdates.push(m) : note("property", "EXDATE value unreadable \u2014 ignored", "removed-date");
+        }
+        parts.length > room && exdatesDropped++;
+        break;
+      }
+      case "X-TIDE-REMINDER-OFF":
+        reminderOff = p.value.trim();
         break;
       case "STATUS":
-        p.value.trim().toUpperCase() === "CANCELLED" && (cancelled = !0);
+        p.value.trim().toUpperCase() === "CANCELLED" ? cancelled = !0 : note("property", "STATUS not supported \u2014 ignored");
         break;
       case "SEQUENCE":
       case "DTSTAMP":
         break;
       // accepted, unused (§3.1)
       default:
-        skipped.push({ kind: "property", detail: `${p.name} not supported \u2014 ignored` });
+        note("property", `${p.name} not supported \u2014 ignored`, lossKindOf(p.name));
     }
+  exdatesDropped > 0 && note("property", `more than ${MAX_EXDATES} EXDATE values \u2014 the rest ignored`, "removed-date"), alarmsDropped > 0 && note("VALARM", `more than ${MAX_ALARMS} alarms \u2014 the rest ignored`, "reminder");
+  let alarms = alarmProps.map((ps) => {
+    let a = { action: "", related: "START", offsetSec: null, absoluteMs: null }, trigger = null;
+    for (let p of ps)
+      p.name === "ACTION" && a.action === "" ? a.action = p.value.trim().toUpperCase() : p.name === "TRIGGER" && trigger === null && (trigger = p);
+    if (trigger !== null)
+      if (/RELATED=END/i.test(trigger.params) && (a.related = "END"), /VALUE=DATE-TIME/i.test(trigger.params)) {
+        let v = trigger.value.trim();
+        a.absoluteMs = v.endsWith("Z") ? parseDateTime(v, "UTC") : null;
+      } else
+        a.offsetSec = parseDuration(trigger.value);
+    return a;
+  });
   if (!uid)
-    return skipped.push({ kind: "VEVENT", detail: "VEVENT without UID ignored" }), null;
+    return note("VEVENT", "VEVENT without UID ignored", "other"), flush(), null;
   if (!dtstart)
-    return skipped.push({ kind: "VEVENT", detail: `VEVENT ${uid || "(duplicate)"} without DTSTART ignored` }), null;
-  let allDay = dtstart.params.match(/VALUE=DATE(?![T])/i) !== null || /^\d{8}$/.test(dtstart.value.trim()), startDate = null, endDate = null, utcStartMs = null, utcEndMs = null, tzId = null, startWall = null, endWall = null, tzParam = /TZID=([^;:]+)/i.exec(dtstart.params)?.[1]?.trim() ?? null;
+    return note("VEVENT", "VEVENT without DTSTART ignored", "other"), flush(), null;
+  let allDay = dtstart.params.match(/VALUE=DATE(?!-)/i) !== null || /^\d{8}$/.test(dtstart.value.trim()), startDate = null, endDate = null, utcStartMs = null, utcEndMs = null, tzId = null, startWall = null, endWall = null, startZone;
   if (allDay) {
     if (startDate = dateFromIcs(dtstart.value), !startDate)
-      return skipped.push({ kind: "VEVENT", detail: `VEVENT ${uid} has malformed all-day DTSTART \u2014 ignored` }), null;
-    endDate = dtend ? inclusiveEndFromExclusive(dateFromIcs(dtend.value)) : startDate;
+      return note("VEVENT", "VEVENT has a malformed all-day start \u2014 ignored", "other"), flush(), null;
+    dtend ? endDate = inclusiveEndFromExclusive(dateFromIcs(dtend.value)) : durationSec !== null && durationSec >= 86400 ? endDate = inclusiveEndFromExclusive(addDays(startDate, Math.floor(durationSec / 86400))) : endDate = startDate, (!endDate || endDate < startDate) && (endDate = startDate);
   } else {
-    let knownTz = tzParam !== null && isIANAZoneGuard(tzParam);
-    tzParam !== null && !knownTz && skipped.push({ kind: "timezone", detail: `TZID "${tzParam}" unknown \u2014 falling back to UTC` }), tzId = knownTz ? tzParam : null;
-    let s = parseDateTime(dtstart.value, tzId), e = dtend ? parseDateTime(dtend.value, tzId) : null;
+    startZone = zoneOf(dtstart.params);
+    let tzParam = tzidParam(dtstart.params);
+    tzId = tzParam !== null ? zoneFromTzid(tzParam) : null;
+    let s = parseDateTime(dtstart.value, startZone);
     if (s === null)
-      return skipped.push({ kind: "VEVENT", detail: `VEVENT ${uid} has malformed DTSTART \u2014 ignored` }), null;
-    utcStartMs = s, utcEndMs = e ?? s, tzId && (startWall = wallFromUtc(utcStartMs, tzId), endWall = wallFromUtc(utcEndMs, tzId));
+      return note("VEVENT", "VEVENT has a malformed start \u2014 ignored", "other"), flush(), null;
+    let e = dtend ? parseDateTime(dtend.value, tzidParam(dtend.params) !== null ? zoneOf(dtend.params) : startZone) : null;
+    startZone = /Z$/i.test(dtstart.value.trim()) ? "UTC" : startZone, utcStartMs = s, utcEndMs = e ?? (dtend === null && durationSec !== null && durationSec >= 0 ? s + durationSec * 1e3 : s), tzId && (startWall = wallFromUtc(utcStartMs, tzId), endWall = wallFromUtc(utcEndMs, tzId));
   }
-  return {
+  return flush(), {
     uid,
     summary,
     description,
@@ -8945,35 +9266,49 @@ function buildParsedEvent(props, skipped) {
     tzId,
     startWall,
     endWall,
+    startZone,
     rrule,
     recurrenceId,
-    cancelled
+    cancelled,
+    location,
+    exdates,
+    recurrenceMoment,
+    alarms,
+    reminderOff
   };
 }
 function dateFromIcs(v) {
   let m = /^(\d{4})(\d{2})(\d{2})/.exec(v.trim().replace(/-/g, ""));
   return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
 }
-function inclusiveEndFromExclusive(excl) {
-  if (!excl) return "";
-  let [y, m, d] = excl.split("-").map(Number), dt = new Date(Date.UTC(y, m - 1, d));
-  dt.setUTCDate(dt.getUTCDate() - 1);
-  let p = (n2) => String(n2).padStart(2, "0");
+function addDays(dateStr, n2) {
+  let [y, m, d] = dateStr.split("-").map(Number), dt = new Date(Date.UTC(y, m - 1, d + n2)), p = (x) => String(x).padStart(2, "0");
   return `${dt.getUTCFullYear()}-${p(dt.getUTCMonth() + 1)}-${p(dt.getUTCDate())}`;
 }
-function parseDateTime(v, tzId) {
+function daysBetween(a, b) {
+  return (Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 864e5;
+}
+function addMinutes(wall, min) {
+  return new Date(Date.parse(`${wall}:00Z`) + min * 6e4).toISOString().slice(0, 16);
+}
+function inclusiveEndFromExclusive(excl) {
+  return excl ? addDays(excl, -1) : "";
+}
+function parseDateTime(v, zone) {
   let m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/.exec(v.trim());
   if (!m) return null;
   let [, Y, Mo, D, H, Mi, S, Z] = m, utcMs = Date.UTC(+Y, +Mo - 1, +D, +H, +Mi, S ? +S : 0);
-  return Number.isFinite(utcMs) ? Z || !tzId ? utcMs : zonedEpoch(utcMs, tzId) : null;
+  return Number.isFinite(utcMs) ? Z ? utcMs : zonedEpoch(utcMs, zone) : null;
 }
 function zonedEpoch(naiveUtcMs, tz) {
   let off1 = tzOffsetMs2(naiveUtcMs, tz), corrected = naiveUtcMs - off1, off2 = tzOffsetMs2(corrected, tz);
   return off1 === off2 ? corrected : naiveUtcMs - off2;
 }
+var offsetFormats = /* @__PURE__ */ new Map();
 function tzOffsetMs2(utcMs, tz) {
   try {
-    let t = Math.floor(utcMs / 1e3) * 1e3, parts = new Intl.DateTimeFormat("en-US", {
+    let t = Math.floor(utcMs / 1e3) * 1e3, f = offsetFormats.get(tz);
+    f === void 0 && (f = new Intl.DateTimeFormat("en-US", {
       timeZone: tz,
       hour12: !1,
       year: "numeric",
@@ -8982,7 +9317,8 @@ function tzOffsetMs2(utcMs, tz) {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit"
-    }).formatToParts(new Date(t)), get2 = (type) => Number(parts.find((x) => x.type === type)?.value);
+    }), offsetFormats.set(tz, f));
+    let parts = f.formatToParts(new Date(t)), get2 = (type) => Number(parts.find((x) => x.type === type)?.value);
     return Date.UTC(get2("year"), get2("month") - 1, get2("day"), get2("hour") % 24, get2("minute"), get2("second")) - t;
   } catch {
     return NaN;
@@ -8998,6 +9334,22 @@ function wallFromUtc(utcMs, tz) {
   }).formatToParts(new Date(utcMs)), get2 = (t) => p.find((x) => x.type === t)?.value ?? "00";
   return `${get2("hour") === "24" ? "00" : get2("hour")}:${get2("minute")}:${get2("second")}`;
 }
+function localDateOf2(utcMs, tz) {
+  try {
+    let parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(new Date(utcMs)), get2 = (t) => parts.find((x) => x.type === t)?.value ?? "";
+    return `${get2("year")}-${get2("month")}-${get2("day")}`;
+  } catch {
+    return new Date(utcMs).toISOString().slice(0, 10);
+  }
+}
+function wallKey(utcMs, zone) {
+  return localDateOf2(utcMs, zone).replace(/-/g, "") + "T" + wallFromUtc(utcMs, zone).replace(/:/g, "");
+}
 function unescapeText(v) {
   let out = "";
   for (let i = 0; i < v.length; i++) {
@@ -9012,31 +9364,108 @@ function unescapeText(v) {
   return out;
 }
 var TIDE_ID_RE = /^evt-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function tzByBaseOf(existing, uid) {
-  return existing.tzByBase.get(uid) ?? null;
+function importEventId(uid) {
+  if (TIDE_ID_RE.test(uid)) return uid;
+  let b = createHash4("sha256").update(`tide-ics-v1|${uid.trim()}`).digest().subarray(0, 16);
+  b[6] = b[6] & 15 | 128, b[8] = b[8] & 63 | 128;
+  let h2 = b.toString("hex");
+  return `evt-${h2.slice(0, 8)}-${h2.slice(8, 12)}-${h2.slice(12, 16)}-${h2.slice(16, 20)}-${h2.slice(20)}`;
 }
-function zonedEpochFromWall(anchorMs, wall, tz) {
-  let localDate = localDateOf2(anchorMs, tz);
-  return zonedEpochFromParts(localDate, wall, tz);
+function importReminderMemberId(eventId) {
+  return "rem-ics-" + createHash4("sha256").update(`tide-ics-rem-v1|${eventId}`).digest("hex").slice(0, 32);
 }
-function zonedEpochFromParts(dateStr, wall, tz) {
-  let [h2, m, s] = wall.split(":").map(Number), naive = Date.parse(`${dateStr}T${String(h2).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s ?? 0).padStart(2, "0")}Z`);
-  if (!Number.isFinite(naive)) return NaN;
-  let off1 = tzOffsetMs2(naive, tz), corrected = naive - off1, off2 = tzOffsetMs2(corrected, tz);
-  return off1 === off2 ? corrected : naive - off2;
+var DAY_NAMES2 = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+function sameWeeks(wkst, byday, startDate) {
+  let w = DAY_NAMES2.indexOf(wkst);
+  if (w < 0) return !1;
+  let start = ((/* @__PURE__ */ new Date(`${startDate}T00:00:00Z`)).getUTCDay() + 6) % 7, days = byday === void 0 ? [start] : byday.split(",").map((d) => DAY_NAMES2.indexOf(d.trim().toUpperCase())), pos = (d) => (d - w + 7) % 7;
+  return days.every((d) => d >= 0 && pos(d) < pos(start) == d < start);
 }
-function localDateOf2(utcMs, tz) {
-  try {
-    let parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
-    }).formatToParts(new Date(utcMs)), get2 = (t) => parts.find((x) => x.type === t)?.value ?? "";
-    return `${get2("year")}-${get2("month")}-${get2("day")}`;
-  } catch {
-    return new Date(utcMs).toISOString().slice(0, 10);
+function simplifyRule(rule, startDate) {
+  let parts = rule.split(";").map((p) => p.trim()).filter((p) => p !== "").map((raw) => {
+    let i = raw.indexOf("=");
+    return { raw, k: i < 0 ? "" : raw.slice(0, i).toUpperCase(), v: i < 0 ? "" : raw.slice(i + 1).trim() };
+  });
+  if (parts.some((p) => p.k === "")) return rule;
+  let get2 = (k) => parts.find((p) => p.k === k)?.v, freq = get2("FREQ")?.toUpperCase(), interval = get2("INTERVAL"), day = Number(startDate.slice(8, 10)), month = Number(startDate.slice(5, 7)), drop = /* @__PURE__ */ new Set(), wkst = get2("WKST");
+  if (wkst !== void 0 && (wkst.toUpperCase() === "MO" || interval === void 0 || Number(interval) === 1 || freq !== "WEEKLY" || sameWeeks(wkst.toUpperCase(), get2("BYDAY"), startDate)) && drop.add("WKST"), get2("BYDAY") === void 0) {
+    let md = get2("BYMONTHDAY"), mo = get2("BYMONTH"), mdOk = md !== void 0 && /^\d+$/.test(md) && Number(md) === day, moOk = mo !== void 0 && /^\d+$/.test(mo) && Number(mo) === month;
+    freq === "MONTHLY" && mdOk && drop.add("BYMONTHDAY"), freq === "YEARLY" && moOk && (md === void 0 || mdOk) && (drop.add("BYMONTH"), mdOk && drop.add("BYMONTHDAY"));
   }
+  return drop.size === 0 ? rule : parts.filter((p) => !drop.has(p.k)).map((p) => p.raw).join(";");
+}
+function rulesEqual(a, b, zone) {
+  let norm = (r) => r.split(";").map((p) => {
+    let i = p.indexOf("="), k = (i < 0 ? p : p.slice(0, i)).trim().toUpperCase(), v = i < 0 ? "" : p.slice(i + 1).trim().toUpperCase(), m = k === "UNTIL" ? /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(v) : null;
+    return m && (v = localDateOf2(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]), zone ?? "UTC").replace(/-/g, "")), `${k}=${v}`;
+  }).sort().join(";");
+  return norm(a) === norm(b);
+}
+var MAX_BEFORE_SEC = 366 * 86400;
+function pickReminder(e, repeats, spanSec, lose) {
+  let secs = [];
+  for (let a of e.alarms ?? []) {
+    if (a.action === "NONE") continue;
+    if (a.action !== "DISPLAY" && a.action !== "AUDIO") {
+      lose();
+      continue;
+    }
+    let sec = null;
+    if (a.offsetSec !== null ? a.related === "START" ? sec = -a.offsetSec : repeats || (sec = -a.offsetSec - spanSec) : a.absoluteMs !== null && !repeats && !e.allDay && (sec = (e.utcStartMs - a.absoluteMs) / 1e3), sec === null || !(sec >= 0) || sec > MAX_BEFORE_SEC || e.allDay && (sec <= 0 || sec > 86400)) {
+      lose();
+      continue;
+    }
+    secs.push(sec);
+  }
+  if (secs.length > 0) {
+    secs.sort((x, y) => x - y);
+    for (let i = 1; i < secs.length; i++) lose();
+    let sec = secs[0];
+    if (e.allDay) {
+      let m = Math.floor((86400 - sec) / 60), p = (n2) => String(n2).padStart(2, "0");
+      return { enabled: !0, minutesBefore: 0, atTime: `${p(Math.floor(m / 60))}:${p(m % 60)}` };
+    }
+    return { enabled: !0, minutesBefore: Math.ceil(sec / 60) || 0, atTime: null };
+  }
+  let off = e.reminderOff;
+  if (off == null) return null;
+  if (e.allDay) {
+    if (isReminderTime(off)) return { enabled: !1, minutesBefore: 0, atTime: off };
+  } else if (/^\d{1,7}$/.test(off) && Number(off) <= MAX_BEFORE_SEC / 60)
+    return { enabled: !1, minutesBefore: Number(off), atTime: null };
+  return lose(), null;
+}
+function keyOf(m, info) {
+  let day = m.date.replace(/-/g, "");
+  if (info.allDay) return `${day}T000000`;
+  if (info.zone === null) return null;
+  let utc = m.floating !== void 0 ? parseDateTime(m.floating, info.fileZone) : m.utcMs;
+  if (info.shift) {
+    let fileKey = utc !== null ? wallKey(utc, info.fileZone) : info.fileTime ? `${day}T${info.fileTime}` : null;
+    return fileKey === null || fileKey.slice(9) !== info.fileTime || !info.startWall ? null : `${addDays(`${fileKey.slice(0, 4)}-${fileKey.slice(4, 6)}-${fileKey.slice(6, 8)}`, info.shift.delta).replace(/-/g, "")}T${info.startWall.slice(11, 19).replace(/:/g, "")}`;
+  }
+  return utc !== null ? wallKey(utc, info.zone) : info.startWall ? `${day}T${info.startWall.slice(11, 19).replace(/:/g, "")}` : null;
+}
+function isDate(info, rid, budget) {
+  if (!info.rule || !info.startWall) return null;
+  let need = rid.slice(0, 8);
+  if (info.occ === void 0 || info.occ === null || need > info.occ.hi) {
+    if (budget.left <= 0)
+      return budget.hit = !0, !1;
+    let start = info.startWall.slice(0, 10), days = (d) => Date.parse(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T00:00:00Z`) / 864e5, span = Math.max(days(need) - days(start.replace(/-/g, "")), 0), prev = info.occ ? days(info.occ.hi) - days(start.replace(/-/g, "")) : 0, hi = addDays(start, Math.min(Math.max(span, prev * 2), 3e6)).replace(/-/g, ""), stats = { generated: 0 };
+    try {
+      info.occ = { hi, set: new Set(expandOccurrences(
+        { series_id: "", base_start_wall: info.startWall, tz_id: info.zone ?? "", recurrence_rule: info.rule },
+        start,
+        hi,
+        stats
+      )) };
+    } catch {
+      return info.occ = null, null;
+    }
+    budget.left -= stats.generated + 1;
+  }
+  return info.occ.set.has(rid);
 }
 function allDayStartMs(dateStr) {
   return (/* @__PURE__ */ new Date(`${dateStr}T00:00:00`)).getTime();
@@ -9044,19 +9473,76 @@ function allDayStartMs(dateStr) {
 function allDayEndMs2(dateStr) {
   return (/* @__PURE__ */ new Date(`${dateStr}T23:59:59.999`)).getTime();
 }
+function untilAsLocalDate(rule, startMs, zone) {
+  let m = /(^|;)UNTIL=(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(;|$)/i.exec(rule);
+  if (!m) return rule;
+  let ms = Date.UTC(+m[2], +m[3] - 1, +m[4], +m[5], +m[6], +m[7]), day = localDateOf2(ms, zone), last = wallFromUtc(ms, zone) < wallFromUtc(startMs, zone) ? addDays(day, -1) : day;
+  return rule.replace(m[0], `${m[1]}UNTIL=${last.replace(/-/g, "")}${m[8]}`);
+}
+var sameOffsets = /* @__PURE__ */ new Map(), MAX_SHIFT_YEARS = 10, translated = /* @__PURE__ */ new Map();
+function translateSeries(rule, startMs, fileZone, storedZone, budget = { left: 1 / 0 }) {
+  let key2 = `${rule}|${startMs}|${fileZone}|${storedZone}`, hit = translated.get(key2);
+  if (hit !== void 0) return hit;
+  translated.size > 5e3 && translated.clear();
+  let r = translateUncached(rule, startMs, fileZone, storedZone, budget);
+  return (budget.left > 0 || r !== null) && translated.set(key2, r), r;
+}
+function translateUncached(rule, startMs, fileZone, storedZone, budget) {
+  if (fileZone === storedZone) return "same";
+  let sampleKey = `${fileZone}|${storedZone}|${Math.floor(startMs / 6048e5)}`, same = sameOffsets.get(sampleKey);
+  if (same === void 0) {
+    same = !0;
+    for (let k = 0; k <= 104 && same; k++) {
+      let t = startMs + k * 6048e5;
+      tzOffsetMs2(t, fileZone) !== tzOffsetMs2(t, storedZone) && (same = !1);
+    }
+    sameOffsets.set(sampleKey, same);
+  }
+  if (same) return "same";
+  let dF = localDateOf2(startMs, fileZone), wF = wallFromUtc(startMs, fileZone), dS = localDateOf2(startMs, storedZone), wS = wallFromUtc(startMs, storedZone), day = (d) => Date.parse(`${d}T00:00:00Z`) / 864e5, delta = day(dS) - day(dF);
+  if (Math.abs(delta) > 1) return null;
+  let parts = rule.split(";").map((p) => p.trim()).filter((p) => p !== "").map((raw) => {
+    let i = raw.indexOf("=");
+    return { k: raw.slice(0, i).toUpperCase(), v: raw.slice(i + 1).trim() };
+  }), untilF = null, u = parts.find((p) => p.k === "UNTIL")?.v;
+  if (u !== void 0) {
+    let m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z)?$/.exec(u);
+    if (!m) return null;
+    if (m[4] === void 0) untilF = `${m[1]}-${m[2]}-${m[3]}`;
+    else {
+      let ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+      untilF = wallFromUtc(ms, fileZone) < wF ? addDays(localDateOf2(ms, fileZone), -1) : localDateOf2(ms, fileZone);
+    }
+  }
+  let build = (shiftDays) => parts.map((p) => p.k === "UNTIL" && untilF !== null ? `UNTIL=${addDays(untilF, shiftDays).replace(/-/g, "")}` : p.k === "BYDAY" ? `BYDAY=${p.v.split(",").map((d) => DAY_NAMES2[(DAY_NAMES2.indexOf(d.trim().toUpperCase()) + shiftDays + 7) % 7]).join(",")}` : `${p.k}=${p.v}`).join(";"), ruleF = build(0), ruleS = build(delta), endF = addDays(dF, 365 * MAX_SHIFT_YEARS), series = (rule_, d, w) => ({ series_id: "", base_start_wall: `${d}T${w}`, tz_id: "", recurrence_rule: rule_ });
+  if (budget.left <= 0) return null;
+  let stats = { generated: 0 }, occF = expandOccurrences(series(ruleF, dF, wF), dF, endF, stats), occS = expandOccurrences(series(ruleS, dS, wS), dS, addDays(endF, delta), stats);
+  budget.left -= stats.generated;
+  let datesS = new Set(occS.map((id) => id.slice(0, 8))), compact = (d) => d.replace(/-/g, ""), moved = occF.map((id) => delta === 0 ? id.slice(0, 8) : compact(addDays(`${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}`, delta)));
+  if (moved.length !== datesS.size || moved.some((d) => !datesS.has(d))) return null;
+  let wallS = wS.replace(/:/g, ""), limit = compact(addDays(dF, 730)), hourOff = occF.some((id, i) => id.slice(0, 8) <= limit && parseDateTime(id, fileZone) !== parseDateTime(`${moved[i]}T${wallS}`, storedZone));
+  return { rule: ruleS, delta, hourOff };
+}
 function planImport(parsed, existing) {
-  let notices = [], actions = [], uidToEventId = /* @__PURE__ */ new Map(), seriesBaseEventIds = /* @__PURE__ */ new Set(), plannedSeries = /* @__PURE__ */ new Map(), skippedUids = /* @__PURE__ */ new Set();
+  let notices = [], actions = [], losses = [], lose = (kind, uid, title) => losses.push({ kind, uid, title }), plannedSeries = /* @__PURE__ */ new Map(), skippedUids = /* @__PURE__ */ new Set(), fileDates = parsed.events.filter((x) => !x.cancelled && !x.duplicate && (x.utcStartMs !== null || x.allDay)), idOf = (uid) => {
+    let t = uid.trim();
+    return existing.liveIds.has(t) || existing.tombstonedIds.has(t) || existing.undecidedIds?.has(t) ? t : importEventId(uid);
+  }, expandBudget = { left: 8e6, hit: !1 }, plain = /* @__PURE__ */ new Map(), dead = /* @__PURE__ */ new Set(), grouped = /* @__PURE__ */ new Map();
+  parsed.skipped.forEach((s, i) => {
+    grouped.set(s.detail, (grouped.get(s.detail) ?? 0) + 1), s.lossKind !== void 0 && lose(s.lossKind, s.uid ?? `parser-${i}`, s.title ?? "");
+  });
+  for (let [detail, n2] of [...grouped].slice(0, 100)) notices.push(n2 > 1 ? `${detail} (${n2} times)` : detail);
   for (let e of parsed.events)
     if (e.recurrenceId === null) {
       if (e.duplicate) {
-        actions.push({ kind: "skip", uid: e.uid, reason: "duplicate UID in file \u2014 occurrence after the first skipped" });
+        actions.push({ kind: "skip", uid: e.uid, title: e.summary, reason: "the same appointment is in the file twice; only the first was read" });
         continue;
       }
-      planSingle(e, !1);
+      planSingle(e);
     }
   for (let e of parsed.events)
     e.duplicate && notices.push(`duplicate UID "${e.uid}" in file \u2014 occurrence after the first skipped`);
-  let seenOverrides = /* @__PURE__ */ new Set();
+  let seenOverrides = /* @__PURE__ */ new Set(), anyDateAlarm = parsed.events.some((x) => x.recurrenceId !== null && ((x.alarms?.length ?? 0) > 0 || !!x.reminderOff)), noDay = { cancelled: !1, title: null, startWall: null, endWall: null };
   for (let e of parsed.events) {
     if (e.recurrenceId === null || e.duplicate) continue;
     let key2 = `${e.uid}|${e.recurrenceId}`;
@@ -9064,225 +9550,340 @@ function planImport(parsed, existing) {
       notices.push(`duplicate override for UID "${e.uid}" RECURRENCE-ID ${e.recurrenceId} \u2014 occurrence after the first skipped`);
       continue;
     }
-    seenOverrides.add(key2);
-    let base = e.uid ? plannedSeries.get(e.uid) : void 0;
-    if (!(base !== void 0 || existing.liveIds.has(e.uid))) {
-      actions.push({
-        kind: "skip",
-        uid: e.uid,
-        reason: `override for UID "${e.uid}" has no importable series base`
-      });
+    if (seenOverrides.add(key2), skippedUids.has(e.uid)) continue;
+    let id = idOf(e.uid);
+    if (existing.tombstonedIds.has(id) || existing.undecidedIds?.has(id)) continue;
+    let info = plannedSeries.get(id);
+    if (info === void 0 && !plain.has(id) && existing.seriesByBase.has(id) && existing.liveIds.has(id) && (info = storedInfo(id, e), plannedSeries.set(id, info)), info === void 0) {
+      planSeparate(e, id);
       continue;
     }
-    let startWall = e.startWall, endWall = e.endWall, overrideTz = e.tzId;
-    if (!e.allDay && startWall === null && e.utcStartMs != null) {
-      let zone = base?.tzId ?? existing.tzByBase.get(e.uid) ?? null ?? null;
-      startWall = wallFromUtc(e.utcStartMs, zone ?? "UTC"), endWall = wallFromUtc(e.utcEndMs, zone ?? "UTC"), overrideTz = zone, zone === null && notices.push(
-        `UID "${e.uid}": override ${e.recurrenceId} has UTC-form times \u2014 imported as UTC walls (no zone available)`
-      );
+    let rid = e.recurrenceMoment ? keyOf(e.recurrenceMoment, info) : null, isOne = rid === null ? !1 : isDate(info, rid, expandBudget);
+    if (rid === null || isOne === !1) {
+      lose(e.cancelled ? "removed-date" : "other", e.uid, e.summary);
+      continue;
     }
-    if (!e.allDay && startWall !== null && e.tzId !== null && base?.tzId !== void 0 && base?.tzId !== null && overrideTz !== null && overrideTz !== base.tzId) {
-      let absolute = zonedEpochFromWall(e.utcStartMs, startWall, overrideTz);
-      startWall = wallFromUtc(absolute, base.tzId), endWall = wallFromUtc(absolute + (e.utcEndMs - e.utcStartMs), base.tzId), overrideTz = base.tzId, notices.push(
-        `UID "${e.uid}": override ${e.recurrenceId} TZID "${e.tzId}" differs from the series zone "${base.tzId}" \u2014 times re-expressed in the series zone`
-      );
+    let cur = info.ov.get(rid);
+    if (e.cancelled) {
+      actions.push({ kind: "override", uid: e.uid, seriesId: info.seriesId, eventId: info.eventId, recurrenceId: rid, cancelled: !0, title: null, startWall: null, endWall: null }), info.ov.set(rid, { ...noDay, cancelled: !0 });
+      continue;
     }
-    actions.push({
+    if (cur?.cancelled) {
+      lose("removed-date", e.uid, e.summary);
+      continue;
+    }
+    let ov = pickReminder(e, !0, 0, () => lose("reminder", e.uid, e.summary));
+    (ov !== null ? info.rem !== void 0 && JSON.stringify(ov) !== JSON.stringify(info.rem) : info.rem != null && anyDateAlarm) && lose("reminder", e.uid, e.summary);
+    let day = `${rid.slice(0, 4)}-${rid.slice(4, 6)}-${rid.slice(6, 8)}`, full = (w) => w === null ? null : /^\d{2}:\d{2}/.test(w) ? `${day}T${w.slice(0, 5)}` : w.slice(0, 16), startWall = null, endWall = null;
+    if (e.allDay !== info.allDay)
+      lose("changed-date", e.uid, e.summary);
+    else if (info.allDay) {
+      if (e.startDate !== null && e.endDate !== null) {
+        let effStart = full(cur?.startWall ?? null)?.slice(0, 10) ?? day, ew = full(cur?.endWall ?? null), effEnd = ew === null ? addDays(effStart, (info.lenDays ?? 1) - 1) : ew.slice(11, 16) === "00:00" && ew.slice(0, 10) > effStart ? addDays(ew.slice(0, 10), -1) : ew.slice(0, 10);
+        (e.startDate !== effStart || e.endDate !== effEnd) && (startWall = `${e.startDate}T00:00`, endWall = `${e.endDate}T23:59`);
+      }
+    } else if (e.utcStartMs !== null && e.utcEndMs !== null && info.zone !== null) {
+      let at = (ms) => `${localDateOf2(ms, info.zone)}T${wallFromUtc(ms, info.zone).slice(0, 5)}`, s0 = at(e.utcStartMs), e0 = at(e.utcEndMs), defStart = `${day}T${rid.slice(9, 11)}:${rid.slice(11, 13)}`, defEnd = info.durMs === void 0 ? null : addMinutes(defStart, Math.round(info.durMs / 6e4));
+      (s0 !== (full(cur?.startWall ?? null) ?? defStart) || e0 !== (full(cur?.endWall ?? null) ?? defEnd)) && (startWall = s0, endWall = e0);
+    }
+    !e.allDay && e.tzId !== null && e.tzId !== info.fileZone && notices.push(`"${e.summary}": a changed date is in zone "${e.tzId}", the series in "${info.fileZone}" \u2014 times re-expressed in the series zone`), (e.description !== "" || e.location) && info.description !== void 0 && withPlace(e) !== info.description && lose("changed-date", e.uid, e.summary);
+    let want = e.summary !== "" ? e.summary : info.title ?? "", title = info.title === void 0 ? e.summary !== "" ? e.summary : null : want !== (cur?.title ?? info.title) ? want : null;
+    title === null && startWall === null || (actions.push({
       kind: "override",
       uid: e.uid,
-      seriesId: base?.seriesId ?? existing.seriesByBase.get(e.uid) ?? null,
-      eventId: base?.eventId ?? e.uid,
-      recurrenceId: e.recurrenceId,
-      cancelled: e.cancelled,
-      title: e.summary !== "" ? e.summary : null,
+      seriesId: info.seriesId,
+      eventId: info.eventId,
+      recurrenceId: rid,
+      cancelled: !1,
+      title,
       startWall,
       endWall
-    });
+    }), info.ov.set(rid, { cancelled: !1, title: title ?? cur?.title ?? null, startWall: startWall ?? cur?.startWall ?? null, endWall: endWall ?? cur?.endWall ?? null }));
   }
-  return { plan: { actions }, notices };
-  function planSingle(e, isDuplicate2) {
+  return expandBudget.hit && notices.push("The file has more repeating appointments than Tide can check date by date; the changed and removed dates that were not checked were left out."), { plan: { actions: dead.size === 0 ? actions : actions.filter((x) => !dead.has(x)), losses }, notices };
+  function storedInfo(id, e) {
+    let st = existing.stored?.get(id), allDay = st ? st.allDay : e.allDay, zone = allDay ? null : existing.tzByBase.get(id) ?? timezoneId(), info = {
+      seriesId: existing.seriesByBase.get(id),
+      eventId: id,
+      allDay,
+      zone,
+      fileZone: timezoneId(),
+      rem: void 0,
+      ov: new Map(st?.overrides),
+      title: st?.title,
+      description: st?.description,
+      rule: st?.rule ?? void 0
+    };
+    if (st) {
+      let d0 = localDateOf2(st.startMs, zone ?? timezoneId());
+      info.startWall = allDay ? `${d0}T00:00:00` : `${d0}T${wallFromUtc(st.startMs, zone)}`, allDay ? info.lenDays = daysBetween(d0, localDateOf2(st.endMs, timezoneId())) + 1 : info.durMs = st.endMs - st.startMs;
+    }
+    return info;
+  }
+  function planSeparate(e, id) {
+    if (e.cancelled) return;
+    let m = e.recurrenceMoment;
+    if (!m) {
+      actions.push({ kind: "skip", uid: e.uid, title: e.summary, reason: "the date it changes could not be read" });
+      return;
+    }
+    let ms = m.utcMs ?? (m.floating !== void 0 ? parseDateTime(m.floating, timezoneId()) : null), b = plain.get(id), first = b !== void 0 && (b.base.allDay ? m.date === b.base.startDate : ms !== null && ms === b.base.utcStartMs);
+    if (b !== void 0 && first) {
+      b.actions.forEach((x) => dead.add(x));
+      let o = b.base;
+      planSingle({
+        ...e,
+        uid: o.uid,
+        summary: e.summary || o.summary,
+        description: e.description || o.description,
+        location: e.location || o.location,
+        recurrenceId: null,
+        recurrenceMoment: null,
+        rrule: null,
+        exdates: [],
+        cancelled: !1,
+        duplicate: !1,
+        alarms: e.alarms?.length ? e.alarms : o.alarms,
+        reminderOff: e.reminderOff ?? o.reminderOff
+      });
+      return;
+    }
+    let key2 = ms !== null && !(e.allDay && m.utcMs === null) ? new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z") : m.date.replace(/-/g, "");
+    planSingle({ ...e, uid: `${e.uid}|${key2}`, recurrenceId: null, recurrenceMoment: null, rrule: null, exdates: [], duplicate: !1 });
+  }
+  function planSingle(e) {
     if (e.uid === "" || skippedUids.has(e.uid)) return;
-    if (existing.tombstonedIds.has(e.uid)) {
-      actions.push({ kind: "skip", uid: e.uid, reason: "matches a tombstoned (deleted) entity \u2014 never resurrected" }), skippedUids.add(e.uid);
+    if (e.cancelled) {
+      actions.push({ kind: "skip", uid: e.uid, title: e.summary, reason: "cancelled in the file" }), skippedUids.add(e.uid);
       return;
     }
-    let match = existing.liveIds.has(e.uid), canonical = TIDE_ID_RE.test(e.uid), startMs, endMs;
-    e.allDay ? (startMs = allDayStartMs(e.startDate), endMs = allDayEndMs2(e.endDate ?? e.startDate)) : (startMs = e.utcStartMs, endMs = e.utcEndMs);
-    let rrule = null;
-    if (e.rrule)
+    let id = idOf(e.uid);
+    if (existing.tombstonedIds.has(id)) {
+      actions.push({ kind: "skip", uid: e.uid, title: e.summary, reason: "deleted earlier in Tide \u2014 not brought back" }), skippedUids.add(e.uid);
+      return;
+    }
+    if (existing.undecidedIds?.has(id)) {
+      actions.push({ kind: "skip", uid: e.uid, title: e.summary, reason: "it is deleted on one device and changed on another; decide that first" }), skippedUids.add(e.uid);
+      return;
+    }
+    let match = existing.liveIds.has(id), seriesId = existing.seriesByBase.get(id), from = actions.length, stored = match && !e.allDay ? existing.tzByBase.get(id) : void 0, kept = (() => {
+      let sched = existing.scheduleByEvent?.get(id);
+      return sched === void 0 || sched.startMs === e.utcStartMs && sched.endMs === e.utcEndMs;
+    })(), zone = e.allDay ? null : (kept ? stored : void 0) ?? timezoneId(), startMs, endMs, spanSec;
+    e.allDay ? (startMs = allDayStartMs(e.startDate), endMs = allDayEndMs2(e.endDate ?? e.startDate), spanSec = (Date.parse(`${addDays(e.endDate ?? e.startDate, 1)}T00:00:00Z`) - Date.parse(`${e.startDate}T00:00:00Z`)) / 1e3) : (startMs = e.utcStartMs, endMs = e.utcEndMs, spanSec = (endMs - startMs) / 1e3);
+    let startDate = e.allDay ? e.startDate : localDateOf2(startMs, zone), fileZone = e.allDay ? timezoneId() : e.startZone ?? timezoneId(), rrule = null, shift, repeatNotice = null;
+    if (e.rrule) {
       try {
-        rrule = validateRRule(e.rrule, "import_ics");
+        rrule = validateRRule(simplifyRule(e.rrule, e.allDay ? startDate : localDateOf2(startMs, fileZone)), "import_ics"), e.allDay || (rrule = untilAsLocalDate(rrule, startMs, fileZone));
       } catch {
-        rrule = null, notices.push(
-          `UID "${e.uid}": RRULE "${e.rrule}" is outside Tide's supported subset \u2014 imported as a NON-RECURRING single event (recurrence simplified/lost)`
-        );
+        repeatNotice = `"${e.summary}": the repeat rule "${e.rrule}" is outside Tide's supported subset`;
       }
-    if (match) {
-      let seriesId = existing.seriesByBase.get(e.uid);
-      if (rrule !== null || seriesId !== void 0) {
-        if (seriesId === void 0) {
-          actions.push({ kind: "skip", uid: e.uid, reason: "existing event is a plain event but file has an RRULE \u2014 mixed identity not supported in v1" }), skippedUids.add(e.uid);
-          return;
+      if (rrule !== null && !e.allDay) {
+        let t = null;
+        try {
+          t = translateSeries(rrule, startMs, fileZone, zone, expandBudget), t !== null && t !== "same" && validateRRule(t.rule, "import_ics");
+        } catch {
+          t = null;
         }
-        plannedSeries.set(e.uid, { seriesId, eventId: e.uid, tzId: tzByBaseOf(existing, e.uid) }), seriesBaseEventIds.add(e.uid), uidToEventId.set(e.uid, e.uid), actions.push({
-          kind: "update_series_base",
-          uid: e.uid,
-          eventId: e.uid,
-          title: e.summary,
-          description: e.description,
-          startMs,
-          endMs,
-          allDay: e.allDay,
-          rrule: rrule ?? ""
-        });
-        return;
+        t === null ? (rrule = null, repeatNotice = `"${e.summary}": in this device's time zone the repeat would fall on other weekdays or dates than in the file`) : t !== "same" && (rrule = t.rule, shift = t, t.hourOff && lose("hour-off", e.uid, e.summary));
       }
-      uidToEventId.set(e.uid, e.uid), actions.push({
-        kind: "update_event",
-        uid: e.uid,
-        eventId: e.uid,
-        title: e.summary,
-        description: e.description,
-        startMs,
-        endMs,
-        allDay: e.allDay
-      });
-      return;
     }
-    let eventId = canonical ? e.uid : `evt-${randomUUID3()}`;
-    if (canonical || notices.push(`UID "${e.uid}" is a foreign id \u2014 imported with a fresh Tide event_id (foreign UID not persisted; re-importing this file will duplicate it)`), uidToEventId.set(e.uid, eventId), rrule !== null) {
-      plannedSeries.set(e.uid, { seriesId: null, eventId, tzId: e.tzId }), actions.push({
-        kind: "create_series_base",
-        uid: e.uid,
-        eventId,
-        allDay: e.allDay,
-        title: e.summary,
-        description: e.description,
-        startMs,
-        endMs,
-        rrule
-      });
-      return;
-    }
-    actions.push({
-      kind: "create_event",
-      uid: e.uid,
-      eventId,
+    rrule === null && (e.exdates?.length ?? 0) > 0 && lose("removed-date", e.uid, e.summary), rrule === null && match && seriesId !== void 0 ? (lose("repeat-kept", e.uid, e.summary), notices.push(`"${e.summary}": the file has no repeat Tide can take over \u2014 the repeat in Tide stays, the other details were taken over`)) : repeatNotice !== null && (lose("repeat", e.uid, e.summary), notices.push(`${repeatNotice} \u2014 imported as a single appointment (it no longer repeats)`));
+    let description = withPlace(e), common = { uid: e.uid, eventId: id, title: e.summary, description, startMs, endMs, allDay: e.allDay }, rem = pickReminder(e, rrule !== null, spanSec, () => lose("reminder", e.uid, e.summary)), info = {
+      seriesId: seriesId ?? null,
+      eventId: id,
       allDay: e.allDay,
+      zone,
+      fileZone,
+      startWall: `${startDate}T${e.allDay ? "00:00:00" : wallFromUtc(startMs, zone)}`,
+      durMs: e.allDay ? void 0 : endMs - startMs,
       title: e.summary,
-      description: e.description,
-      startMs,
-      endMs,
-      rrule: null
-    });
+      description,
+      rule: rrule ?? void 0,
+      rem,
+      shift,
+      ov: new Map(match ? existing.stored?.get(id)?.overrides : void 0),
+      lenDays: e.allDay ? daysBetween(e.startDate, e.endDate ?? e.startDate) + 1 : void 0,
+      fileTime: shift && !e.allDay ? wallFromUtc(startMs, fileZone).replace(/:/g, "") : void 0
+    };
+    if (rrule !== null && info.startWall && isDate(info, info.startWall.slice(0, 19).replace(/[-:]/g, ""), expandBudget) === !1 && !expandBudget.hit && lose("first-date", e.uid, e.summary), match)
+      if (seriesId !== void 0) {
+        rrule !== null && plannedSeries.set(id, info);
+        let moves = [], old = existing.stored?.get(id);
+        if (rrule !== null && old !== void 0 && !old.allDay && !e.allDay) {
+          let oldTod = wallFromUtc(old.startMs, existing.tzByBase.get(id) ?? zone).replace(/:/g, ""), newTod = wallFromUtc(startMs, zone).replace(/:/g, "");
+          if (oldTod !== newTod)
+            for (let [k, o] of [...info.ov]) {
+              if (k.slice(9) !== oldTod) continue;
+              let nk = `${k.slice(0, 9)}${newTod}`, there = info.ov.get(nk);
+              there !== void 0 && (!there.cancelled || o.cancelled) || isDate(info, nk, expandBudget) === !1 || moves.push({ k, nk, o, back: there !== void 0 });
+            }
+        }
+        if (rrule !== null && old !== void 0 && old.rule !== null && (old.startMs !== startMs || !rulesEqual(old.rule, rrule, zone))) {
+          let wallMs2 = (w) => parseDateTime(`${w.slice(0, 10).replace(/-/g, "")}T${w.slice(11, 16).replace(":", "")}00`, zone);
+          for (let [k, o] of [...info.ov]) {
+            if (o.cancelled || o.title === null && o.startWall === null || moves.some((m) => m.k === k) || isDate(info, k, expandBudget) !== !1 || expandBudget.hit) continue;
+            let title = o.title ?? old.title, day = `${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6, 8)}`, sMs = wallMs2(o.startWall ?? `${day}T${k.slice(9, 11)}:${k.slice(11, 13)}`), eMs = o.endWall ? wallMs2(o.endWall) : info.durMs !== void 0 && sMs !== null ? sMs + info.durMs : null, written = (f) => !existing.tombstonedIds.has(idOf(f.uid)) && !existing.undecidedIds?.has(idOf(f.uid)), twin;
+            if (e.allDay) {
+              let sDay = (o.startWall ?? day).slice(0, 10), ew = o.endWall, eDay = ew ? ew.slice(11, 16) === "00:00" && ew.slice(0, 10) > sDay ? addDays(ew.slice(0, 10), -1) : ew.slice(0, 10) : addDays(sDay, (info.lenDays ?? 1) - 1);
+              twin = fileDates.some((f) => f.allDay && f.startDate === sDay && (f.endDate ?? f.startDate) === eDay && f.summary === title && written(f));
+            } else
+              twin = sMs !== null && eMs !== null && fileDates.some((f) => f.utcStartMs === sMs && f.utcEndMs === eMs && f.summary === title && written(f));
+            twin ? (actions.push({ kind: "override", uid: e.uid, seriesId: info.seriesId, eventId: id, recurrenceId: k, cancelled: !0, title: null, startWall: null, endWall: null }), info.ov.set(k, { ...o, cancelled: !0 })) : lose("kept-date", e.uid, title);
+          }
+        }
+        for (let m of moves)
+          m.o.cancelled || (actions.push({ kind: "override", uid: e.uid, seriesId: info.seriesId, eventId: id, recurrenceId: m.k, cancelled: !0, title: null, startWall: null, endWall: null }), info.ov.set(m.k, { ...m.o, cancelled: !0 }));
+        actions.push({ kind: "update_series_base", ...common, rrule: rrule ?? "" });
+        for (let m of moves)
+          actions.push({ kind: "override", uid: e.uid, seriesId: info.seriesId, eventId: id, recurrenceId: m.nk, cancelled: m.o.cancelled, title: m.o.title, startWall: m.o.startWall, endWall: m.o.endWall, uncancel: m.back && !m.o.cancelled }), info.ov.set(m.nk, m.o);
+      } else
+        actions.push({ kind: "update_event", ...common }), rrule !== null && (plannedSeries.set(id, info), actions.push({ kind: "make_series", uid: e.uid, eventId: id, rrule }));
+    else rrule !== null ? (plannedSeries.set(id, info), actions.push({ kind: "create_series_base", uid: e.uid, eventId: id, allDay: e.allDay, title: e.summary, description, startMs, endMs, rrule })) : actions.push({ kind: "create_event", uid: e.uid, eventId: id, allDay: e.allDay, title: e.summary, description, startMs, endMs, rrule: null });
+    if (rrule !== null) {
+      let done = /* @__PURE__ */ new Set();
+      for (let m of e.exdates ?? []) {
+        let rid = keyOf(m, info);
+        if (rid === null || isDate(info, rid, expandBudget) === !1) {
+          lose("removed-date", e.uid, e.summary);
+          continue;
+        }
+        done.has(rid) || (done.add(rid), info.ov.set(rid, { cancelled: !0, title: null, startWall: null, endWall: null }), actions.push({ kind: "override", uid: e.uid, seriesId: info.seriesId, eventId: id, recurrenceId: rid, cancelled: !0, title: null, startWall: null, endWall: null }));
+      }
+    }
+    rem !== null && actions.push({ kind: "reminder", uid: e.uid, eventId: id, allDay: e.allDay, ...rem }), rrule === null && plain.set(id, { base: e, actions: actions.slice(from) });
+  }
+  function withPlace(e) {
+    if (!e.location) return e.description;
+    let line = `Location: ${e.location}`, notes = e.description;
+    if (notes === "") {
+      let held = existing.stored?.get(idOf(e.uid))?.description ?? "";
+      notes = /^Location: [^\n]*(\n|$)/.test(held) ? held.replace(/^Location: [^\n]*\n?/, "") : held;
+    }
+    if (notes === line || notes.startsWith(`${line}
+`)) return notes;
+    let d = notes === "" ? line : `${line}
+${notes}`;
+    return d.length > LIMITS.notes ? (lose("place", e.uid, e.summary), e.description === "" ? existing.stored?.get(idOf(e.uid))?.description ?? "" : e.description) : d;
   }
 }
 function buildExistingIndex(core) {
-  let liveIds = /* @__PURE__ */ new Set();
-  for (let e of core.listEvents()) liveIds.add(e.id);
+  let liveIds = /* @__PURE__ */ new Set(), scheduleByEvent = /* @__PURE__ */ new Map();
+  for (let e of core.listEvents())
+    liveIds.add(e.id), e.allDay || scheduleByEvent.set(e.id, { startMs: e.startMs, endMs: e.endMs });
   let tombstonedIds = new Set(
     core.db.prepare(
       "SELECT DISTINCT entity_id FROM entities_tombstones WHERE entity_type IN ('event','series')"
     ).all().map((r) => r.entity_id)
-  ), history = core.db.prepare(
-    `SELECT entity_id, operation FROM changes
-       WHERE entity_type IN ('event','series')
-       ORDER BY hlc_timestamp ASC`
-  ).all(), lastOp = /* @__PURE__ */ new Map();
-  for (let row of history) lastOp.set(row.entity_id, row.operation);
-  for (let [entityId, op] of lastOp)
-    op === "remove" && (tombstonedIds.add(entityId), liveIds.delete(entityId));
-  let seriesByBase = new Map(
-    core.listSeries().map((s) => [s.baseEventId, s.seriesId])
-  ), tzRows = core.db.prepare(
-    "SELECT event_id, tz_id FROM events WHERE event_id IN (SELECT base_event_id FROM series)"
+  ), undecidedIds = /* @__PURE__ */ new Set(), hist = new Hist(core.db), removed = core.db.prepare("SELECT DISTINCT entity_id FROM changes WHERE entity_type = 'event' AND field_path = '*' AND operation = 'remove'").all();
+  for (let { entity_id: id } of removed) {
+    let all = hist.changes(id), live = all.filter((r) => r.field_path === "*" && r.operation === "remove" && !all.some((y) => covers(y, r)));
+    if (live.length === 0 && !hasLiveDelete(hist, id)) continue;
+    let open = live.some((r) => all.some((y) => y !== r && !(y.field_path === "*" && y.operation === "remove") && !covers(y, r) && !covers(r, y)));
+    liveIds.delete(id), (open ? undecidedIds : tombstonedIds).add(id);
+  }
+  let seriesList = core.listSeries(), seriesByBase = new Map(seriesList.map((s) => [s.baseEventId, s.seriesId])), stored = /* @__PURE__ */ new Map(), ruleByBase = new Map(seriesList.map((s) => [s.baseEventId, s]));
+  for (let e of core.listEvents()) {
+    let sr = ruleByBase.get(e.id);
+    stored.set(e.id, {
+      title: e.title,
+      description: e.description,
+      startMs: e.startMs,
+      endMs: e.endMs,
+      allDay: e.allDay,
+      rule: sr?.recurrenceRule ?? null,
+      overrides: new Map((sr?.overrides ?? []).map((o) => [o.recurrenceId, { cancelled: o.cancelled, title: o.title, startWall: o.startWall, endWall: o.endWall }]))
+    });
+  }
+  let tzRows = core.db.prepare(
+    "SELECT event_id, tz_id FROM events WHERE tz_id IS NOT NULL"
   ).all(), tzByBase = /* @__PURE__ */ new Map();
-  for (let row of tzRows)
-    row.tz_id && tzByBase.set(row.event_id, row.tz_id);
-  return { liveIds, tombstonedIds, seriesByBase, tzByBase };
+  for (let row of tzRows) tzByBase.set(row.event_id, row.tz_id);
+  return { liveIds, tombstonedIds, seriesByBase, tzByBase, scheduleByEvent, stored, undecidedIds };
+}
+function plainFailure(msg) {
+  return /endMs|inverted/i.test(msg) ? "its end is before its start" : /startMs|not a valid|integer/i.test(msg) ? "its date or time is not valid" : /[a-z]+_[a-z_]+:|input\.|\bMs\b|\b(?:evt|ser|rem)-/.test(msg) ? "Tide could not store it" : msg;
 }
 function applyImportPlan(core, plan) {
-  let report = { created: [], updated: [], skipped: [], failed: [], notices: [] };
-  for (let a of plan.actions)
+  let report = { created: [], updated: [], unchanged: [], skipped: [], failed: [], notices: [], reminders: 0, losses: [] }, stored = new Map(core.listEvents().map((ev) => [ev.id, ev])), lastSeq = core.db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS n FROM changes WHERE device_id = ?"), changeCount = () => lastSeq.get(core.selfDeviceId).n, titles = /* @__PURE__ */ new Map();
+  for (let a of plan.actions) "title" in a && typeof a.title == "string" && a.title !== "" && !titles.has(a.uid) && titles.set(a.uid, a.title);
+  let seriesOf = (eventId) => core.db.prepare(
+    "SELECT series_id, recurrence_rule FROM series WHERE base_event_id = ?"
+  ).get(eventId), zoneOf = (eventId) => core.db.prepare("SELECT tz_id FROM events WHERE event_id = ?").get(eventId)?.tz_id ?? null, sameLastDay = (a, b) => new Date(a - 1).toDateString() === new Date(b - 1).toDateString(), state = /* @__PURE__ */ new Map(), failedUids = /* @__PURE__ */ new Set(), updateBase = (a) => {
+    let cur = stored.get(a.eventId), endMs = cur && cur.allDay && a.allDay && cur.startMs === a.startMs && sameLastDay(cur.endMs, a.endMs) ? cur.endMs : a.endMs;
+    core.updateEvent(a.eventId, {
+      title: a.title !== "" ? a.title : cur?.title ?? a.title,
+      description: a.description !== "" ? a.description : cur?.description ?? "",
+      startMs: a.startMs,
+      endMs,
+      allDay: a.allDay
+    });
+  };
+  for (let a of plan.actions) {
+    if (a.kind === "skip") {
+      report.skipped.push({ uid: a.uid, reason: a.reason, ...a.title ? { title: a.title } : {} });
+      continue;
+    }
+    if (failedUids.has(a.uid)) continue;
+    let before = changeCount(), created = !1;
     try {
       switch (a.kind) {
-        case "skip": {
-          report.skipped.push({ uid: a.uid, reason: a.reason });
+        case "create_event":
+          core.createEventWithId(a.eventId, { title: a.title, description: a.description, startMs: a.startMs, endMs: a.endMs, allDay: a.allDay }), created = !0;
           break;
-        }
-        case "create_event": {
-          /^evt-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(a.eventId) ? core.createEventWithId(a.eventId, {
-            title: a.title,
-            description: a.description,
-            startMs: a.startMs,
-            endMs: a.endMs,
-            allDay: a.allDay
-          }) : core.createEvent({
-            title: a.title,
-            description: a.description,
-            startMs: a.startMs,
-            endMs: a.endMs,
-            allDay: a.allDay
-          }), report.created.push(a.uid);
-          break;
-        }
-        case "update_event": {
-          core.updateEvent(a.eventId, {
-            title: a.title,
-            description: a.description,
-            startMs: a.startMs,
-            endMs: a.endMs,
-            allDay: a.allDay
-          }), report.updated.push(a.uid);
-          break;
-        }
-        case "create_series_base": {
-          let isCanonical = /^evt-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(a.eventId), input = {
+        case "create_series_base":
+          core.createEventWithId(a.eventId, {
             title: a.title,
             description: a.description,
             startMs: a.startMs,
             endMs: a.endMs,
             allDay: a.allDay,
             recurrenceRule: a.rrule
-          };
-          isCanonical ? core.createEventWithId(a.eventId, input) : core.createEvent(input), report.created.push(a.uid);
+          }), created = !0;
           break;
-        }
+        case "update_event":
+          updateBase(a);
+          break;
         case "update_series_base": {
-          if (core.updateEvent(a.eventId, {
-            title: a.title,
-            description: a.description,
-            startMs: a.startMs,
-            endMs: a.endMs,
-            allDay: a.allDay
-          }), a.rrule !== "") {
-            let series = core.listSeries().find((s) => s.baseEventId === a.eventId);
-            series && series.recurrenceRule !== a.rrule && core.updateSeriesRule(series.seriesId, a.rrule);
-          }
-          report.updated.push(a.uid);
+          updateBase(a);
+          let series = a.rrule !== "" ? seriesOf(a.eventId) : void 0;
+          series && !rulesEqual(series.recurrence_rule, a.rrule, zoneOf(a.eventId)) && core.updateSeriesRule(series.series_id, a.rrule);
           break;
         }
+        case "make_series":
+          seriesOf(a.eventId) === void 0 && core.makeSeries(a.eventId, a.rrule);
+          break;
         case "override": {
-          let seriesId = a.seriesId ?? core.listSeries().find((s) => s.baseEventId === a.eventId)?.seriesId;
-          if (!seriesId)
-            throw new Error(`override: no series found for base ${a.eventId}`);
-          core.updateOccurrence(seriesId, a.recurrenceId, {
-            ...a.cancelled ? { cancelled: !0 } : {},
+          let seriesId = a.seriesId ?? seriesOf(a.eventId)?.series_id;
+          if (!seriesId) throw new Error(`override: no series found for base ${a.eventId}`);
+          let patch = {
+            ...a.cancelled ? { cancelled: !0 } : a.uncancel ? { cancelled: !1 } : {},
             ...a.title !== null ? { title: a.title } : {},
             ...a.startWall !== null ? { start_wall: a.startWall } : {},
             ...a.endWall !== null ? { end_wall: a.endWall } : {}
-          }), report.updated.push(a.uid);
+          };
+          Object.keys(patch).length > 0 && core.updateOccurrence(seriesId, a.recurrenceId, patch);
+          break;
+        }
+        case "reminder": {
+          let cur = core.reminderFor(a.eventId);
+          cur !== null && core.reminderCountFor(a.eventId) === 1 && cur.enabled === a.enabled && (a.allDay ? (cur.atTime ?? DEFAULT_ALL_DAY_REMINDER_TIME) === a.atTime : cur.minutesBefore === a.minutesBefore) || (core.setReminder(a.eventId, { minutesBefore: a.minutesBefore, enabled: a.enabled, atTime: a.atTime }, importReminderMemberId(a.eventId)), report.reminders++);
           break;
         }
       }
     } catch (err2) {
-      report.failed.push({ uid: a.uid, reason: err2 instanceof Error ? err2.message : String(err2) });
+      failedUids.add(a.uid), report.failed.push({ uid: a.uid, reason: plainFailure(err2 instanceof Error ? err2.message : String(err2)), ...titles.has(a.uid) ? { title: titles.get(a.uid) } : {} }), changeCount() > before && !state.has(a.uid) && state.set(a.uid, "updated");
+      continue;
     }
-  return report;
+    let prev = state.get(a.uid);
+    state.set(a.uid, created || prev === "created" ? "created" : changeCount() > before || prev === "updated" ? "updated" : "unchanged");
+  }
+  for (let [uid, st] of state) report[st].push(uid);
+  return report.losses = groupLosses(plan.losses ?? []), report;
 }
 
 // src/security/pairing.ts
-import { createHash as createHash4, createHmac, randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
+import { createHash as createHash5, createHmac, randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
 var ERROR_MESSAGES = {
   MALFORMED_JSON: "payload is not valid JSON",
   BAD_VERSION: "unsupported payload version (expected v===2)",
@@ -9433,7 +10034,7 @@ function digestToDigits(digest, digits) {
   return decimal.length >= digits ? decimal.slice(0, digits) : decimal.padStart(digits, "0");
 }
 function safetyNumber(pkA, pkB, transcriptHash) {
-  let sorted = [Buffer.from(pkA), Buffer.from(pkB)].sort((a, b) => a.compare(b)), [lo, hi] = sorted, base = createHash4("sha256").update(concat(lo, hi)).digest(), effective = transcriptHash !== void 0 ? createHmac("sha256", Buffer.from(transcriptHash)).update(base).digest() : base, digits = digestToDigits(effective, 40);
+  let sorted = [Buffer.from(pkA), Buffer.from(pkB)].sort((a, b) => a.compare(b)), [lo, hi] = sorted, base = createHash5("sha256").update(concat(lo, hi)).digest(), effective = transcriptHash !== void 0 ? createHmac("sha256", Buffer.from(transcriptHash)).update(base).digest() : base, digits = digestToDigits(effective, 40);
   return [0, 8, 16, 24, 32].map((i) => digits.slice(i, i + 8)).join("-");
 }
 var PairingSession = class _PairingSession {

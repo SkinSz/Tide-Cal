@@ -34,7 +34,7 @@ import {
   wallStamp,
 } from "./recurrence_edit.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
-import { DEFAULT_ALL_DAY_REMINDER_TIME } from "../src/application/reminder_engine.ts";
+import { DEFAULT_ALL_DAY_REMINDER_TIME, reminderMinutesLabel } from "../src/application/reminder_engine.ts";
 import { occurrenceOf } from "./calendar.ts";
 
 const dlg = () => document.getElementById("event-dialog") as HTMLDialogElement;
@@ -352,6 +352,9 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
   void existing;
   syncRepeatVisibility();
 }
+
+/** DC-23 A.4.10: the list entry added for a reminder value the list does not offer; removed when the next appointment opens. */
+let customMinutesOption: HTMLOptionElement | null = null;
 
 /** Reminders held by the event being edited (0 for a new event); drives the notice. */
 let reminderCount = 0;
@@ -683,6 +686,8 @@ function openFor(date: Date, existing?: CalendarEvent): void {
   // (async — the checkbox shows the no-reminder state until the lookup lands;
   // Save writes whatever the checkbox shows at click time).
   field<HTMLInputElement>("ev-remind-on").checked = false;
+  customMinutesOption?.remove(); // the entry added for an earlier appointment
+  customMinutesOption = null;
   field<HTMLSelectElement>("ev-remind-minutes").value = "15";
   field<HTMLInputElement>("ev-remind-time").value = "";
   reminderCount = 0;
@@ -696,10 +701,23 @@ function openFor(date: Date, existing?: CalendarEvent): void {
         reminderLookup = "loaded";
         if (rem && rem.enabled) {
           field<HTMLInputElement>("ev-remind-on").checked = true;
-          // A stored value that is not a list option (0 after a whole-day reminder) shows the default 15.
           const minutesSel = field<HTMLSelectElement>("ev-remind-minutes");
           minutesSel.value = String(rem.minutesBefore);
-          if (minutesSel.value !== String(rem.minutesBefore)) minutesSel.value = "15"; // not an option: the select refuses it
+          if (minutesSel.value !== String(rem.minutesBefore)) {
+            // A 0 left over from a whole-day reminder (a time of day next to it, or a whole-day dialog; DC-22 C.8) shows the default 15.
+            // Any other value (an imported 2 hours, or 0 = at the start) gets its own entry, so saving keeps it (DC-23 A.4.10).
+            if (wholeDay() || (rem.atTime != null && rem.minutesBefore === 0)) minutesSel.value = "15";
+            else {
+              const opt = document.createElement("option");
+              opt.value = String(rem.minutesBefore);
+              opt.textContent = reminderMinutesLabel(rem.minutesBefore);
+              customMinutesOption = opt;
+              const next = (Array.from(minutesSel.children) as HTMLOptionElement[]).find((o) => Number(o.value) > rem.minutesBefore);
+              if (next && typeof minutesSel.insertBefore === "function") minutesSel.insertBefore(opt, next); // keeps the list in order
+              else minutesSel.appendChild(opt);
+              minutesSel.value = opt.value;
+            }
+          }
           // A reminder without a time counts as the default (DC-22 C.2); the dialog shows it.
           field<HTMLInputElement>("ev-remind-time").value = rem.atTime ?? DEFAULT_ALL_DAY_REMINDER_TIME;
           syncAmPmToggles();

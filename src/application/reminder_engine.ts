@@ -26,6 +26,15 @@
 /** DC-22 C.2: the default time of day of a whole-day reminder without a time. One value, used by the engine and the dialog. */
 export const DEFAULT_ALL_DAY_REMINDER_TIME = "20:00";
 
+/** DC-23 A.4.10: the editor's wording for a reminder value, also for one the list does not offer (an imported 120 minutes). */
+export function reminderMinutesLabel(m: number): string {
+  if (m === 0) return "At the start";
+  const unit = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"} before`;
+  if (m % 1440 === 0) return unit(m / 1440, "day");
+  if (m % 60 === 0) return unit(m / 60, "hour");
+  return unit(m, "minute");
+}
+
 /** DC-22 C.6: the check interval (10.6), also the margin of the first-seen rule. */
 export const FIRST_SEEN_MARGIN_MS = 30_000;
 

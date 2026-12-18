@@ -248,9 +248,11 @@ export function expandOccurrences(
         ),
       );
       d.setUTCDate(base.getUTCDate());
+      // Checked before the skip below: an invalid date (year past the Date range) or a
+      // walk past the cap must end the loop, not be skipped for ever.
+      if (Number.isNaN(d.getTime()) || yi > hardCap * rule.interval) break;
       if (d.getUTCDate() !== base.getUTCDate()) { examined(); continue; } // Feb 29 on non-leap years: skip
       if (rule.until !== null && dateOnlyId(d) > rule.until) break;
-      if (yi > hardCap * rule.interval) break;
       if (pastWindow(d)) { examined(); break; }
       if (emit(d)) break;
     }
@@ -268,6 +270,7 @@ export function expandOccurrences(
         base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds()),
     );
     d.setUTCDate(dayOfMonth); // only valid if this month has that day
+    if (Number.isNaN(d.getTime()) || mi > hardCap * rule.interval) break; // before the skip, as in YEARLY
     if (d.getUTCDate() !== dayOfMonth) { examined(); continue; } // short month: skip
     if (rule.until !== null && dateOnlyId(d) > rule.until) break;
     // Pkg8 review F3: the cap for MONTHLY must be in MONTH units, not day

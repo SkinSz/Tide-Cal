@@ -126,7 +126,10 @@ describe("B56: legitimate bursts do not trip", () => {
     await a.rpc("import_ics", { ics_text: ics }, 600_000);
     const ids = (await a.rpc("list_events", { from_ms: null, to_ms: null })).map((e: any) => e.id as string);
     for (const id of ids) await a.rpc("delete_event", { id });
-    await a.rpc("import_ics", { ics_text: ics }, 600_000);
+    // CHANGED (DC-23 A.2.3): a calendar file whose appointments were deleted in Tide is no longer imported again (the same
+    // UIDs are skipped as "deleted earlier"). The second import therefore uses fresh UIDs ("R2"), so it still writes the
+    // ~18,000-change burst this test is about.
+    await a.rpc("import_ics", { ics_text: icsOf(3001, "R2") }, 600_000);
     const day = maxSeq(a, a.deviceId);
     console.log(`[B56b] changes of the day: ${day} = ${((100 * day) / limit).toFixed(0)} percent of the scaled limit ${limit} (design: about 48,016 of 100,000 with 5 alarms; this build's import writes no alarm changes, so the real figure is lower)`);
     await rounds([[b, a], [c, b]], 3);

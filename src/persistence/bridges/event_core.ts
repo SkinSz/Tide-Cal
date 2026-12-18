@@ -107,7 +107,7 @@ function inclusiveEndDateFromExclusiveMs(endMs: number): string {
 
 // Building an Intl formatter costs about 50 microseconds; the zone only changes when process.env.TZ does.
 let tzCache: { env: string | undefined; id: string } | null = null;
-function timezoneId(): string {
+export function timezoneId(): string {
   if (tzCache !== null && tzCache.env === process.env.TZ) return tzCache.id;
   let id: string;
   try {
@@ -512,6 +512,7 @@ export class EventCore {
   setReminder(
     eventId: string,
     reminder: { minutesBefore: number; enabled: boolean; atTime?: string | null },
+    newMemberId?: string, // the id a NEW member gets (the importer derives it so two devices make the same one)
   ): void {
     if (!Number.isInteger(reminder.minutesBefore) || reminder.minutesBefore < 0) {
       throw new Error("setReminder: minutes_before must be a non-negative integer");
@@ -532,7 +533,7 @@ export class EventCore {
       ...(atTime !== null ? { at_time: atTime } : {}),
     };
     const keep = ids[0];
-    const memberId = keep ?? `rem-${randomUUID()}`;
+    const memberId = keep ?? newMemberId ?? `rem-${randomUUID()}`;
     const hlc = this.hlc.now();
     if (this.liveDeleteFor(eventId)) {
       // W1 (design-A1 6.5): the appointment has a stored delete nobody has superseded; the edit goes out as the restore bundle

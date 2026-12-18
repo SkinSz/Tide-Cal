@@ -5,7 +5,8 @@
 //
 // Fixtures (real instances, real records, nothing invented except the retired clock keys that a long-lived group has):
 //   F1  the real 6,000-change fixture: three devices, 2,000 events each, fully synced (as a2 test 6)
-//   F2  a 3,001-event calendar-file import with a repeat rule and 5 alarms per event (series + reminder changes)
+//   F2  a 3,001-event calendar-file import with a repeat rule and 5 alarms per event (series + reminder changes; since
+//       DC-23 A.4.8 only the closest alarm per appointment is imported, so one reminder per event is written)
 //   F3  typical and worst-case appointments: long title and notes, a repeating appointment with many overrides
 // Clock realism: honest groups carry one clock key per identity ever seen, retired ones included. Every record is
 // measured as written (3 keys) and with its clock grown to 5 and to 10 keys (planted retired identities).

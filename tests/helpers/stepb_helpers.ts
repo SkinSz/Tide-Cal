@@ -26,6 +26,7 @@ export function setTz(tz: string): void {
     "Europe/Berlin": [-120, -60],
     "America/New_York": [240, 300],
     "Asia/Tokyo": [-540, -540],
+    "Australia/Sydney": [-600, -660],
     UTC: [0, 0],
   };
   const w = want[tz];

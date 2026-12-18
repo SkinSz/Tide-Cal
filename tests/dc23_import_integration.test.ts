@@ -16,12 +16,13 @@ import {
 } from "../src/interop/ics_import.ts";
 import { exportToIcs, buildExportInput } from "../src/interop/ics_export.ts";
 import { makeDispatcher } from "../src/persistence/bridges/sidecar_server.ts";
+import { setTz } from "./helpers/stepb_helpers.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "tide-dc23-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 function makeCore(): EventCore {
-  return new EventCore(join(dir, `db-${Math.random().toString(36).slice(2)}.db`), "import-test-device");
+  return new EventCore(join(dir, `db-${Math.random().toString(36).slice(2)}.db`), "d-" + "a".repeat(64));
 }
 
 function icsOf(...vevents: string[]): string {
@@ -100,8 +101,10 @@ describe("I1: import into empty DB — normal Tide machinery", () => {
   });
 });
 
-describe("I2: repeated foreign-origin import duplicates (documented D2)", () => {
-  test("same foreign file imported twice -> duplicates both times", () => {
+// CHANGED (DC-23 A.2 replaces D2): a foreign appointment has a derived id, so a second import of the same file updates
+// or leaves it alone and never duplicates it (M1). The old assertion (2 copies) described the limitation A.2 removes.
+describe("I2: repeated foreign-origin import does not duplicate (A.2, M1)", () => {
+  test("same foreign file imported twice -> one appointment", () => {
     const core = makeCore();
     const text = icsOf(
       "BEGIN:VEVENT",
@@ -116,10 +119,13 @@ describe("I2: repeated foreign-origin import duplicates (documented D2)", () => 
     const rows = core.db.prepare(
       "SELECT COUNT(*) AS n FROM events WHERE title = 'Foreign'",
     ).get() as { n: number };
-    expect(rows.n).toBe(2); // intentional v1 limitation, D2
+    expect(rows.n).toBe(1);
+    const row = core.db.prepare("SELECT event_id FROM events WHERE title = 'Foreign'").get() as { event_id: string };
+    expect(row.event_id).toBe("evt-5c7558c5-b358-8807-bbc5-6c4e23a9a670"); // python3, A.2.1
   });
 
-  test("same Tide-canonical file imported twice -> UPDATE (D1), no duplicate", () => {
+  // CHANGED (DC-23 A.3.3): an appointment that is already equal is "unchanged" and writes nothing; it is no longer an update.
+  test("same Tide-canonical file imported twice -> unchanged (A.3.3), no duplicate, no change record", () => {
     const core = makeCore();
     const text = icsOf(
       "BEGIN:VEVENT",
@@ -130,27 +136,45 @@ describe("I2: repeated foreign-origin import duplicates (documented D2)", () => 
       "END:VEVENT",
     );
     importInto(core, text);
-    const { report } = importInto(core, text);
-    expect(report.updated).toHaveLength(1);
+    const n = (core.db.prepare("SELECT COUNT(*) AS n FROM changes").get() as { n: number }).n;
+    const { report } = importInto(core, text) as { report: any };
+    expect(report.unchanged).toEqual(["evt-d4d4d4d4-d4d4-44d4-84d4-d4d4d4d4d4d4"]);
+    expect(report.updated).toHaveLength(0);
     expect(report.created).toHaveLength(0);
+    expect((core.db.prepare("SELECT COUNT(*) AS n FROM changes").get() as { n: number }).n).toBe(n);
     const rows = core.db.prepare(
       "SELECT COUNT(*) AS n FROM events WHERE event_id = 'evt-d4d4d4d4-d4d4-44d4-84d4-d4d4d4d4d4d4'",
     ).get() as { n: number };
     expect(rows.n).toBe(1);
   });
+
+  test("same Tide-canonical file imported again with another title -> UPDATE (D1, A.3.1)", () => {
+    const core = makeCore();
+    const mk = (t: string) => icsOf("BEGIN:VEVENT", "UID:evt-d5d5d5d5-d5d5-45d5-85d5-d5d5d5d5d5d5", "DTSTART:20260910T120000Z", "DTEND:20260910T130000Z", `SUMMARY:${t}`, "END:VEVENT");
+    importInto(core, mk("One"));
+    const { report } = importInto(core, mk("Two"));
+    expect(report.updated).toHaveLength(1);
+    expect(report.created).toHaveLength(0);
+  });
 });
 
 describe("I3: DC-18 export -> DC-23 import round trip", () => {
-  test("seeded DB exports, imports into fresh DB, semantics preserved", () => {
+  // CHANGED (DC-12 2.3, DC-23 A.5): occurrence keys are wall clocks of the series' zone, so the old 09:00 keys were not dates
+  // of a series that starts 09:00Z in Europe/Berlin. The series now starts Monday 2026-10-19 09:00Z (11:00 Berlin, summer
+  // time); the clock changes on 25 October, so the seeded dates 26 October and 2 November (both wall 11:00, 10:00Z) are real.
+  test("seeded DB exports, imports into fresh DB, semantics preserved (Europe/Berlin, across the clock change)", () => {
+    const prevTz = process.env.TZ;
+    setTz("Europe/Berlin");
+    try {
     // Source DB with the full zoo: plain, all-day, series, modified+cancelled.
     const src = makeCore();
     const dispatch = makeDispatcher(src);
     dispatch("create_event", { input: { title: "Plain", description: "", startMs: Date.parse("2026-09-10T12:00:00Z"), endMs: Date.parse("2026-09-10T13:00:00Z"), allDay: false } });
     dispatch("create_event", { input: { title: "All-day", description: "", startMs: Date.parse("2026-09-15T00:00:00"), endMs: Date.parse("2026-09-15T23:59:59.999"), allDay: true } });
-    dispatch("create_event", { input: { title: "Series", description: "", startMs: Date.parse("2026-09-07T09:00:00Z"), endMs: Date.parse("2026-09-07T09:30:00Z"), allDay: false, recurrenceRule: "FREQ=WEEKLY;BYDAY=MO" } });
+    dispatch("create_event", { input: { title: "Series", description: "", startMs: Date.parse("2026-10-19T09:00:00Z"), endMs: Date.parse("2026-10-19T09:30:00Z"), allDay: false, recurrenceRule: "FREQ=WEEKLY;BYDAY=MO" } });
     const series = dispatch("list_series", {}) as Array<{ seriesId: string; baseEventId: string }>;
-    dispatch("update_occurrence", { series_id: series[0]!.seriesId, recurrence_id: "20260914T090000", patch: { cancelled: true } });
-    dispatch("update_occurrence", { series_id: series[0]!.seriesId, recurrence_id: "20260921T090000", patch: { title: "Series moved" } });
+    dispatch("update_occurrence", { series_id: series[0]!.seriesId, recurrence_id: "20261026T110000", patch: { cancelled: true } });
+    dispatch("update_occurrence", { series_id: series[0]!.seriesId, recurrence_id: "20261102T110000", patch: { title: "Series moved" } });
 
     const ics = exportToIcs(buildExportInput(src, Date.parse("2026-09-08T12:00:00Z")));
 
@@ -182,6 +206,10 @@ describe("I3: DC-18 export -> DC-23 import round trip", () => {
     const moved = overrides.find((o) => !o.cancelled);
     expect(moved!.title).toBe("Series moved");
     expect(dstSeries[0]!.baseEventId).toBe(series[0]!.baseEventId); // round-trip id preserved
+    expect(overrides.map((o) => [o.recurrenceId, o.cancelled])).toEqual([["20261026T110000", true], ["20261102T110000", false]]);
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ; else process.env.TZ = prevTz;
+    }
   });
 });
 
@@ -230,5 +258,39 @@ describe("I5: mid-apply domain failure -> partial apply + report", () => {
     expect(report.failed[0]!.uid).toBe("evt-f6f6f6f6-f6f6-46f6-86f6-f6f6f6f6f6f6");
     // The valid entity STAYED committed (no rollback).
     expect(core.listEvents().some((e) => e.id === "evt-e5e5e5e5-e5e5-45e5-85e5-e5e5e5e5e5e5")).toBe(true);
+  });
+});
+describe("T3 / MAJOR-2 meanings (A.6, A.9.2, A.5), observed in the database and the report", () => {
+  test("T3: an unsupported rule is stored as ONE single appointment and reported by title under losses kind 'repeat'", () => {
+    const core = makeCore();
+    const { report } = importInto(core, icsOf(
+      "BEGIN:VEVENT\r\nUID:evt-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\r\nDTSTART:20260907T090000Z\r\nDTEND:20260907T093000Z\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=13\r\nSUMMARY:Friday 13th\r\nEND:VEVENT",
+    )) as { report: any };
+    expect(core.listSeries()).toEqual([]);
+    expect(core.listEvents()).toHaveLength(1);
+    const repeat = (report.losses ?? []).find((l: { kind: string }) => l.kind === "repeat");
+    expect(repeat, "losses has kind repeat").toBeDefined();
+    expect(repeat.titles).toEqual(["Friday 13th"]);
+  });
+
+  test("MAJOR-2: an override in another zone is stored as the wall time in the series' zone", () => {
+    const prevTz = process.env.TZ;
+    setTz("Europe/Berlin");
+    try {
+      const core = makeCore();
+      const uid = "evt-cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+      importInto(core, icsOf(
+        `BEGIN:VEVENT\r\nUID:${uid}\r\nDTSTART;TZID=Europe/Berlin:20260907T090000\r\nDTEND;TZID=Europe/Berlin:20260907T093000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nSUMMARY:Standup\r\nEND:VEVENT\r\n` +
+        `BEGIN:VEVENT\r\nUID:${uid}\r\nRECURRENCE-ID:20260914T090000\r\nDTSTART;TZID=Europe/London:20260914T090000\r\nDTEND;TZID=Europe/London:20260914T093000\r\nSUMMARY:London input\r\nEND:VEVENT`,
+      ));
+      const o = core.listSeries()[0]!.overrides[0]!;
+      expect(o.recurrenceId).toBe("20260914T090000");
+      expect(o.title).toBe("London input");
+      // 09:00 London (BST) = 10:00 Berlin (CEST); CHANGED (A.5 a): the full wall clock the window writes
+      expect(o.startWall).toBe("2026-09-14T10:00");
+      expect(o.endWall).toBe("2026-09-14T10:30");
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ; else process.env.TZ = prevTz;
+    }
   });
 });

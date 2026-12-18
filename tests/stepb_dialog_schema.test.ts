@@ -32,6 +32,7 @@ vi.mock("../frontend/store.ts", async (orig) => {
     clearReminder: async (id: string) => { rem.clears.push(id); },
   };
 });
+import { attachSelect } from "./helpers/select_stub.ts";
 import { initDialog, normalizeTime } from "../frontend/dialog.ts";
 import * as engine from "../src/application/reminder_engine.ts";
 const DEFAULT_ALL_DAY_REMINDER_TIME = (engine as any).DEFAULT_ALL_DAY_REMINDER_TIME as string;
@@ -163,18 +164,12 @@ class DomEl {
   focus() {}
 }
 
-/** A <select> that behaves like the browser's: assigning a value that is not one of its options leaves value "". */
+/** A <select> that behaves like the browser's (standard HTMLSelectElement API, tests/helpers/select_stub.ts):
+ *  assigning a value that is not one of its options leaves value "". */
 class SelectEl extends DomEl {
-  options: Array<{ value: string }>;
   constructor(values: string[], initial: string) {
     super("select");
-    this.options = values.map((value) => ({ value }));
-    let v = initial;
-    // DomEl declares `value` as an own field; redefine it here as the select's accessor.
-    Object.defineProperty(this, "value", {
-      get: () => v,
-      set: (x: string) => { v = this.options.some((o) => o.value === String(x)) ? String(x) : ""; },
-    });
+    attachSelect(this as any, values, initial, () => new DomEl("option") as any);
   }
 }
 /** the real option values of #ev-remind-minutes in frontend/index.html */
@@ -408,8 +403,10 @@ describe("M2 (minutes list default): a stored minutes value that is not a list o
     expect(updates, "the save went through").toHaveLength(1);
     expect(rem.sets).toEqual([["evt-1", 15, undefined]]);
   });
-  test("M2: any stored value that is not an option (45, 7, 0) shows 15; a stored option (30, 1440) is shown as is", async () => {
-    for (const [stored, shown] of [[45, "15"], [7, "15"], [0, "15"], [30, "30"], [1440, "1440"], [5, "5"]] as const) {
+  // CHANGED (DC-23 A.4.10): a stored value outside the list is shown as its own entry on a TIMED appointment, no longer as 15.
+  // The part about a 0 left over from a WHOLE-DAY reminder stays (first test, DC-22 C.8).
+  test("M2 / A.4.10: a stored value outside the list (45, 7, 0) is shown as itself on a timed appointment; a stored option (30, 1440, 5) is shown as is", async () => {
+    for (const [stored, shown] of [[45, "45"], [7, "7"], [0, "0"], [30, "30"], [1440, "1440"], [5, "5"]] as const) {
       rem.get = { minutesBefore: stored, enabled: true, count: 1 };
       await openOn(evt(false));
       expect(sel().value, `stored ${stored}`).toBe(shown);
