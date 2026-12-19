@@ -2,6 +2,8 @@
 # Tray Icon and Context Menu (Linux First)
 Status: APPROVED by project owner (2026-08-31, D1-D7 decided; D8 is a
         non-blocking implementation detail).
+        AMENDED by project owner (2026-12-19). See Appendix P (phone);
+        supersedes §1 and D1/D2 for the Android phone only.
         Owner directive this contract encodes: NO options/settings button in
         the app UI; the tray icon's right-click context menu IS the v1
         settings/configuration surface.
@@ -312,3 +314,16 @@ A.8 DECISIONS
     Technical: no auto-start plugin (it does not see a system switch-off and
     needs a newer toolkit), Run value instead of Startup folder or Task
     Scheduler, the entry as the only record.
+
+==================================================
+APPENDIX P. PHONE (ANDROID) — added 2026-12-19 with DC-29
+==================================================
+
+P.1 Android has no tray. Nothing in this contract applies to the
+    Android phone; the desktop (Linux, Windows) is unchanged.
+P.2 The tray's "Sync now" is offered on the phone inside the app: a
+    "Sync now" button in the drawer's status block and in Devices &
+    sync, and pull down to sync on the calendar screen (DC-29 §4.15b,
+    §4.15g). All three call the same sync_now operation the tray uses.
+P.3 "Open Tide" and "Quit" have no phone form: Android opens and stops
+    apps itself. Options is reached from the drawer (DC-20 Appendix P).

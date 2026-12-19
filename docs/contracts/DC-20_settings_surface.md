@@ -1,6 +1,9 @@
 # TIDE DESIGN CONTRACT DC-20
 # Options Window — Settings Surface
 Status: APPROVED by project owner (2026-08-31, D1-D7 all decided).
+        AMENDED by project owner (2026-12-19). See Appendix P (phone);
+        supersedes §2.1, §4.2 and the "tray only" access rule for the
+        Android phone only.
 Depends on: Architecture Spec v0.3 §30 (INV 13); DC-09 (owner amendment:
         MAX_INCREMENTAL_BACKLOG user-adjustable); DC-13 §3.5 (scheduler
         settings + bounds); DC-19 (tray menu; D1 amended 2026-08-31 —
@@ -214,3 +217,23 @@ AMENDMENT 2026-11-23 (owner decision; D3 inventory extension)
         with the S1-S3 live-apply call) and is read again at every start
         (passed to the sidecar as TIDE_NOTIFY_ATTENTION). Reminders
         (DC-22) are not affected by this setting.
+
+==================================================
+APPENDIX P. PHONE (ANDROID) — added 2026-12-19 with DC-29
+==================================================
+
+P.1 Access: on the phone, Options is a screen inside the app, opened
+    from the drawer entry "Options...". There is no separate window
+    and no tray (DC-19 Appendix P).
+P.2 Layout: one scrolling page with headed sections; no left
+    navigation pane (DC-29 §4.17a).
+P.3 Save model: each choice is applied and stored at once, one
+    set_settings call per choice; there is no Save or Cancel footer.
+    Reason: every phone setting is a pick from a short fixed list, so
+    there is no numeric field to validate and no mixed state; Back must
+    never lose a choice. §4.2 "validate all, then save all" stays the
+    rule on the desktop.
+P.4 Not shown on the phone: the Sync tuning fields (the phone's sync
+    schedule is fixed: on open, on change and about hourly), "Minimize
+    to tray" and "Start Tide with the computer".
+P.5 Theme stays a manual Dark / Light choice (D1); no "follow system".

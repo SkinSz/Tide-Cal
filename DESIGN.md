@@ -203,6 +203,16 @@ The main window is a column: a toolbar on a panel (10px × 16px padding, 12px ga
 - **Drawer:** a left burger drawer, 260px wide (max 80vw), over a 45% black backdrop.
 - **Options window:** a two-pane layout, a 200px left nav and a scrolling content pane (18 × 22px padding), with Save/Cancel pinned in a footer above a rule.
 
+### Phone (Android)
+
+Below 600px width (and on a phone held sideways) the phone layout of `docs/contracts/DC-29_phone_user_interface.md` applies; the desktop layout above is unchanged.
+
+- **Text:** root font 100% (16px) instead of the desktop clamp, all text in rem, following the system text size up to 200%. Nothing is cut off; rows and titles wrap.
+- **Touch:** every control is at least 48 × 48dp; hover styles apply only where hover exists.
+- **Home:** the app bar (menu, period label, Today, previous, next), the month grid with dots and bars, then the "coming up" list; a round 56dp "+" button bottom right is the one filled accent control.
+- **Sheets:** full sheets for screens and the editor; bottom sheets with rounded top corners (12px), a grab handle and drag-down close.
+- **System bars:** status bar in the panel colour, navigation bar in the page ground, icons following the manual theme.
+
 Spacing rhythm: 2 / 4 / 8 / 12 / 16 / 24px. Dense lists use 4–8px, dialog sections 10–16px.
 
 ## Elevation & Depth
