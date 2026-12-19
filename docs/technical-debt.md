@@ -364,6 +364,14 @@ Count per status:
      Del deletes, any other key cancels.
   5. TOOLBAR CLEANUP: no Sync now / Quit buttons in the toolbar; only
      prev/today/next, Conflicts, Sync errors, New event, Month/Week.
+- **Title bar buttons under native Wayland** (code note "TD-011 bug 4",
+  `src-tauri/src/lib.rs`, upstream tao client-side decorations): since
+  commit 8388c48 Tide runs through XWayland on Wayland desktops by
+  default (DC-19 A.3.3), which is the mitigation that note names. The
+  project owner checked the dev build on KDE Wayland on 2026-12-18:
+  minimize, close and the title bar respond normally. Still affected:
+  only the native-Wayland fallback (no XWayland), until a Tauri release
+  moves to tao 0.36.
 - **Known non-issues during verification:** libayatana deprecation warning
   in the log (Tauri upstream library notice, tray works — DC-15 packaging
   note); the scheduler logs "[tide] runtime started…" to stderr (by design,
