@@ -1,6 +1,7 @@
 // A2 builder tests (design r3 2.5 and test plan 20): what the supervisor does with the two dedicated exit codes
 // beyond the author's tests: the Start fresh exemption is once per journal, and a failed switch tells the shell.
 // Real operating-system processes (`sh`) that really exit with the code; the supervisor code under test is real.
+use crate::sidecar::{NoticeSink, Sidecar};
 use crate::supervisor::{
     Supervisor, SupervisorConfig, SupervisorEvent, EXIT_FILES_LOCKED, EXIT_FRESH_START, EXIT_JOURNAL_DAMAGED, EXIT_SWITCH_FAILED,
 };
@@ -31,8 +32,8 @@ impl Drop for Scratch {
 }
 
 /// A service that exits with `code` at its first `exits` starts and then stays alive.
-fn exits_n_times(code: i32, exits: u32, spawns: Arc<AtomicU32>) -> Arc<dyn Fn() -> Command + Send + Sync> {
-    Arc::new(move || {
+fn exits_n_times(code: i32, exits: u32, spawns: Arc<AtomicU32>) -> Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync> {
+    Arc::new(move |ns: NoticeSink| {
         let n = spawns.fetch_add(1, Ordering::SeqCst);
         let mut c = Command::new("sh");
         if n < exits {
@@ -40,13 +41,13 @@ fn exits_n_times(code: i32, exits: u32, spawns: Arc<AtomicU32>) -> Arc<dyn Fn() 
         } else {
             c.arg("-c").arg("sleep 120");
         }
-        c
+        Sidecar::spawn_with_notices(c, ns)
     })
 }
 
 fn start(
     dir: &PathBuf,
-    spawn: Arc<dyn Fn() -> Command + Send + Sync>,
+    spawn: Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync>,
     max_restarts: u32,
     events: Arc<dyn Fn(SupervisorEvent) + Send + Sync>,
 ) -> Arc<Supervisor> {

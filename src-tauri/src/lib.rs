@@ -37,6 +37,7 @@ mod one_instance;
 mod tray_host;
 #[cfg_attr(mobile, allow(dead_code))] // close/minimize rules are desktop-only
 mod window_policy;
+mod core_backend;
 mod sidecar;
 mod supervisor;
 // Step A (TD-113) test wiring only: compiled just with --features supervision_tests.
@@ -2197,13 +2198,16 @@ pub fn run() {
                     // (Options > General); load_settings(handle) reads the file the Options
                     // window writes (app_config_dir, %APPDATA% on Windows).
                     // The value is read at EVERY start, so a restart uses the current setting.
-                    let spawn: Arc<dyn Fn() -> std::process::Command + Send + Sync> = {
+                    let spawn: Arc<dyn Fn(sidecar::NoticeSink) -> Result<sidecar::Sidecar, String> + Send + Sync> = {
                         let (node, db_path, data_dir, path) =
                             (node.clone(), db_path.clone(), data_dir.clone(), path.clone());
                         let settings_app = app.handle().clone();
-                        Arc::new(move || {
+                        Arc::new(move |notices: sidecar::NoticeSink| {
                             let notify = load_settings(&settings_app).general_notify_attention;
-                            service_command(&node, &path, &db_path, &data_dir, notify)
+                            sidecar::Sidecar::spawn_with_notices(
+                                service_command(&node, &path, &db_path, &data_dir, notify),
+                                notices,
+                            )
                         })
                     };
                     // DC-26 §3.2: forward sidecar data notices to the

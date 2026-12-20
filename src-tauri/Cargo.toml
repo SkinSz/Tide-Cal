@@ -36,6 +36,10 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.18"
 
+# JNI entry point of the core channel (TD-149 WP 2); same version as tauri pulls in (Cargo.lock).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 

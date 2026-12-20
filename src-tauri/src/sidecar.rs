@@ -15,10 +15,11 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use crate::core_backend::{CoreBackend, ProcessBackend};
+use std::io::{BufRead, BufReader, Read};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,29 +39,29 @@ pub const STDERR_TAIL_LINES: usize = 200;
 
 type PendingTx = Sender<Result<Value, String>>;
 
+/// The table of requests waiting for an answer. `closed` is set (under the same lock) when the reader
+/// has failed them all and ended: a call that registers afterwards fails at once.
+struct Pending {
+    map: HashMap<u64, PendingTx>,
+    closed: bool,
+}
+
 /// DC-26 §3.2: receiver for id-less `{"notice": …}` lines from the sidecar.
 /// Called on the reader thread; must not block.
 pub type NoticeSink = Arc<dyn Fn(&Value) + Send + Sync>;
 
-struct Inner {
-    /// Option so Drop can take() it: closing stdin is the sidecar's clean
-    /// shutdown signal (readline EOF → its closeListener + exit path, per
-    /// tests/sidecar_eof_lifecycle.test.ts). DC-19 §4.4: Quit MUST NOT
-    /// SIGKILL the sidecar.
-    stdin: Option<ChildStdin>,
-}
-
-/// Handle to a running sidecar process.
+/// Handle to a running core (a child process on desktop, a channel on Android).
 pub struct Sidecar {
     next_id: AtomicU64,
-    inner: Mutex<Inner>,
-    pending: Arc<Mutex<HashMap<u64, PendingTx>>>,
-    child: Mutex<Child>,
-    /// Last STDERR_TAIL_LINES stderr lines (crash record, DC-13 A.3).
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
-    /// Set when the stderr pipe reached EOF (the process is gone).
-    stderr_done: Arc<AtomicBool>,
+    pending: Arc<Mutex<Pending>>,
+    backend: Box<dyn CoreBackend>,
+    /// Code of the last `core_exit` notice (None until one arrived; i64::MIN = none).
+    notice_exit: Arc<AtomicI64>,
+    /// Set by the reader thread after it consumed every line and failed the pending calls.
+    reader_done: Arc<AtomicBool>,
 }
+
+const NO_EXIT: i64 = i64::MIN;
 
 impl Sidecar {
     /// Spawn `cmd` (stdin/stdout piped), start the reader thread. Sidecar
@@ -71,120 +72,63 @@ impl Sidecar {
     }
 
     /// As `spawn`, delivering each sidecar notice line to `notices`.
-    pub fn spawn_with_notices(mut cmd: Command, notices: NoticeSink) -> Result<Self, String> {
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // DC-24 W1 (2026-10-12): on Windows a console-subsystem child (the
-        // bundled node.exe) would otherwise pop up its own black console
-        // window next to the GUI. CREATE_NO_WINDOW suppresses it; Linux is
-        // untouched.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("spawn sidecar: {e}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "sidecar: no stdin".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "sidecar: no stdout".to_string())?;
-        // Drain stderr into the app log. Previously piped but never read:
-        // a full pipe would block the sidecar, and its diagnostics were lost.
-        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let stderr_done = Arc::new(AtomicBool::new(false));
-        if let Some(stderr) = child.stderr.take() {
-            let (tail, done) = (Arc::clone(&stderr_tail), Arc::clone(&stderr_done));
-            std::thread::Builder::new()
-                .name("tide-sidecar-stderr".into())
-                .spawn(move || {
-                    drain_stderr(stderr, &tail);
-                    done.store(true, Ordering::SeqCst);
-                })
-                .map_err(|e| format!("spawn stderr thread: {e}"))?;
-        }
-
-        let pending: Arc<Mutex<HashMap<u64, PendingTx>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        let reader_pending = Arc::clone(&pending);
-        std::thread::Builder::new()
-            .name("tide-sidecar-reader".into())
-            .spawn(move || read_loop(stdout, reader_pending, notices))
-            .map_err(|e| format!("spawn reader thread: {e}"))?;
-
-        Ok(Sidecar {
-            next_id: AtomicU64::new(1),
-            inner: Mutex::new(Inner { stdin: Some(stdin) }),
-            pending,
-            child: Mutex::new(child),
-            stderr_tail,
-            stderr_done,
-        })
+    pub fn spawn_with_notices(cmd: Command, notices: NoticeSink) -> Result<Self, String> {
+        let (backend, lines) = ProcessBackend::spawn(cmd)?;
+        Self::attach(Box::new(backend), lines, notices)
     }
 
-    /// OS process id of the service.
+    /// Run on `backend`; `lines` carries the core's output lines and ends when the core's output ends.
+    pub fn attach(backend: Box<dyn CoreBackend>, lines: Receiver<String>, notices: NoticeSink) -> Result<Self, String> {
+        let pending = Arc::new(Mutex::new(Pending { map: HashMap::new(), closed: false }));
+        let notice_exit = Arc::new(AtomicI64::new(NO_EXIT));
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let (rp, rn, rd) = (Arc::clone(&pending), Arc::clone(&notice_exit), Arc::clone(&reader_done));
+        // Detached: it ends when `lines` ends (the pump thread drops its sender).
+        std::thread::Builder::new()
+            .name("tide-sidecar-reader".into())
+            .spawn(move || read_loop(lines, rp, notices, rn, rd))
+            .map_err(|e| format!("spawn reader thread: {e}"))?;
+        Ok(Sidecar { next_id: AtomicU64::new(1), pending, backend, notice_exit, reader_done })
+    }
+
+    /// True when the core is gone as far as the shell may tell. A backend without a process (a channel)
+    /// is only gone once the reader has consumed every queued line, so a `core_exit` notice is never
+    /// lost behind the news that the channel closed.
+    fn gone(&self) -> bool {
+        self.backend.pid().is_some() || self.reader_done.load(Ordering::SeqCst)
+    }
+
+    /// OS process id of the service (0 when the backend has none).
     pub fn pid(&self) -> u32 {
-        self.child.lock().unwrap().id()
+        self.backend.pid().unwrap_or(0)
     }
 
     /// Some(description) once the process has exited (reaps it), None while it runs.
     pub fn exit_description(&self) -> Option<String> {
-        match self.child.lock().unwrap().try_wait() {
-            Ok(Some(status)) => Some(format!("exited with {status}")),
-            Ok(None) => None,
-            Err(e) => Some(format!("exited (status unknown: {e})")),
-        }
+        if self.gone() { self.backend.exit_description() } else { None }
     }
 
-    /// The exit code once the process has exited normally (None while it runs, or when it was killed by a signal).
+    /// The exit code once the process has exited normally (None while it runs, or when it was killed by a signal);
+    /// a backend with no status of its own reports the code of the `core_exit` notice.
     pub fn exit_code(&self) -> Option<i32> {
-        match self.child.lock().unwrap().try_wait() {
-            Ok(Some(status)) => status.code(),
-            _ => None,
-        }
+        self.backend.exit_code().or_else(|| match self.notice_exit.load(Ordering::SeqCst) {
+            NO_EXIT => None,
+            c => Some(c as i32),
+        })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.backend.is_alive() || !self.gone()
     }
 
     /// DC-13 A.2: stop a frozen service. Terminate, wait up to `grace`, then kill; always reaps.
     pub fn stop(&self, grace: Duration) {
-        #[cfg(unix)]
-        {
-            let c = self.child.lock().unwrap();
-            let pid = c.id();
-            // Alive and not yet reaped (we hold the lock), so the pid is still ours.
-            let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.lock().unwrap().kill();
-        }
-        let deadline = std::time::Instant::now() + grace;
-        loop {
-            if !matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let mut c = self.child.lock().unwrap();
-        let _ = c.kill();
-        let _ = c.wait();
+        self.backend.stop(grace)
     }
 
     /// The last stderr lines; waits briefly for the pipe to reach EOF so the final lines are in.
     pub fn stderr_tail(&self) -> Vec<String> {
-        let end = std::time::Instant::now() + Duration::from_millis(500);
-        while !self.stderr_done.load(Ordering::SeqCst) && std::time::Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        self.stderr_tail.lock().map(|t| t.iter().cloned().collect()).unwrap_or_default()
+        self.backend.stderr_tail()
     }
 
     /// Send one request line and await the correlated response.
@@ -205,19 +149,20 @@ impl Sidecar {
         let (tx, rx) = channel();
 
         {
-            if let Ok(Some(status)) = self.child.lock().unwrap().try_wait() {
+            if let Some(status) = if self.gone() { self.backend.exit_status_text() } else { None } {
                 return Err(format!("sidecar exited: {status}"));
             }
-            let mut inner = self.inner.lock().map_err(|_| "sidecar lock poisoned")?;
-            let stdin = match inner.stdin.as_mut() {
-                Some(s) => s,
-                None => return Err("sidecar is shutting down (stdin closed)".to_string()),
-            };
-            self.pending.lock().unwrap().insert(id, tx);
+            {
+                let mut p = self.pending.lock().unwrap();
+                if p.closed {
+                    return Err("sidecar terminated".to_string());
+                }
+                p.map.insert(id, tx);
+            }
             let line = json!({ "id": id, "op": op, "args": args }).to_string();
-            if let Err(e) = writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
-                self.pending.lock().unwrap().remove(&id);
-                return Err(format!("sidecar write: {e}"));
+            if let Err(e) = self.backend.write_line(&line) {
+                self.pending.lock().unwrap().map.remove(&id);
+                return Err(e);
             }
         }
 
@@ -230,7 +175,7 @@ impl Sidecar {
         match rx.recv_timeout(limit) {
             Ok(res) => res,
             Err(RecvTimeoutError::Timeout) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap().map.remove(&id);
                 Err(format!("sidecar request timed out after {}s", limit.as_secs()))
             }
             Err(RecvTimeoutError::Disconnected) => Err("sidecar reader died".to_string()),
@@ -255,11 +200,6 @@ impl Sidecar {
         observed_at: u64,
         ttl_ms: u64,
     ) -> Result<(), String> {
-        let mut inner = self.inner.lock().map_err(|_| "sidecar lock poisoned")?;
-        let stdin = match inner.stdin.as_mut() {
-            Some(s) => s,
-            None => return Err("sidecar is shutting down (stdin closed)".to_string()),
-        };
         let line = json!({
             "id": null,
             "notification": "mdns_event",
@@ -274,7 +214,7 @@ impl Sidecar {
             }
         })
         .to_string();
-        writeln!(stdin, "{line}").and_then(|_| stdin.flush()).map_err(|e| format!("sidecar write: {e}"))
+        self.backend.write_line(&line)
     }
 }
 
@@ -290,42 +230,33 @@ impl Sidecar {
         // DC-19 §4.4 clean shutdown: close stdin (EOF) so the sidecar runs
         // its own closeListener + exit path — NOT kill(). Fall back to kill
         // only if the child ignores EOF for SHUTDOWN_GRACE.
-        self.inner
-            .lock()
-            .map(|mut inner| inner.stdin.take())
-            .map(|stdin| drop(stdin))
-            .ok();
+        self.backend.close_write();
         const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
         let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
         loop {
             // The guard must not live through the match: the kill arm below locks again (it deadlocked on a
             // child that ignores the EOF, which only a test child that is not the real service ever did).
-            let waited = self.child.lock().unwrap().try_wait();
-            match waited {
-                Ok(Some(_status)) => return, // exited cleanly on EOF
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        log::warn!("sidecar ignored stdin EOF for {}s; killing", SHUTDOWN_GRACE.as_secs());
-                        let _ = self.child.lock().unwrap().kill();
-                        let _ = self.child.lock().unwrap().wait();
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(_) => return,
+            if self.exit_description().is_some() {
+                return; // exited cleanly on EOF
             }
+            if std::time::Instant::now() >= deadline {
+                log::warn!("sidecar ignored stdin EOF for {}s; killing", SHUTDOWN_GRACE.as_secs());
+                self.backend.force_stop();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
 fn read_loop(
-    stdout: std::process::ChildStdout,
-    pending: Arc<Mutex<HashMap<u64, PendingTx>>>,
+    lines: Receiver<String>,
+    pending: Arc<Mutex<Pending>>,
     notices: NoticeSink,
+    notice_exit: Arc<AtomicI64>,
+    reader_done: Arc<AtomicBool>,
 ) {
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -338,6 +269,11 @@ fn read_loop(
         // the pending-request table. Unknown notice kinds are the sink's
         // business (it ignores them), never a warning here.
         if msg.get("id").is_none() && msg.get("notice").is_some() {
+            if msg["notice"] == "core_exit" {
+                if let Some(c) = msg.get("code").and_then(Value::as_i64) {
+                    notice_exit.store(c, Ordering::SeqCst);
+                }
+            }
             notices(&msg);
             continue;
         }
@@ -355,7 +291,7 @@ fn read_loop(
                 .unwrap_or("unknown sidecar error")
                 .to_string())
         };
-        let tx = pending.lock().unwrap().remove(&id);
+        let tx = pending.lock().unwrap().map.remove(&id);
         if let Some(tx) = tx {
             let _ = tx.send(reply);
         } else {
@@ -363,16 +299,21 @@ fn read_loop(
         }
     }
     // Reader EOF: fail every outstanding caller.
-    let waiting: Vec<PendingTx> = pending.lock().unwrap().drain().map(|(_, tx)| tx).collect();
+    let waiting: Vec<PendingTx> = {
+        let mut p = pending.lock().unwrap();
+        p.closed = true;
+        p.map.drain().map(|(_, tx)| tx).collect()
+    };
     for tx in waiting {
         let _ = tx.send(Err("sidecar terminated".to_string()));
     }
+    reader_done.store(true, Ordering::SeqCst);
 }
 
 /// Forward each stderr line to the log (target "sidecar"). Lines longer
 /// than MAX_LOGGED_LINE_BYTES keep their head; the rest of that line is
 /// discarded and counted, so memory and log volume stay bounded.
-fn drain_stderr(stderr: ChildStderr, tail: &Mutex<VecDeque<String>>) {
+pub(crate) fn drain_stderr(stderr: std::process::ChildStderr, tail: &Mutex<VecDeque<String>>) {
     let mut reader = BufReader::new(stderr);
     while let Some((head, dropped)) = read_bounded_line(&mut reader, MAX_LOGGED_LINE_BYTES) {
         let text = String::from_utf8_lossy(&head);

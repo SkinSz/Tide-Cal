@@ -3579,6 +3579,7 @@ name = "tide"
 version = "0.2.0"
 dependencies = [
  "gio",
+ "jni",
  "libc",
  "log",
  "mdns-sd",

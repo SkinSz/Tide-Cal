@@ -10,6 +10,7 @@
 // NOT_RESPONDING}`. Environment for the real backend: TIDE_TEST_SIDECAR = path of a freshly built
 // bundle (npm run sidecar:build -- --outfile=...); TIDE_TEST_NODE optional node path.
 use crate::{device_sync_result, run_under_flight, SyncFlight};
+use crate::sidecar::{NoticeSink, Sidecar};
 use crate::supervisor::{Supervisor, SupervisorConfig, SupervisorEvent, NOT_RESPONDING};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -63,7 +64,7 @@ fn free_port() -> u16 {
 
 /// Start-up command for one real backend. Every start appends its PID to `pids` and records a
 /// violation if an earlier PID is still alive (T6). `exec` keeps the PID equal to node's.
-fn spawn_factory(s: &Scratch, name: &str, extra_env: Vec<(String, String)>) -> Arc<dyn Fn() -> Command + Send + Sync> {
+fn spawn_factory(s: &Scratch, name: &str, extra_env: Vec<(String, String)>) -> Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync> {
     let data = s.p(name);
     std::fs::create_dir_all(&data).unwrap();
     let pids = s.p(&format!("{name}.pids"));
@@ -72,7 +73,7 @@ fn spawn_factory(s: &Scratch, name: &str, extra_env: Vec<(String, String)>) -> A
     let empty_path = s.p("empty-path");
     std::fs::create_dir_all(&empty_path).unwrap();
     let (node, bundle) = (node(), bundle());
-    Arc::new(move || {
+    Arc::new(move |ns: NoticeSink| {
         let script = format!(
             "for p in $(cat '{pids}' 2>/dev/null); do kill -0 $p 2>/dev/null && echo $p >> '{viol}'; done; \
              echo $$ >> '{pids}'; exec '{node}' '{bundle}'",
@@ -88,7 +89,7 @@ fn spawn_factory(s: &Scratch, name: &str, extra_env: Vec<(String, String)>) -> A
         for (k, v) in &extra_env {
             c.env(k, v);
         }
-        c
+        Sidecar::spawn_with_notices(c, ns)
     })
 }
 
@@ -376,8 +377,8 @@ fn t3b_sync_gate_is_released_and_the_outage_result_reads_exactly_not_responding(
 // Not covered here (the design does not say where the supervisor finds the journal file): "exempt
 // once per journal, consumed when the journal is gone".
 // ---------------------------------------------------------------------------------------------
-fn exits_with_then_sleeps(code: i32, spawns: Arc<AtomicU32>) -> Arc<dyn Fn() -> Command + Send + Sync> {
-    Arc::new(move || {
+fn exits_with_then_sleeps(code: i32, spawns: Arc<AtomicU32>) -> Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync> {
+    Arc::new(move |ns: NoticeSink| {
         let n = spawns.fetch_add(1, Ordering::SeqCst);
         let mut c = Command::new("sh");
         if n == 0 {
@@ -385,7 +386,7 @@ fn exits_with_then_sleeps(code: i32, spawns: Arc<AtomicU32>) -> Arc<dyn Fn() -> 
         } else {
             c.arg("-c").arg("sleep 120");
         }
-        c
+        Sidecar::spawn_with_notices(c, ns)
     })
 }
 fn a2_start(s: &Scratch, name: &str, code: i32, max_restarts: u32) -> (Arc<Supervisor>, Arc<AtomicU32>, PathBuf) {

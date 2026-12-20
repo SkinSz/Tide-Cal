@@ -2,6 +2,7 @@
 // connections again once the shell's replay step (bring_listener_back) has run. Real backend
 // process, real signals, real TCP connect. Needs TIDE_TEST_SIDECAR like supervisor_tests.
 use crate::bring_listener_back;
+use crate::sidecar::{NoticeSink, Sidecar};
 use crate::supervisor::{Supervisor, SupervisorConfig, SupervisorEvent};
 use serde_json::Value;
 use std::process::Command;
@@ -27,7 +28,7 @@ fn after_an_automatic_restart_the_sync_port_accepts_connections_once_replay_ran(
     let pidfile = dir.join("pids");
     let d2 = dir.clone();
     let pf = pidfile.clone();
-    let spawn: Arc<dyn Fn() -> Command + Send + Sync> = Arc::new(move || {
+    let spawn: Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync> = Arc::new(move |ns: NoticeSink| {
         let mut c = Command::new("/bin/sh");
         c.arg("-c")
             .arg(format!("echo $$ >> '{}'; exec '{}' '{}'", pf.display(), node, bundle))
@@ -36,7 +37,7 @@ fn after_an_automatic_restart_the_sync_port_accepts_connections_once_replay_ran(
             .env("TIDE_SYNC_PORT", port.to_string())
             .env("PATH", d2.join("empty"))
             .current_dir(&d2);
-        c
+        Sidecar::spawn_with_notices(c, ns)
     });
     let events: Arc<Mutex<Vec<SupervisorEvent>>> = Arc::new(Mutex::new(vec![]));
     let ev = Arc::clone(&events);
@@ -87,13 +88,13 @@ fn quit_during_the_stop_window_spawns_nothing_and_writes_no_crash_record() {
         .expect("node on PATH").to_string_lossy().into_owned();
     let pidfile = dir.join("pids");
     let (d2, pf) = (dir.clone(), pidfile.clone());
-    let spawn: Arc<dyn Fn() -> Command + Send + Sync> = Arc::new(move || {
+    let spawn: Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync> = Arc::new(move |ns: NoticeSink| {
         let mut c = Command::new("/bin/sh");
         c.arg("-c")
             .arg(format!("echo $$ >> '{}'; exec '{}' '{}'", pf.display(), node, bundle))
             .env("TIDE_DB_PATH", d2.join("tide.db")).env("TIDE_DATA_DIR", &d2)
             .env("TIDE_SYNC_PORT", port.to_string()).env("PATH", d2.join("empty")).current_dir(&d2);
-        c
+        Sidecar::spawn_with_notices(c, ns)
     });
     let sup = Supervisor::start(
         SupervisorConfig {

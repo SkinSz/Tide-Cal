@@ -14,7 +14,6 @@ use crate::sidecar::{NoticeSink, Sidecar};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,7 +55,7 @@ const MAX_CRASH_RECORDS: usize = 50;
 const POLL: Duration = Duration::from_millis(100);
 
 pub struct SupervisorConfig {
-    pub spawn: Arc<dyn Fn() -> Command + Send + Sync>,
+    pub spawn: Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync>,
     pub log_dir: PathBuf,
     pub ping_interval: Duration,
     pub freeze_threshold: Duration,
@@ -83,6 +82,10 @@ struct Shared {
     journal: Mutex<Option<PathBuf>>,
     /// A2: the exemption of the journal now pending was used; it is renewed once the journal file is gone.
     fresh_exemption_used: AtomicBool,
+    /// Held by handle_death from the factory call through install, and by shutdown() while it takes the service.
+    /// Lock order: spawn_gate, then `current`. `current` is never held while spawn_gate is taken, and callers
+    /// (`current()`) never touch spawn_gate, so they cannot wait behind a slow factory.
+    spawn_gate: Mutex<()>,
 }
 
 pub struct Supervisor {
@@ -95,7 +98,9 @@ impl Supervisor {
         notices: NoticeSink,
         events: Arc<dyn Fn(SupervisorEvent) + Send + Sync>,
     ) -> Result<Arc<Supervisor>, String> {
-        let first = Sidecar::spawn_with_notices((cfg.spawn)(), Arc::clone(&notices))?;
+        #[cfg(any(target_os = "android", all(unix, test)))]
+        crate::core_backend::begin_attach(&notices);
+        let first = (cfg.spawn)(Arc::clone(&notices))?;
         let shared = Arc::new(Shared {
             cfg,
             notices,
@@ -104,6 +109,7 @@ impl Supervisor {
             shutdown: AtomicBool::new(false),
             journal: Mutex::new(None),
             fresh_exemption_used: AtomicBool::new(false),
+            spawn_gate: Mutex::new(()),
         });
         let monitor = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -192,7 +198,13 @@ impl Supervisor {
     /// App quit: stop supervising, then the clean stdin-EOF shutdown of the service (DC-19 §4.4).
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(any(target_os = "android", all(unix, test)))]
+        crate::core_backend::cancel_attach_wait(&self.shared.notices);
+        // Waits for a spawn that is running (the factory ends at once on Android, see the cancel above), so a
+        // service started meanwhile is installed first and shut down cleanly here, as before.
+        let gate = self.shared.spawn_gate.lock().unwrap();
         let sc = self.shared.current.lock().unwrap().take();
+        drop(gate);
         if let Some(sc) = sc {
             sc.shutdown_clean();
         }
@@ -305,6 +317,12 @@ fn handle_death(
         if dead.exit_description().is_none() {
             dead.stop(sh.cfg.terminate_grace);
         }
+        // Backends report "not alive" only when their own side is gone (a process is reaped, a channel is
+        // closed and read to its end), so no new service starts beside the old one on the desktop. On
+        // Android the single ownership of the :core process is CoreService's job (WP 3), not guaranteed here.
+        while dead.is_alive() && !sh.shutdown.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // A quit during the stop window is not a death "found" by the supervisor (DC-13 A.3): no record.
         if sh.shutdown.load(Ordering::SeqCst) {
             return false;
@@ -336,18 +354,20 @@ fn handle_death(
             restarts.push_back(now);
             log::warn!("background service stopped ({cause}); restarting");
         }
-        // The shutdown flag is re-checked under the `current` lock right before the spawn: a quit
-        // that arrives during the stop window must not start a new service (shutdown() sets the
-        // flag, then takes this same lock, so it either is seen here or waits for the install below).
-        let spawned = {
-            let mut cur = sh.current.lock().unwrap();
-            if sh.shutdown.load(Ordering::SeqCst) {
-                return false;
-            }
-            Sidecar::spawn_with_notices((sh.cfg.spawn)(), Arc::clone(&sh.notices)).map(|fresh| {
-                *cur = Some(Arc::new(fresh));
-            })
-        };
+        // The factory runs under `spawn_gate` but WITHOUT the `current` lock: on Android it waits for the new
+        // core's descriptor with no time limit, and `current` stays None meanwhile, so callers get
+        // NOT_RESPONDING at once. Only this function installs a service (Supervisor::start does it once, before
+        // the monitor thread exists), so two services can never be installed. shutdown() sets the flag, cancels
+        // the factory's wait, then takes spawn_gate: it either sees the flag here (nothing is started) or waits
+        // until the install below and then shuts the new service down itself.
+        let gate = sh.spawn_gate.lock().unwrap();
+        if sh.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let spawned = (sh.cfg.spawn)(Arc::clone(&sh.notices)).map(|new| {
+            *sh.current.lock().unwrap() = Some(Arc::new(new));
+        });
+        drop(gate);
         match spawned {
             Ok(_) => {
                 (sh.events)(SupervisorEvent::Restarted { count: restarts.len() as u32 });
