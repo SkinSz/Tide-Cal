@@ -35,6 +35,7 @@ mod logfile;
 mod one_instance;
 #[cfg(target_os = "linux")]
 mod tray_host;
+#[cfg_attr(mobile, allow(dead_code))] // close/minimize rules are desktop-only
 mod window_policy;
 mod sidecar;
 mod supervisor;
@@ -106,11 +107,13 @@ mod tide_discovery;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    WindowEvent,
 };
+use tauri::{AppHandle, Emitter, Manager, State};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -250,13 +253,31 @@ fn paired_devices_from_db(db_path: &std::path::Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The one place that turns a Tauri base folder into Tide's per-profile folder (data, logs, config).
+/// Desktop: sibling of the base folder named by the profile id. Android: the app's own
+/// getNoBackupFilesDir() (= <dataDir>/no_backup), no parent/profile step (TD-149 WP 1).
+fn profile_dir(app: &AppHandle, base: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        app.path()
+            .app_data_dir()
+            .unwrap_or(base)
+            .join("no_backup")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        base.parent().map(|p| p.join(profile_id())).unwrap_or(base)
+    }
+}
+
 /// Path of the domain database (same derivation as setup).
 fn app_db_path(app: &AppHandle) -> std::path::PathBuf {
     let dir = app
         .path()
         .app_data_dir()
         .ok()
-        .and_then(|d| d.parent().map(|p| p.join(profile_id())))
+        .map(|d| profile_dir(app, d))
         .unwrap_or_default();
     dir.join("tide-domain.db")
 }
@@ -311,6 +332,7 @@ fn plain_sync_error(raw: &str, device_name: &str) -> String {
 }
 
 /// Tray "Sync now" menu item handle, so the shell can grey it during flight.
+#[cfg(desktop)]
 struct TraySyncItem(Mutex<Option<MenuItem<tauri::Wry>>>);
 
 /// DC-19 A.1.1: "a tray can show Tide now". Windows: always. Linux: kept live by tray_host.
@@ -328,6 +350,7 @@ fn show_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         // Un-minimize first: GTK keeps "minimized" across a hide, and a window shown still
         // minimized is sent straight back to the tray by the minimize rule (A.3).
+        #[cfg(desktop)]
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -456,6 +479,7 @@ fn desktop_entry_id() -> &'static str {
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn profile_id() -> &'static str {
     if cfg!(debug_assertions) {
         "com.tide.app.dev"
@@ -476,11 +500,7 @@ const LOG_KEEP_ARCHIVES: usize = 4;
 ///   Windows: %LOCALAPPDATA%\<profile_id>\logs
 fn log_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     let base = app.path().app_local_data_dir().ok()?;
-    let base = base
-        .parent()
-        .map(|p| p.join(profile_id()))
-        .unwrap_or(base);
-    Some(base.join("logs"))
+    Some(profile_dir(app, base).join("logs"))
 }
 
 fn config_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -492,10 +512,10 @@ fn config_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
         .path()
         .app_config_dir()
         .map_err(|e| format!("config dir: {e}"))?;
-    Ok(base
-        .parent()
-        .map(|p| p.join(profile_id()))
-        .unwrap_or(base))
+    let dir = profile_dir(app, base);
+    #[cfg(target_os = "android")]
+    let dir = dir.join("config");
+    Ok(dir)
 }
 
 fn config_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -535,6 +555,7 @@ fn load_settings(app: &tauri::AppHandle) -> TideSettings {
 /// overrides — those are scheduler numbers, not the startup locale), NO
 /// clamping side effects beyond the locale whitelist. Used by run() to apply
 /// the saved locale before GTK/webview init.
+#[cfg(desktop)]
 fn load_settings_pub() -> TideSettings {
     // The config dir depends on the app identity + runtime profile; before
     // Tauri init we read the XDG path directly. CRITICAL (owner bug
@@ -910,7 +931,12 @@ async fn list_events(
     to_ms: Option<i64>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let args = json!({ "from_ms": from_ms, "to_ms": to_ms });
-    let handle = sidecar_handle(&sc)?;
+    let handle = sidecar_handle(&sc);
+    // Mobile stub until WP 2 supplies the core backend: an empty calendar, not an error.
+    #[cfg(mobile)]
+    let Ok(handle) = handle else { return Ok(Vec::new()) };
+    #[cfg(desktop)]
+    let handle = handle?;
     tauri::async_runtime::spawn_blocking(move || {
         proxy(&handle, "list_events", args)
             .map(|v| v.as_array().cloned().unwrap_or_default())
@@ -1268,6 +1294,7 @@ fn sync_endpoint() -> (String, u16) {
 }
 
 fn set_sync_enabled(app: &AppHandle, enabled: bool) {
+    #[cfg(desktop)]
     if let Some(item) = app
         .try_state::<TraySyncItem>()
         .and_then(|s| s.0.lock().ok().and_then(|mut g| g.take_if(|_| true)))
@@ -1770,6 +1797,7 @@ fn resolve_sidecar_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 /// DC-19 §4: tray icon + context menu [Open Tide, Sync now, Options…, Quit].
 /// Returns Err when the desktop has no StatusNotifier/AppIndicator support —
 /// the caller degrades to a windowed app (§2.3).
+#[cfg(desktop)]
 fn build_tray(app: &tauri::AppHandle) -> Result<(), String> {
     let open_item = MenuItem::with_id(app, "open-tide", "Open Tide", true, None::<&str>)
         .map_err(|e| format!("menu item: {e}"))?;
@@ -1823,6 +1851,7 @@ fn build_tray(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 /// TD-010 (DC-19 §3.3): a red dot on the tray icon while a conflict or sync error is open.
+#[cfg(desktop)]
 fn set_tray_attention(app: &tauri::AppHandle, open: bool) {
     let (Some(tray), Some(icon)) = (app.tray_by_id("tide-tray"), app.default_window_icon()) else {
         return; // no tray on this desktop
@@ -1836,6 +1865,7 @@ fn set_tray_attention(app: &tauri::AppHandle, open: bool) {
 }
 
 /// A filled red circle in the lower right corner, about half the icon wide (readable at 16 px).
+#[cfg(desktop)]
 fn draw_attention_dot(rgba: &mut [u8], width: u32, height: u32) {
     let r = i64::from(width.min(height)) / 4;
     let (cx, cy) = (i64::from(width) - 1 - r, i64::from(height) - 1 - r);
@@ -1850,6 +1880,7 @@ fn draw_attention_dot(rgba: &mut [u8], width: u32, height: u32) {
 /// DC-20 §2: open (or focus) the dedicated options window. Created on demand
 /// (D7: no always-resident webview); at most one instance (§2.3); closing it
 /// never touches the app or sidecar.
+#[cfg(desktop)]
 fn open_options_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("options") {
         let _ = win.show();
@@ -1876,7 +1907,11 @@ fn open_options_window(app: &tauri::AppHandle) {
 /// thread and deadlocks on Windows (Tauri docs, WebviewWindowBuilder).
 #[tauri::command]
 async fn open_options(app: tauri::AppHandle) {
+    // Mobile has one window; Options becomes an in-app screen (WP 6).
+    #[cfg(desktop)]
     open_options_window(&app);
+    #[cfg(mobile)]
+    let _ = app;
 }
 
 /// DC-19 A.5: what Options shows for "Start Tide with the computer".
@@ -1929,6 +1964,7 @@ pub fn run() {
     // leaves the environment untouched. NEXT-START setting (DC-20 §7.2):
     // WebKitGTK reads the locale once at webview creation — live-apply is
     // not possible, the choice takes effect on the next launch.
+    #[cfg(desktop)]
     {
         let settings = load_settings_pub();
         match settings.general_locale.as_str() {
@@ -1980,6 +2016,7 @@ pub fn run() {
             // sets the GTK window icon, so the taskbar falls back to the
             // WebKitGTK default ("W"). The bundle icons are embedded at
             // build time; apply the default one to the main window here.
+            #[cfg(desktop)]
             if let (Some(icon), Some(win)) = (
                 app.default_window_icon().cloned(),
                 app.get_webview_window("main"),
@@ -2038,10 +2075,7 @@ pub fn run() {
             // profile_id() — a debug build operates entirely inside
             // com.tide.app.dev and NEVER touches production persistent state.
             let data_dir = app.path().app_data_dir()?;
-            let data_dir = data_dir
-                .parent()
-                .map(|p| p.join(profile_id()))
-                .unwrap_or(data_dir);
+            let data_dir = profile_dir(app.handle(), data_dir);
             std::fs::create_dir_all(&data_dir)?;
 
             // DC-19 A.4: one instance per data folder, decided BEFORE the database is opened or the
@@ -2126,6 +2160,7 @@ pub fn run() {
             // DC-19 §2.3: tray-less desktop (no StatusNotifier support) —
             // degrade to a normal windowed app, never make the app
             // unreachable. The in-app toolbar carries the same actions.
+            #[cfg(desktop)]
             if let Err(e) = build_tray(app.handle()) {
                 log::warn!(
                     "tray unavailable ({e}); continuing as a normal windowed app (DC-19 §2.3)"
@@ -2198,8 +2233,13 @@ pub fn run() {
                             // TD-010: posted, never waited for (a tray call from this reader thread would block it).
                             Some("attention") => {
                                 let open = msg["open"].as_bool().unwrap_or(false);
-                                let tray_app = notice_app.clone();
-                                let _ = notice_app.run_on_main_thread(move || set_tray_attention(&tray_app, open));
+                                #[cfg(desktop)]
+                                {
+                                    let tray_app = notice_app.clone();
+                                    let _ = notice_app.run_on_main_thread(move || set_tray_attention(&tray_app, open));
+                                }
+                                #[cfg(mobile)]
+                                let _ = open; // in-app badge and notification: later work packages
                             }
                             other => log::debug!("sidecar notice ignored: {other:?}"),
                         }
@@ -2446,6 +2486,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Mobile: Android owns the window lifetime; no close-hides, no minimize rule.
+            #[cfg(mobile)]
+            let _ = (window, event);
+            #[cfg(desktop)]
+            {
             // DC-19 A.2: closing the main window hides it to the tray, or minimizes it when no
             // tray can show it again; Tide keeps running either way. Quit is a menu action (§4.4).
             // A.3: with the setting on, a minimized window goes to the tray (Windows and X11).
@@ -2484,6 +2529,7 @@ pub fn run() {
                     }
                 }
                 _ => {}
+            }
             }
         })
         .invoke_handler(tauri::generate_handler![

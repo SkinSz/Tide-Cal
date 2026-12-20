@@ -20,7 +20,7 @@ npm run sidecar:build && cp dist/sidecar.mjs src-tauri/resources/sidecar.mjs
 npm run ui:build              # webview loads the BUILT bundle; rebuild before judging UI changes
 cd src-tauri && cargo check && cargo check --target x86_64-pc-windows-gnu
 npm run ui:dev                # dev UI on :5173 (never bare `npx vite`)
-npx tauri dev                 # no `npm run tauri` script exists
+npx tauri dev                 # `npm run tauri` also exists: the generated Android Gradle project needs it
 ```
 - Before tests: no stray `target/debug/app` / `sidecar.mjs` may hold port
   47471, or `ensure_listener_port.test.ts` fails. Kill by PID, never

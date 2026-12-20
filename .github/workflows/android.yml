@@ -1,0 +1,54 @@
+name: android
+
+# TD-149 WP 1: build-only check that the Android shell compiles and packages.
+# Debug APKs for the emulator (x86_64) and the phone (aarch64). No signing, no publishing.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Android SDK and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          NDK_BIN=$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android31-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CC_x86_64_linux_android=$NDK_BIN/x86_64-linux-android31-clang" >> "$GITHUB_ENV"
+          echo "AR_x86_64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+
+      - run: npm ci
+
+      # Gitignored placeholder; the Android config removes the resource, this keeps the desktop build script happy.
+      - run: mkdir -p src-tauri/resources/runtime-node && touch src-tauri/resources/runtime-node/node.exe
+
+      - run: npx tauri android build --debug --target x86_64 --target aarch64 --apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tide-android-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk

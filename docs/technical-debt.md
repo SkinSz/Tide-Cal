@@ -183,6 +183,8 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-147 | After a mistaken unpair the device must start fresh before it can be paired again | OPEN | TD-089, TD-145 |
 | TD-148 | Automatic sync: small known limits (queued second session, inbound sessions outside the per-peer lock, debounce minimum) | OPEN | - |
 | TD-149 | Android port: building plan and first spike | OPEN | - |
+| TD-150 | Android: generated file-sharing paths cover all shared storage | OPEN | TD-149 |
+| TD-151 | Real-transport tests failed once and passed on rerun (2026-12-20) | OPEN | - |
 
 Count per status:
 
@@ -190,14 +192,14 @@ Count per status:
 |---|---|
 | FIXED | 79 |
 | FIXED (reduced form) | 3 |
-| OPEN | 37 |
+| OPEN | 40 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **147** |
+| **Total** | **150** |
 
 ---
 
@@ -1389,4 +1391,16 @@ Count per status:
 - **ID:** TD-149
 - **Title:** Tide has no Android build. The building plan is in [TD-149_android_port.md](TD-149_android_port.md): the recommended way to run the TypeScript core on a phone (Node as a library built from official source, in its own private Android process; an embedded QuickJS core would be a separate, separately approved project), the changes per area, fifteen work packages (0 to 14) starting with a device spike that decides the core question, QR and typed-code pairing, the platform rules for background work, reminders, local network and keys, and a release guide for a signed APK on the GitHub releases page (no store; the 2027 developer-verification risk is accepted and to be revisited). Minimum Android version 12. Nothing is built; the research found no blocker, but the core on a real phone is not yet proven.
 - **Priority:** 5/10 — MEDIUM (a planned platform; no existing user is affected)
-- **Status:** OPEN. Plan written 2026-12-17, revised 2026-12-18 after independent builder-side reviews and again after the owner's decisions (section 8.2 of the plan). Next step: work package 0 (spike on a real phone).
+- **Status:** OPEN. Plan written 2026-12-17, revised 2026-12-18 after independent builder-side reviews and again after the owner's decisions (section 8.2 of the plan). Work package 0 (spike on a real phone) passed P1 to P10 on 2026-12-19/20 (plan section 8.4). Work package 1 (build skeleton: the shell builds and starts on Android with a stub backend) built 2026-12-20. Next step: work package 2.
+
+## TD-150 — Android: generated file-sharing paths cover all shared storage
+- **ID:** TD-150
+- **Title:** `src-tauri/gen/android/app/src/main/res/xml/file_paths.xml` is the Tauri template default `<external-path path=".">`, which names all of shared storage for the app's file provider. The provider is not exported, so nothing is reachable until the app hands out a link. Narrow it to the export folder when import and export are built for Android (TD-149 WP 6/9).
+- **Priority:** 2/10 — LOW (nothing is exposed today)
+- **Status:** OPEN. Found by the WP 1 blind review, 2026-12-20.
+
+## TD-151 — Real-transport tests failed once and passed on rerun (2026-12-20)
+- **ID:** TD-151
+- **Title:** Three failures seen once each on 2026-12-20, every one green on rerun, causes not traced (HYPOTHESIS: timing under load; the runs were limited to 4 cores in a loopback-only network namespace). (a) `npm run harness:three-device`, scenario `offline_peer`: "C sync_now: No address is known for Device 54fa6abd yet" after 379 s (normal run 3.7 s); two single-scenario reruns and one full rerun passed (logs: android-build/logs/wp1/lead/harness*.log). (b) `tests/mergefix_f3_real.test.ts` scenario 6: "B: listener never accepted (reported port 0)", seen once before in internal/logs/batch-e/autosync/diag/with3.log. (c) `tests/stepb_sync_real_d.test.ts` B24. (b) and (c) passed 2 of 2 on rerun (android-build/logs/p8/). None was in code changed that day.
+- **Priority:** 3/10 — LOW (tests only so far; (a) touches peer address discovery, so trace it before calling it harmless)
+- **Status:** OPEN. Next step: runtime trace of (a) with the harness under the same 4-core limit.

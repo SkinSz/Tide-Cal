@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/runtime-node/node.exe": null
+    },
+    "android": {
+      "minSdkVersion": 31
+    }
+  }
+}
