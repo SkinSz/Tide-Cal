@@ -68,7 +68,10 @@ process.dlopen(m, env.TIDE_SQLITE_LIB);
 globalThis.__tideSqliteBinding = m.exports;
 
 // Debug builds only (CoreService sets this env only when BuildConfig.DEBUG): end at once with this code, for tests.
-if (env.TIDE_DEBUG_EXIT) process.exit(Number(env.TIDE_DEBUG_EXIT));
+if (env.TIDE_DEBUG_EXIT) {
+  process.stderr.write("debug-exit stderr line 1\ndebug-exit stderr last line\n"); // lets a test check that stderr survives the exit
+  process.exit(Number(env.TIDE_DEBUG_EXIT));
+}
 
 // (vi) the real bundle.
 await import(new URL("file://" + env.TIDE_SIDECAR_PATH).href);

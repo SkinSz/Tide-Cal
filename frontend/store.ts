@@ -241,8 +241,9 @@ export function listSeries(): Promise<SeriesRow[]> {
   return run().catch((e) => {
     // Plain-browser fallback store: return the LS series data (DC-12) when
     // there is no bridge at all; with a bridge, a failed lookup is simply
-    // "no indicators" (never poison event CRUD — see comment above).
-    if (!bridge) {
+    // "no indicators" (never poison event CRUD — see comment above). In the app a failed lookup is also
+    // "no indicators": never show series from a local copy there.
+    if (!bridge && !("__TAURI_INTERNALS__" in globalThis)) {
       return lsJson<LsSeries>(LS_SERIES_KEY).map((s) => ({
         seriesId: s.seriesId,
         baseEventId: s.baseEventId,

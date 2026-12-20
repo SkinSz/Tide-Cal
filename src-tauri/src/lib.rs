@@ -256,6 +256,12 @@ fn paired_devices_from_db(db_path: &std::path::Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// TD-153 (c): the core's data folder (from the plugin) must be the folder of the shell's database.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn core_dir_matches(core_dir: &Result<String, String>, shell_db: &std::path::Path) -> bool {
+    matches!(core_dir, Ok(d) if std::path::Path::new(d) == shell_db.parent().unwrap_or(std::path::Path::new("")))
+}
+
 /// The one place that turns a Tauri base folder into Tide's per-profile folder (data, logs, config).
 /// Desktop: sibling of the base folder named by the profile id. Android: the app's own
 /// getNoBackupFilesDir() (= <dataDir>/no_backup), no parent/profile step (TD-149 WP 1).
@@ -2509,14 +2515,14 @@ pub fn run() {
                                 Ok(false) => return log::error!("core service could not be bound"),
                                 Err(e) => return log::error!("startCore failed: {e}"),
                             }
-                            match android_host::data_dir(&h) {
-                                Ok(d) if std::path::Path::new(&d) == app_db_path(&h).parent().unwrap_or(std::path::Path::new("")) => {}
-                                other => {
-                                    // Two folders would give two databases: refuse to run rather than split the data.
-                                    log::error!("core data folder {other:?} differs from the shell's; core not used");
-                                    let _ = android_host::stop_core(&h);
-                                    return;
-                                }
+                            let core_dir = android_host::data_dir(&h);
+                            if !core_dir_matches(&core_dir, &app_db_path(&h)) {
+                                // Two folders would give two databases: refuse to run rather than split the data.
+                                log::error!("core data folder {core_dir:?} differs from the shell's; core not used");
+                                let _ = android_host::stop_core(&h);
+                                // TD-153 (c): the window says so, through the banner of a service that cannot run.
+                                let _ = h.emit("tide://service-exhausted", json!({}));
+                                return;
                             }
                             match supervisor::Supervisor::start(cfg, notices, events) {
                                 Ok(sc) => on_ready(&h, sc),
@@ -2645,6 +2651,14 @@ pub fn run() {
 #[cfg(test)]
 mod profile_isolation_tests {
     use super::*;
+
+    #[test]
+    fn core_data_folder_must_be_the_folder_of_the_shell_database() {
+        let db = std::path::Path::new("/data/no_backup/tide-domain.db");
+        assert!(core_dir_matches(&Ok("/data/no_backup".into()), db));
+        assert!(!core_dir_matches(&Ok("/data/files".into()), db));
+        assert!(!core_dir_matches(&Err("plugin missing".into()), db));
+    }
 
     #[test]
     fn attention_dot_covers_the_lower_right_corner_only() {

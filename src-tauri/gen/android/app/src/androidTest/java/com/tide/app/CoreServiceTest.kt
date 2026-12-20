@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.net.Uri
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
@@ -58,7 +59,10 @@ class CoreServiceTest {
         client = CoreClient(ctx) { channels.add(it) }
     }
 
+    private var extraConn: ServiceConnection? = null
+
     @After fun tearDown() {
+        extraConn?.let { try { ctx.unbindService(it) } catch (_: Exception) {} }
         client?.stop()
         channels.forEach { try { it.close() } catch (_: Exception) {} }
         awaitNoCore()
@@ -66,12 +70,16 @@ class CoreServiceTest {
     }
 
     /** One NDJSON conversation over a channel descriptor. */
-    private inner class Conv(pfd: ParcelFileDescriptor) {
+    private inner class Conv(private val pfd: ParcelFileDescriptor) {
+        /** The shell goes away: shutdown wakes the blocked reader, close ends the descriptor. */
+        fun hangUp() { try { android.system.Os.shutdown(pfd.fileDescriptor, android.system.OsConstants.SHUT_RDWR) } catch (_: Exception) {}; try { pfd.close() } catch (_: Exception) {} }
         private val out = ParcelFileDescriptor.AutoCloseOutputStream(pfd)
         private val lines = LinkedBlockingQueue<String>()
+        /** Every id this channel ever received, recorded before any test call can discard a line. */
+        val allIds = java.util.concurrent.CopyOnWriteArrayList<Long>()
         init {
             val r = ParcelFileDescriptor.AutoCloseInputStream(pfd).bufferedReader(Charsets.UTF_8)
-            Thread { try { r.forEachLine { lines.add(it) } } catch (_: Exception) {} }.apply { isDaemon = true }.start()
+            Thread { try { r.forEachLine { allIds.add(try { JSONObject(it).optLong("id", -1) } catch (_: Exception) { -1L }); lines.add(it) } } catch (_: Exception) {} }.apply { isDaemon = true }.start()
         }
         fun send(op: String, args: String = "{}"): Long {
             val id = nextId++
@@ -87,6 +95,11 @@ class CoreServiceTest {
             }
         }
         fun answer(id: Long, seconds: Long = 60): JSONObject = next(seconds, "answer to $id") { it.optLong("id", -1) == id }
+        /** Ids of every line that arrives within `ms` of silence. */
+        fun drainIds(ms: Long): List<Long> {
+            val out = ArrayList<Long>()
+            while (true) { val l = lines.poll(ms, TimeUnit.MILLISECONDS) ?: return out; out.add(JSONObject(l).optLong("id", -1)) }
+        }
         fun notice(name: String, seconds: Long = 60): JSONObject = next(seconds, "notice $name") { it.optString("notice") == name }
         fun call(op: String, args: String = "{}"): JSONObject = answer(send(op, args)).also { assertTrue(it.toString().take(300), it.getBoolean("ok")) }
     }
@@ -170,29 +183,140 @@ class CoreServiceTest {
         }
     }
 
-    @Test fun headlessSyncFailsLoudlyUntilWp3b() {
+    // --- headlessSync and the lifetime rules (WP 3b) ---------------------------------------------------
+
+    /** A second binding like the worker's: returns the proxy once connected. */
+    private fun bindLikeAJob(): Pair<ICore, ServiceConnection> {
+        val got = LinkedBlockingQueue<ICore>()
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(n: ComponentName, b: IBinder) { got.add(ICore.Stub.asInterface(b)) }
+            override fun onServiceDisconnected(n: ComponentName) {}
+        }
+        assertTrue(ctx.bindService(Intent(ctx, CoreService::class.java), conn, Context.BIND_AUTO_CREATE))
+        extraConn = conn
+        return Pair(got.poll(30, TimeUnit.SECONDS) ?: throw AssertionError("job binding not connected"), conn)
+    }
+
+    private fun log() = shell("logcat -d -s TideCore:I TideHeadless:I")
+
+    @Test fun headlessSyncReturnsWithinBudgetAndTheCoreStaysAliveUnderAnOpenChannel() {
+        assertTrue(client!!.start())
+        val c = nextChannel(); c.call("ping")
+        val pid = client!!.service!!.corePid()
+        val t0 = System.currentTimeMillis()
+        client!!.service!!.headlessSync(2) // no paired device: ping, list, done
+        val took = System.currentTimeMillis() - t0
+        assertTrue("took $took ms for a 2 s budget", took < 4000)
+        assertTrue("the job ran: ${log()}", log().contains("headless sync: peers=0"))
+        assertEquals("same core", pid, client!!.service!!.corePid())
+        c.call("ping") // the open channel still works and got none of the job's lines
+        assertEquals(1, starts())
+    }
+
+    @Test fun aJobThatFinishesOnlyUnbindsAndDoesNotEndTheCoreUnderTheUi() {
+        assertTrue(client!!.start())
+        val c = nextChannel(); c.call("ping")
+        val pid = client!!.service!!.corePid()
+        val (job, conn) = bindLikeAJob()
+        job.headlessSync(2)
+        ctx.unbindService(conn)
+        Thread.sleep(CoreService.STOP_GRACE_MS + 2500) // longer than the service's kill grace
+        assertEquals("core pid unchanged", pid, client!!.service!!.corePid())
+        c.call("ping")
+        assertFalse(log(), log().contains("stopping the core"))
+        assertEquals(1, starts())
+    }
+
+    @Test fun shellEofDuringAJobDoesNotEndTheCoreUntilTheJobIsDone() {
+        File(ctx.noBackupFilesDir, "debug_job_hold").writeText("9000") // debug builds only: the job lingers 9 s
+        assertTrue(client!!.start())
+        val c = nextChannel(); c.call("ping")
+        val pid = client!!.service!!.corePid()
+        val (job, conn) = bindLikeAJob()
+        val done = java.util.concurrent.atomic.AtomicLong(0)
+        Thread { job.headlessSync(10); done.set(System.currentTimeMillis()) }.start()
+        Thread.sleep(800)
+        c.hangUp() // the shell goes away while the job holds the core
+        Thread.sleep(STOP_WAIT)
+        assertEquals("job still running", 0L, done.get())
+        assertTrue(log(), log().contains("shell EOF while a job runs"))
+        assertFalse("core must not be stopped under the job: ${log()}", log().contains("stopping the core"))
+        assertEquals("core alive", pid, job.corePid())
+        val end = System.currentTimeMillis() + 15_000
+        while (!log().contains("shell EOF, last job done") && System.currentTimeMillis() < end) Thread.sleep(200)
+        assertTrue("the deferred stop did not run: ${log()}", log().contains("stopping the core (shell EOF, last job done)"))
+        assertTrue("job finished before the stop", done.get() > 0)
+        try { ctx.unbindService(conn) } catch (_: Exception) {}
+    }
+
+    private val STOP_WAIT = CoreService.STOP_GRACE_MS + 1500 // past the 3 s grace: a stop that started would have killed the core
+
+    @Test fun theCoreEndsOnlyWhenNoChannelAndNoJobRemain() {
+        // The UI binding leaves while a job is bound: the core lives; when the job unbinds too, onDestroy ends it.
         assertTrue(client!!.start())
         nextChannel().call("ping")
-        try { client!!.service!!.headlessSync(1); fail("must not succeed silently") } catch (_: UnsupportedOperationException) {}
+        val (_, conn) = bindLikeAJob()
+        client!!.stop()
+        Thread.sleep(STOP_WAIT)
+        assertEquals("a job binding keeps the core", 1, corePids().size)
+        ctx.unbindService(conn)
+        awaitNoCore()
+        assertTrue(log(), log().contains("service onDestroy: last client gone"))
+    }
+
+    @Test fun theWorkerBindsRunsHeadlessSyncAndUnbinds() {
+        val worker = androidx.work.testing.TestWorkerBuilder<PeriodicSyncWorker>(ctx, java.util.concurrent.Executors.newSingleThreadExecutor()).build()
+        assertEquals(androidx.work.ListenableWorker.Result.success(), worker.doWork())
+        assertTrue(log(), log().contains("headless sync: peers=0"))
+        awaitNoCore() // nobody is left bound: the service and the core end
+    }
+
+    // --- TD-153 ----------------------------------------------------------------------------------
+
+    @Test fun a_exitNoticeThatWaitedForTheChannelReachesTheShellBeforeTheProcessEnds() {
+        File(ctx.noBackupFilesDir, "debug_exit").writeText("77")
+        val (job, conn) = bindLikeAJob() // starts the core; nobody opens a channel yet
+        val end = System.currentTimeMillis() + 30_000
+        while (!log().contains("core_exit forwarded") && System.currentTimeMillis() < end) Thread.sleep(50)
+        assertTrue(log(), log().contains("core_exit forwarded"))
+        val c = Conv(job.openChannel())
+        Thread.sleep(600) // the shell is still reading; the process must not be ended under it
+        assertEquals("the :core process ended before the shell took the notice", 1, corePids().size)
+        assertEquals(77, c.notice("core_exit", 5).getInt("code"))
+        c.hangUp()
+        awaitNoCore(10)
+        try { ctx.unbindService(conn) } catch (_: Exception) {}
+    }
+
+    @Test fun b_theLastStderrLinesOfTheCoreAreInTheLogWhenTheProcessEnds() {
+        File(ctx.noBackupFilesDir, "debug_exit").writeText("5") // debug loader: two stderr lines, then core_exit
+        assertTrue(client!!.start())
+        assertEquals(5, nextChannel().notice("core_exit").getInt("code"))
+        nextChannel() // the restarted core; the first one is gone
+        val f = File(ctx.noBackupFilesDir, "logs/core-stderr.log")
+        assertTrue("no stderr log", f.exists())
+        assertTrue(f.readText(), f.readText().contains("debug-exit stderr last line"))
     }
 
     // --- TidePlugin commands -------------------------------------------------------------------
 
     // An Activity needs a Looper thread to be constructed.
+    private val started = LinkedBlockingQueue<Intent>()
     private fun fakeActivity(): Activity {
         var a: Activity? = null
         inst.runOnMainSync {
             a = object : Activity() {
                 override fun getApplicationContext(): Context = ctx
                 override fun getNoBackupFilesDir(): File = ctx.noBackupFilesDir
+                override fun startActivity(i: Intent) { started.add(i) } // an unattached Activity cannot start one
             }
         }
         return a!!
     }
 
-    private fun run(plugin: TidePlugin, command: String): String {
+    private fun run(plugin: TidePlugin, command: String, args: String = "{}"): String {
         val got = LinkedBlockingQueue<String>()
-        val inv = Invoke(1, command, 11, 12, { cb, data -> got.add("$cb:$data") }, "{}", com.fasterxml.jackson.databind.ObjectMapper())
+        val inv = Invoke(1, command, 11, 12, { cb, data -> got.add("$cb:$data") }, args, com.fasterxml.jackson.databind.ObjectMapper())
         plugin.javaClass.getMethod(command, Invoke::class.java).invoke(plugin, inv)
         return got.poll(10, TimeUnit.SECONDS) ?: throw AssertionError("$command did not answer")
     }
@@ -245,5 +369,317 @@ class CoreServiceTest {
         assertTrue("the replaced descriptor was not closed by Rust", done.await(10, TimeUnit.SECONDS))
         assertEquals("EOF on the peer of the closed descriptor", -1, n)
         b[1].close()
+    }
+
+    // --- the other plugin commands (WP 3b) ---------------------------------------------------------
+
+    private val pkg get() = ctx.packageName
+    private fun grantNotifications() = inst.uiAutomation.grantRuntimePermission(pkg, "android.permission.POST_NOTIFICATIONS")
+    private fun nm() = ctx.getSystemService(android.app.NotificationManager::class.java)
+    private fun active(id: Int) = nm().activeNotifications.firstOrNull { it.id == id }
+    private fun awaitActive(id: Int, seconds: Long): android.service.notification.StatusBarNotification? {
+        val end = System.currentTimeMillis() + seconds * 1000
+        while (System.currentTimeMillis() < end) { active(id)?.let { return it }; Thread.sleep(200) }
+        return null
+    }
+    private fun clearAlarmState() {
+        nm().cancelAll()
+        ReminderAlarm.cancel(ctx)
+        ReminderAlarm.firesFile(ctx).delete()
+        File(ctx.noBackupFilesDir, ReminderAlarm.DELIVERED_DIR).deleteRecursively()
+    }
+    private fun writeFires(vararg fires: Triple<Long, String, String>) {
+        val a = org.json.JSONArray()
+        fires.forEach { (at, key, sum) -> a.put(JSONObject().put("at_ms", at).put("schedule_key", key).put("event_id", "e-$key")
+            .put("ends_at_ms", at + 3_600_000).put("summary", sum).put("body", "body $sum").put("missed", false)) }
+        ReminderAlarm.firesFile(ctx).writeText(JSONObject().put("fires", a).toString())
+    }
+    private fun idOf(key: String) = ReminderAlarm.hash(key).take(7).toInt(16)
+
+    @Test fun wifiStateReportsOnlyTheWifiTransportAndItsIpv4() {
+        val p = TidePlugin(fakeActivity())
+        fun state(): JSONObject = JSONObject(run(p, "wifiState").substring(3))
+        fun await(wifi: Boolean): JSONObject {
+            val end = System.currentTimeMillis() + 40_000
+            while (System.currentTimeMillis() < end) { val j = state(); if (j.getBoolean("connected") == wifi) return j; Thread.sleep(500) }
+            throw AssertionError("wifi=$wifi not reached: ${state()}")
+        }
+        shell("svc wifi disable"); val off = await(false)
+        assertTrue("no ipv4 without wifi: $off", off.isNull("ipv4")) // the emulator's mobile network stays up and must not count
+        shell("svc wifi enable"); Thread.sleep(3000); shell("cmd wifi connect-network AndroidWifi open")
+        val on = await(true)
+        assertTrue("$on", Regex("""\d+\.\d+\.\d+\.\d+""").matches(on.getString("ipv4")))
+    }
+
+    @Test fun multicastLockIsHeldWhileOnAndReleasedWhenOff() {
+        val p = TidePlugin(fakeActivity())
+        run(p, "multicastLock", """{"on":true}""")
+        val on = shell("dumpsys wifi")
+        run(p, "multicastLock", """{"on":false}""")
+        val off = shell("dumpsys wifi")
+        assertTrue("lock tagged tide visible while on", on.contains("tide") && Regex("(?i)multicast").containsMatchIn(on))
+        assertTrue("held() differs on/off", on != off)
+    }
+
+    @Test fun postNotificationPostsOnBothChannelsAndRefusesAnUnknownOne() {
+        grantNotifications(); nm().cancelAll()
+        val p = TidePlugin(fakeActivity())
+        assertEquals("11:{\"posted\":true}", run(p, "postNotification", """{"channel":"reminders","title":"T1","body":"B1","id":4101}"""))
+        assertEquals("11:{\"posted\":true}", run(p, "postNotification", """{"channel":"attention","title":"T2","body":"B2","id":4102}"""))
+        assertEquals("11:{\"posted\":false}", run(p, "postNotification", """{"channel":"nope","title":"T3","body":"B3","id":4103}"""))
+        assertEquals("reminders", active(4101)!!.notification.channelId)
+        assertEquals("attention", active(4102)!!.notification.channelId)
+        assertEquals("T1", active(4101)!!.notification.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertNull(active(4103))
+        nm().cancelAll()
+    }
+
+    @Test fun bothNotificationChannelsExistWithTheirImportance() {
+        Notifications.ensureChannels(ctx)
+        assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, nm().getNotificationChannel("reminders").importance)
+        assertEquals(android.app.NotificationManager.IMPORTANCE_DEFAULT, nm().getNotificationChannel("attention").importance)
+    }
+
+    @Test fun anExactAlarmFiresWithNoCoreAndPostsOnTheRemindersChannel() {
+        grantNotifications(); clearAlarmState()
+        val at = System.currentTimeMillis() + 3000
+        writeFires(Triple(at, "k-fire", "Dentist"))
+        assertEquals(0, corePids().size) // no core exists
+        assertEquals("11:null", run(TidePlugin(fakeActivity()), "armReminderAlarm", """{"atEpochMs":$at,"token":"t1"}"""))
+        assertNull("not before its time", active(idOf("k-fire")))
+        val n = awaitActive(idOf("k-fire"), 20) ?: throw AssertionError("alarm did not post")
+        assertEquals("reminders", n.notification.channelId)
+        assertEquals("Dentist", n.notification.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertTrue("a delivered marker was written for the core", File(ctx.noBackupFilesDir, "delivered/" + ReminderAlarm.hash("k-fire") + ".json").exists())
+        assertEquals("no core was started by the receiver", 0, corePids().size)
+        clearAlarmState()
+    }
+
+    @Test fun anAlarmWithNoFireListFilePostsNothing() {
+        grantNotifications(); clearAlarmState()
+        val at = System.currentTimeMillis() + 2000
+        run(TidePlugin(fakeActivity()), "armReminderAlarm", """{"atEpochMs":$at,"token":"t2"}""")
+        Thread.sleep(6000)
+        assertEquals(0, nm().activeNotifications.size)
+        assertTrue(shell("logcat -d -s TideReminders:I"), shell("logcat -d -s TideReminders:I").contains("posted=0"))
+    }
+
+    @Test fun cancelReminderAlarmStopsTheAlarm() {
+        grantNotifications(); clearAlarmState()
+        val at = System.currentTimeMillis() + 3000
+        writeFires(Triple(at, "k-cancel", "Never"))
+        val p = TidePlugin(fakeActivity())
+        run(p, "armReminderAlarm", """{"atEpochMs":$at,"token":"t3"}""")
+        assertEquals("11:null", run(p, "cancelReminderAlarm"))
+        Thread.sleep(7000)
+        assertNull(active(idOf("k-cancel")))
+        clearAlarmState()
+    }
+
+    @Test fun theRearmReceiverArmsFromTheFileAloneAfterAnyOfItsBroadcasts() {
+        grantNotifications(); clearAlarmState()
+        writeFires(Triple(System.currentTimeMillis() + 3000, "k-rearm", "After boot"))
+        ctx.sendBroadcast(Intent(ctx, RearmReceiver::class.java).setAction("test.rearm")) // what boot, update, time and zone changes do
+        assertNotNull("rearmed alarm did not fire", awaitActive(idOf("k-rearm"), 20))
+        clearAlarmState()
+    }
+
+    @Test fun theManifestRegistersTheRearmReceiverForBootUpdateTimeAndZoneChanges() {
+        for (a in listOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED)) {
+            val r = ctx.packageManager.queryBroadcastReceivers(Intent(a).setPackage(pkg), 0)
+            assertTrue("$a", r.any { it.activityInfo.name == "com.tide.app.RearmReceiver" })
+        }
+    }
+
+    @Test fun theManifestAcceptsCalendarFilesFromViewAndShare() {
+        fun targets(i: Intent) = ctx.packageManager.queryIntentActivities(i, 0).map { it.activityInfo.name }
+        assertTrue(targets(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://x/e.ics"), "text/calendar")).contains("com.tide.app.MainActivity"))
+        assertTrue(targets(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://provider.example/some/e.ics"), "application/octet-stream")).contains("com.tide.app.MainActivity"))
+        assertTrue(targets(Intent(Intent.ACTION_SEND).setType("text/calendar")).contains("com.tide.app.MainActivity"))
+        assertFalse(targets(Intent(Intent.ACTION_SEND).setType("image/png")).contains("com.tide.app.MainActivity"))
+    }
+
+    @Test fun theManifestDeclaresThePermissionsOfWp3b() {
+        val info = ctx.packageManager.getPackageInfo(pkg, android.content.pm.PackageManager.GET_PERMISSIONS)
+        val req = info.requestedPermissions!!.toList()
+        for (p in listOf("INTERNET", "CHANGE_WIFI_MULTICAST_STATE", "ACCESS_NETWORK_STATE", "POST_NOTIFICATIONS", "USE_EXACT_ALARM", "RECEIVE_BOOT_COMPLETED"))
+            assertTrue(p, req.contains("android.permission.$p"))
+        assertFalse("CAMERA waits for WP 13", req.contains("android.permission.CAMERA"))
+        // SCHEDULE_EXACT_ALARM has maxSdkVersion 32: the emulator runs a newer Android, so it must not be requested here.
+        assertFalse(req.contains("android.permission.SCHEDULE_EXACT_ALARM"))
+        val dump = shell("dumpsys package $pkg")
+        assertTrue("USE_EXACT_ALARM granted", Regex("android.permission.USE_EXACT_ALARM: granted=true").containsMatchIn(dump))
+    }
+
+    @Test fun schedulePeriodicSyncEnqueuesUniqueWorkWithTheFifteenMinuteFloorAndCancelRemovesIt() {
+        val p = TidePlugin(fakeActivity())
+        val wm = androidx.work.WorkManager.getInstance(ctx)
+        wm.cancelUniqueWork(PeriodicSyncWorker.NAME).result.get()
+        assertEquals("11:null", run(p, "schedulePeriodicSync", """{"minutes":5}"""))
+        val w = wm.getWorkInfosForUniqueWork(PeriodicSyncWorker.NAME).get().single()
+        assertEquals(15L * 60_000, w.periodicityInfo!!.repeatIntervalMillis)
+        assertEquals(androidx.work.NetworkType.UNMETERED, w.constraints.requiredNetworkType)
+        assertFalse(w.state.isFinished)
+        run(p, "schedulePeriodicSync", """{"minutes":60}""")
+        assertEquals("one unique job", 1, wm.getWorkInfosForUniqueWork(PeriodicSyncWorker.NAME).get().filter { !it.state.isFinished }.size)
+        assertEquals("11:null", run(p, "cancelPeriodicSync"))
+        assertTrue(wm.getWorkInfosForUniqueWork(PeriodicSyncWorker.NAME).get().all { it.state == androidx.work.WorkInfo.State.CANCELLED })
+    }
+
+    /** A real content:// address (MediaStore Downloads entry of this app), the kind the system file picker hands out. */
+    private fun contentUri(bytes: ByteArray): Uri {
+        val v = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "tide-test-${System.nanoTime()}.ics")
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/TideTest")
+        }
+        val u = ctx.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)!!
+        ctx.contentResolver.openOutputStream(u, "wt")!!.use { it.write(bytes) }
+        return u
+    }
+
+    @Test fun readUriReturnsUtf8TextAndEnforcesTheEightMebibyteBound() {
+        val p = TidePlugin(fakeActivity())
+        val text = "BEGIN:VCALENDAR\nSUMMARY:Gr\u00fc\u00dfe \u65e5\u672c\nEND:VCALENDAR\n"
+        val r = run(p, "readUri", """{"uri":"${contentUri(text.toByteArray())}"}""")
+        assertEquals("11:" + JSONObject.quote(text).replace("\\/", "/"), r)
+        val limit = 8 * 1024 * 1024
+        val atLimit = run(p, "readUri", """{"uri":"${contentUri(ByteArray(limit) { 'a'.code.toByte() })}"}""")
+        assertTrue("exactly 8 MiB passes", atLimit.startsWith("11:") && atLimit.length > limit)
+        val over = run(p, "readUri", """{"uri":"${contentUri(ByteArray(limit + 1) { 'a'.code.toByte() })}"}""")
+        assertTrue(over.take(200), over.startsWith("12:") && over.contains("8 MiB"))
+        val bad = run(p, "readUri", """{"uri":"${contentUri(byteArrayOf(0x41, 0xC3.toByte(), 0x28))}"}""")
+        assertTrue(bad.take(200), bad.startsWith("12:") && bad.contains("UTF-8"))
+    }
+
+    @Test fun writeUriWritesUtf8AndReturnsTheByteCount() {
+        val u = contentUri("old content that is longer than the new one".toByteArray())
+        val text = "Gr\u00fc\u00dfe"
+        val r = run(TidePlugin(fakeActivity()), "writeUri", """{"uri":"$u","text":"$text"}""")
+        assertEquals("11:${text.toByteArray().size}", r)
+        assertEquals(text, ctx.contentResolver.openInputStream(u)!!.use { String(it.readBytes()) }) // truncated, not appended
+    }
+
+    @Test fun readUriAndWriteUriRefuseFileAddressesAndTheAppsOwnFileProvider() {
+        val p = TidePlugin(fakeActivity())
+        val key = File(ctx.noBackupFilesDir, "device_identity.key").apply { writeText("secret-key-bytes") }
+        val own = File(ctx.cacheDir, "share").apply { mkdirs() }.let { File(it, "x.ics").apply { writeText("mine") } }
+        val ownUri = androidx.core.content.FileProvider.getUriForFile(ctx, "$pkg.fileprovider", own)
+        for (bad in listOf(Uri.fromFile(key).toString(), "file:///data/local/tmp/x.ics", ownUri.toString(),
+            ownUri.toString().replace("content://", "content://0@"), ownUri.toString().replace("content://", "content://u@x@"), "http://example.com/x.ics", "no scheme")) {
+            val r = run(p, "readUri", """{"uri":"$bad"}""")
+            assertTrue("read $bad: $r", r.startsWith("12:"))
+            val w = run(p, "writeUri", """{"uri":"$bad","text":"overwritten"}""")
+            assertTrue("write $bad: $w", w.startsWith("12:"))
+        }
+        assertEquals("the key file is untouched", "secret-key-bytes", key.readText())
+        assertEquals("mine", own.readText())
+        val msg = run(p, "readUri", """{"uri":"${Uri.fromFile(key)}"}""")
+        assertFalse("plain words for the user: $msg", Regex("(?i)sidecar|contract|DC-").containsMatchIn(msg))
+        key.delete()
+    }
+
+    @Test fun theManifestTakesViewOnlyFromContentAddressesAndNotFromBrowsers() {
+        fun targets(i: Intent) = ctx.packageManager.queryIntentActivities(i, 0).map { it.activityInfo.name }
+        assertFalse("file scheme", targets(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///sdcard/x.ics"), "text/calendar")).contains("com.tide.app.MainActivity"))
+        assertFalse("file scheme by name", targets(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///sdcard/x.ics"), "application/octet-stream")).contains("com.tide.app.MainActivity"))
+        assertFalse("BROWSABLE", targets(Intent(Intent.ACTION_VIEW).addCategory(Intent.CATEGORY_BROWSABLE).setDataAndType(Uri.parse("content://x/e.ics"), "text/calendar")).contains("com.tide.app.MainActivity"))
+    }
+
+    @Test fun shareInForwardsOnlyContentAddresses() {
+        assertNotNull(TidePlugin.shareOf(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://x/a.ics"), "text/calendar")))
+        assertNull(TidePlugin.shareOf(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///data/user/0/x/no_backup/device_identity.key"), "text/calendar")))
+        assertNull(TidePlugin.shareOf(Intent(Intent.ACTION_SEND).setType("text/calendar").putExtra(Intent.EXTRA_STREAM, Uri.parse("file:///x/y.ics"))))
+    }
+
+    @Test fun aFailedMarkerWriteDoesNotStopTheNextAlarm() {
+        grantNotifications(); clearAlarmState()
+        // A plain file where the marker folder should be: every marker write fails.
+        File(ctx.noBackupFilesDir, ReminderAlarm.DELIVERED_DIR).writeText("not a folder")
+        val now = System.currentTimeMillis()
+        writeFires(Triple(now + 3000, "k-m1", "First"), Triple(now + 8000, "k-m2", "Second"))
+        ctx.sendBroadcast(Intent(ctx, RearmReceiver::class.java).setAction("test.rearm"))
+        assertNotNull("first", awaitActive(idOf("k-m1"), 20))
+        assertNotNull("the second alarm was armed although the first marker failed", awaitActive(idOf("k-m2"), 20))
+        File(ctx.noBackupFilesDir, ReminderAlarm.DELIVERED_DIR).delete()
+        clearAlarmState()
+    }
+
+    @Test fun anInternalIdNeverReachesTheUiChannelWhileAJobRuns() {
+        File(ctx.noBackupFilesDir, "debug_job_hold").writeText("1500")
+        assertTrue(client!!.start())
+        val c = nextChannel(); c.call("ping")
+        val (job, _) = bindLikeAJob()
+        job.headlessSync(5)
+        Thread.sleep(1000) // late lines would arrive now
+        val seen = c.allIds.toList()
+        assertTrue("the job really ran and was answered: ${log()}", log().contains("headless sync: peers=0 ok=0 timedOut=false aborted=null"))
+        assertTrue("UI channel got internal ids $seen", seen.none { it >= CoreService.INTERNAL_ID_MIN })
+    }
+
+    @Test fun shareFileOffersATextCalendarFileThroughTheChooserAndStaysInsideTheShareFolder() {
+        val p = TidePlugin(fakeActivity())
+        started.clear()
+        assertEquals("11:null", run(p, "shareFile", """{"name":"../../evil/Termin.ics","text":"BEGIN:VCALENDAR","mime":"text/calendar"}"""))
+        val chooser = started.poll(5, TimeUnit.SECONDS)!!
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        @Suppress("DEPRECATION") val send = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_SEND, send.action); assertEquals("text/calendar", send.type)
+        assertTrue(send.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        @Suppress("DEPRECATION") val uri = send.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)!!
+        assertEquals("BEGIN:VCALENDAR", ctx.contentResolver.openInputStream(uri)!!.use { String(it.readBytes()) })
+        assertTrue(File(ctx.cacheDir, "share/Termin.ics").exists())
+        assertFalse(File(ctx.cacheDir, "evil").exists())
+        val bad = run(p, "shareFile", """{"name":"a.ics","text":"x","mime":"text/plain"}""")
+        assertTrue(bad, bad.startsWith("12:"))
+    }
+
+    @Test fun openBatterySettingsStartsOnlyTheSettingsListIntent() {
+        started.clear()
+        assertEquals("11:null", run(TidePlugin(fakeActivity()), "openBatterySettings"))
+        assertEquals(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, started.poll(5, TimeUnit.SECONDS)!!.action)
+        assertNull(started.poll())
+    }
+
+    @Test fun shareInEventPayloadForViewAndSendIntents() {
+        val v = TidePlugin.shareOf(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://x/a.ics"), "text/calendar"))!!
+        assertEquals("content://x/a.ics", v.getString("uri")); assertEquals("text/calendar", v.getString("mime"))
+        val s = TidePlugin.shareOf(Intent(Intent.ACTION_SEND).setType("text/calendar").putExtra(Intent.EXTRA_STREAM, Uri.parse("content://y/b.ics")))!!
+        assertEquals("content://y/b.ics", s.getString("uri"))
+        assertNull(TidePlugin.shareOf(Intent(Intent.ACTION_MAIN)))
+    }
+
+    @Test fun aRefusedNotificationIsMarkedUnpostedAndTheNextAlarmIsStillArmed() {
+        grantNotifications(); clearAlarmState()
+        val old = ReminderAlarm.poster
+        ReminderAlarm.poster = { _, _, _, _, _ -> false } // as when the user has not allowed notifications
+        try {
+            val now = System.currentTimeMillis()
+            writeFires(Triple(now + 3000, "k-n1", "One"), Triple(now + 7000, "k-n2", "Two"))
+            ctx.sendBroadcast(Intent(ctx, RearmReceiver::class.java).setAction("test.rearm"))
+            fun marker(k: String) = File(ctx.noBackupFilesDir, "delivered/" + ReminderAlarm.hash(k) + ".json")
+            val end = System.currentTimeMillis() + 25_000
+            while (!(marker("k-n1").exists() && marker("k-n2").exists()) && System.currentTimeMillis() < end) Thread.sleep(200)
+            assertTrue("both markers (the second alarm was armed)", marker("k-n1").exists() && marker("k-n2").exists())
+            assertFalse(JSONObject(marker("k-n1").readText()).getBoolean("posted"))
+            assertNull("nothing was posted", active(idOf("k-n1")))
+            // Marked keys are not armed again: no loop.
+            assertTrue(ReminderAlarm.readFires(ctx).isEmpty())
+        } finally { ReminderAlarm.poster = old; clearAlarmState() }
+    }
+
+    @Test fun aPostedReminderIsMarkedPosted() {
+        grantNotifications(); clearAlarmState()
+        writeFires(Triple(System.currentTimeMillis() + 2500, "k-p1", "Posted"))
+        ctx.sendBroadcast(Intent(ctx, RearmReceiver::class.java).setAction("test.rearm"))
+        assertNotNull(awaitActive(idOf("k-p1"), 20))
+        assertTrue(JSONObject(File(ctx.noBackupFilesDir, "delivered/" + ReminderAlarm.hash("k-p1") + ".json").readText()).getBoolean("posted"))
+        clearAlarmState()
+    }
+
+    @Test fun theMulticastLockIsReleasedWhenDiscoveryCannotStart() {
+        val d = NsdDiscovery(ctx) { _, _ -> throw IllegalStateException("no discovery") }
+        try { d.start { _, _, _, _ -> }; fail("start must throw") } catch (e: IllegalStateException) {}
+        assertFalse("lock still held after a failed start", d.lockHeld)
     }
 }

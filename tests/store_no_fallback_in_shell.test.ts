@@ -54,6 +54,15 @@ describe("store fallback", () => {
     expect(invoke).toHaveBeenLastCalledWith("create_event", { input: INPUT });
   });
 
+  test("in the shell a failed series lookup shows no series, not the local copy", async () => {
+    const ls = stubLocalStorage();
+    ls.set("tide.series.v1", JSON.stringify([{ seriesId: "s1", baseEventId: "e1", recurrenceRule: "FREQ=DAILY" }]));
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invoke.mockRejectedValueOnce(new Error("down"));
+    const store = await import("../frontend/store.ts");
+    expect(await store.listSeries()).toEqual([]);
+  });
+
   test("in a plain browser the fallback still works", async () => {
     const ls = stubLocalStorage();
     invoke.mockRejectedValue(new Error("no tauri"));

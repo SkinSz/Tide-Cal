@@ -186,14 +186,15 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-150 | Android: generated file-sharing paths cover all shared storage | OPEN | TD-149 |
 | TD-151 | Real-transport tests failed once and passed on rerun (2026-12-20) | OPEN | - |
 | TD-152 | The window switched to a local copy after one backend error, so appointments saved afterwards never reached the database | FIXED | TD-149 |
-| TD-153 | Android core: rare exit-signal, crash-log and wrong-folder message gaps | OPEN | TD-149 |
+| TD-153 | Android core: rare exit-signal, crash-log and wrong-folder message gaps | FIXED | TD-149 |
 | TD-154 | A reminder that fails after a successful create reports the whole save as failed; a retry makes a duplicate | OPEN | - |
+| TD-155 | Failed loads, deletes and drag moves give no visible message; a series save cut off midway is saved in part | OPEN | TD-152 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 80 |
+| FIXED | 81 |
 | FIXED (reduced form) | 3 |
 | OPEN | 42 |
 | CONFLICT ENGINE | 1 |
@@ -202,7 +203,7 @@ Count per status:
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **153** |
+| **Total** | **154** |
 
 ---
 
@@ -1400,7 +1401,7 @@ Count per status:
 - **ID:** TD-150
 - **Title:** `src-tauri/gen/android/app/src/main/res/xml/file_paths.xml` is the Tauri template default `<external-path path=".">`, which names all of shared storage for the app's file provider. The provider is not exported, so nothing is reachable until the app hands out a link. Narrow it to the export folder when import and export are built for Android (TD-149 WP 6/9).
 - **Priority:** 2/10 — LOW (nothing is exposed today)
-- **Status:** OPEN. Found by the WP 1 blind review, 2026-12-20.
+- **Status:** OPEN (partly narrowed in WP 3b: the cache path now covers only `share/`; the `external-path` entry still names all shared storage). Found by the WP 1 blind review, 2026-12-20.
 
 ## TD-151 — Real-transport tests failed once and passed on rerun (2026-12-20)
 - **ID:** TD-151
@@ -1418,10 +1419,16 @@ Count per status:
 - **ID:** TD-153
 - **Title:** Three small gaps found by the WP 3a re-review. (a) If the core ends within milliseconds of starting, before the shell's channel reply has left, the shell can miss the "start fresh" exit notice and show "not responding" instead of the plain message (the unbind itself is still correct). (b) The last lines the core writes to its error output can be missing from `core-stderr.log` when the service ends the process right after the exit notice. (c) When the shell and the core disagree on the data folder, the core is refused without a message to the user.
 - **Priority:** 2/10 — LOW
-- **Status:** OPEN. Address with TD-149 WP 3b.
+- **Status:** FIXED (WP 3b, commit pending). (a) `CoreService` keeps the `:core` process alive after a core_exit notice that had to wait for the channel, until the shell closes its end (3 s cap); test `a_exitNoticeThatWaitedForTheChannelReachesTheShellBeforeTheProcessEnds` failed before, passes after. (b) `ErrPump` drains the stderr pipe before the process is ended (`endProcess`); test `b_theLastStderrLinesOfTheCoreAreInTheLogWhenTheProcessEnds` passes, but it also passed before the fix (the race is too narrow to reproduce on the emulator), so (b) is fixed by construction only. (c) a data-folder mismatch now emits the service-exhausted banner event (`core_dir_matches`, unit test in `lib.rs`); the banner is an event, so it can be lost if the window is not listening yet (INFERRED).
 
 ## TD-154 — A reminder that fails after a successful create reports the whole save as failed
 - **ID:** TD-154
 - **Title:** In the appointment dialog, if creating the appointment succeeds and setting its reminder then fails, the dialog shows "Failed to save event" for an appointment that was saved; saving again creates a duplicate. Found by the WP 3a re-review; present before that work.
 - **Priority:** 3/10 — LOW
+- **Status:** OPEN.
+
+## TD-155 — Failed loads, deletes and drag moves give no visible message
+- **ID:** TD-155
+- **Title:** Found by the 0.2.1 hotfix review (TD-152); present before it, not made worse by it. (a) When loading appointments fails, the calendar shows an empty grid with no message (`frontend/calendar.ts` around 126-133); the reload after a service restart repairs it, but meanwhile a user may think the data is gone. (b) A failed delete with the Del key and a failed drag move only write to the log (`calendar.ts` around 419, 638, 659); the appointment stays where it was. (c) A save of a repeating appointment takes several steps (`frontend/dialog.ts` around 999-1100); if the background service stops between them, only part is saved.
+- **Priority:** 4/10 — MEDIUM (no silent loss, but confusing; (c) can leave a half-applied edit)
 - **Status:** OPEN.

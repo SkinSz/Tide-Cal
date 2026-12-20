@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.*
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import java.io.*
 import java.util.TimeZone
@@ -44,15 +45,25 @@ class CoreService : Service() {
     private val toShellLock = Any()
     // The output stream must outlive the PFD's finalizer: an unreferenced ParcelFileDescriptor closes its descriptor
     // when collected, Node sees end of input and exits 0 (seen on the phone about 20 s after start, WP 0).
+    private var err: ErrPump? = null
     private var inPfd: ParcelFileDescriptor? = null
     private var toCore: FileOutputStream? = null
     private val stderrTail = ArrayDeque<String>()
     private val stopping = AtomicBoolean(false)
+    private val headless by lazy { HeadlessSync({ toCoreQ.add(it) }, NsdDiscovery(this)) }
+    /** Jobs inside headlessSync and the shell-EOF stop that waits for them; both under lifeLock. */
+    private val lifeLock = Any()
+    private var jobs = 0
+    private var stopAfterJobs = false
+    /** Set when the shell's end of the channel closed; the late-exit wait in routeFromCore ends on it. */
+    @Volatile private var shellEof = false
 
     private val binder = object : ICore.Stub() {
         override fun openChannel(): ParcelFileDescriptor {
             synchronized(this@CoreService) {
                 if (chan.get() != null) throw IllegalStateException("BUSY")
+                synchronized(lifeLock) { stopAfterJobs = false } // a new shell took over: the deferred stop is void
+                shellEof = false
                 val pair = ParcelFileDescriptor.createSocketPair()
                 val c = Channel(pair[0])
                 synchronized(toShellLock) {
@@ -70,7 +81,16 @@ class CoreService : Service() {
         override fun state(): Int = state.get()
         override fun corePid(): Int = Process.myPid()
         override fun requestStop() = stopCore("requestStop")
-        override fun headlessSync(budgetSeconds: Int) { throw UnsupportedOperationException("headlessSync arrives with WP 3b") }
+        override fun headlessSync(budgetSeconds: Int) {
+            synchronized(lifeLock) { jobs++ }
+            try {
+                debugHold()
+                headless.run(budgetSeconds.coerceIn(1, 300))
+            } finally {
+                // The job only unbinds afterwards (the caller). The core ends here only for a shell EOF that had to wait.
+                synchronized(lifeLock) { jobs--; if (jobs == 0 && stopAfterJobs && chan.get() == null) { stopAfterJobs = false; stopCore("shell EOF, last job done") } }
+            }
+        }
     }
 
     override fun onCreate() {
@@ -107,17 +127,18 @@ class CoreService : Service() {
             }
         }, "core-in").apply { isDaemon = true }.start()
         pumpThread(pOut[0], "out") { routeFromCore(it) }
-        pumpThread(pErr[0], "err") { b ->
+        err = ErrPump(ParcelFileDescriptor.adoptFd(pErr[0])) { b ->
             val s = String(b, Charsets.UTF_8)
             Log.w(TAG, "core err: $s")
             appendStderrLog(s)
             synchronized(stderrTail) { stderrTail.addLast(s); if (stderrTail.size > 200) stderrTail.removeFirst() }
         }
+        Thread({ err!!.run() }, "core-err").start()
         val loader = File(bundle, "android_loader.mjs").path
         Thread(null, {
             val rc = NativeCore.startNode("$lib/libnode.so", arrayOf("node", loader))
             Log.i(TAG, "node::Start returned $rc, ending :core process")
-            Process.killProcess(Process.myPid())
+            endProcess()
         }, "node", 8L * 1024 * 1024).start()
         Log.i(TAG, "core service created in ${SystemClock.elapsedRealtime() - t0} ms, pid ${Process.myPid()}")
     }
@@ -138,11 +159,65 @@ class CoreService : Service() {
         // The kill is scheduled first: nothing below may delay it.
         Handler(Looper.getMainLooper()).postDelayed({
             Log.w(TAG, "core process still alive after ${STOP_GRACE_MS} ms, killing it")
-            Process.killProcess(Process.myPid())
+            endProcess()
         }, STOP_GRACE_MS)
         // The channel stays open so the shell still receives core_exit; the process end (or the kill above) closes it.
         // Close the owner: a FileOutputStream made from a FileDescriptor does not close it, so Node would never see EOF.
         try { inPfd?.close() } catch (_: Exception) {}
+    }
+
+    /** TD-153 (b): the core's last stderr lines are in the pipe before the kill; write them to the log first. */
+    private fun endProcess() {
+        try { err?.drain() } catch (e: Exception) { Log.w(TAG, "stderr drain failed: ${e.message}") }
+        Process.killProcess(Process.myPid())
+    }
+
+    /**
+     * Reads the core's stderr pipe line by line. One lock covers poll, read and handling, so drain() (called before the
+     * process is ended) can take what is still in the pipe itself and nothing is left behind.
+     */
+    private class ErrPump(pfd: ParcelFileDescriptor, private val onLine: (ByteArray) -> Unit) {
+        private val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd) // keeps the descriptor referenced (see inPfd)
+        private val fd = pfd.fileDescriptor
+        private val acc = ByteArrayOutputStream()
+        private val buf = ByteArray(64 * 1024)
+        private val lock = Any()
+
+        /** Handles at most one read; false at end of input. Caller holds the lock. */
+        private fun readOnce(): Boolean {
+            val n = stream.read(buf)
+            if (n < 0) return false
+            var from = 0
+            for (i in 0 until n) if (buf[i] == 10.toByte()) {
+                acc.write(buf, from, i - from); from = i + 1
+                onLine(acc.toByteArray()); acc.reset()
+            }
+            acc.write(buf, from, n - from)
+            return true
+        }
+
+        fun run() {
+            try {
+                while (true) {
+                    synchronized(lock) {
+                        val p = StructPollfd().apply { this.fd = this@ErrPump.fd; events = OsConstants.POLLIN.toShort() }
+                        if (Os.poll(arrayOf(p), 100) > 0 && !readOnce()) return
+                    }
+                }
+            } catch (e: Exception) { Log.w(TAG, "stderr reader ended: $e") }
+        }
+
+        fun drain() = synchronized(lock) {
+            while (stream.available() > 0 && readOnce()) { /* the bytes are in the pipe already */ }
+            if (acc.size() > 0) { onLine(acc.toByteArray()); acc.reset() }
+        }
+    }
+
+    /** Debug builds only (tests): no_backup/debug_job_hold holds a number of ms that a job waits inside headlessSync. */
+    private fun debugHold() {
+        if (!BuildConfig.DEBUG) return
+        val ms = try { File(noBackupFilesDir, "debug_job_hold").readText().trim().toLong() } catch (_: Exception) { return }
+        Thread.sleep(ms)
     }
 
     private fun closeChannel() {
@@ -160,7 +235,12 @@ class CoreService : Service() {
         if (chan.get() === c) {
             Log.i(TAG, "shell channel closed")
             closeChannel()
-            stopCore("shell channel EOF")
+            shellEof = true
+            // A background job may be using this core: it ends the core when it is done (or the UI came back).
+            // Decision (WP 3b review F3): when Rust closed the channel on purpose (frozen core, supervisor restart) the UI
+            // waits for the job (up to its 60 s budget) before the core is replaced; killing the core under a job is worse.
+            val deferred = synchronized(lifeLock) { if (jobs > 0) { stopAfterJobs = true; true } else false }
+            if (deferred) Log.i(TAG, "shell EOF while a job runs: the core stays until the job is done") else stopCore("shell channel EOF")
         }
     }
 
@@ -170,15 +250,20 @@ class CoreService : Service() {
         val head = String(line, 0, minOf(line.size, 64), Charsets.UTF_8)
         if (head.startsWith("{\"notice\":")) {
             val exit = head.startsWith("{\"notice\":\"core_exit\"")
+            val late = chan.get() == null
             toShell(line, notice = true)
             if (exit) {
                 state.set(0)
+                headless.abort("core_exit")
                 Log.i(TAG, "core_exit forwarded; ending the :core process")
                 // The loader has written the exit file and now waits; the line must reach the shell first, so with no
                 // channel yet give openChannel a moment to flush it. Then end the process.
                 val end = SystemClock.elapsedRealtime() + 3000
                 while (!stopping.get() && SystemClock.elapsedRealtime() < end && (chan.get() == null || synchronized(toShellLock) { pending.isNotEmpty() })) Thread.sleep(20)
-                Process.killProcess(Process.myPid())
+                // TD-153 (a): a notice that waited for the channel leaves with the Binder reply of openChannel, which is
+                // still on its way when the flush is done. The shell closes its end once it has read the notice.
+                if (late) { val until = SystemClock.elapsedRealtime() + 3000; while (!shellEof && SystemClock.elapsedRealtime() < until) Thread.sleep(20) }
+                endProcess()
             }
             return
         }
@@ -186,7 +271,7 @@ class CoreService : Service() {
         val id = m?.groupValues?.get(1)
         when {
             id == null -> Log.w(TAG, "core line without id or notice dropped: ${head.take(40)}")
-            id != "null" && id.toLong() >= INTERNAL_ID_MIN -> Log.w(TAG, "response for the internal client (WP 3b), dropped")
+            id != "null" && id.toLong() >= INTERNAL_ID_MIN -> headless.deliver(line)
             else -> if (!toShell(line, notice = false) && id == "null") Log.w(TAG, "id:null answer with no channel: ${String(line, Charsets.UTF_8).take(200)}")
         }
     }
