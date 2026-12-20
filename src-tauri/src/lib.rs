@@ -38,6 +38,8 @@ mod tray_host;
 #[cfg_attr(mobile, allow(dead_code))] // close/minimize rules are desktop-only
 mod window_policy;
 mod core_backend;
+#[cfg(target_os = "android")]
+mod android_host;
 mod sidecar;
 mod supervisor;
 // Step A (TD-113) test wiring only: compiled just with --features supervision_tests.
@@ -1265,6 +1267,95 @@ async fn sync_op(
 // scope note travels with the implementation: mdns_browse/pairing ops get
 // the same gate when they gain a reachable AppHandle seam.
 
+/// DC-21 §3.1/§3.2/§5.1: start continuous mDNS browsing (see the contract notes at the call sites).
+/// Needs the core handle: on Android the core starts after setup, so it is called from `on_ready` there.
+fn start_mdns_browse(app: &tauri::AppHandle) {
+    #[cfg(feature = "mdns")]
+    {
+        struct SidecarEventSink {
+            sc: Arc<supervisor::Supervisor>,
+        }
+        impl mdns_service::EventSink for SidecarEventSink {
+            fn push_event(&self, event: mdns_service::MdnsEvent) {
+                if let Err(e) = self.sc.notify_mdns_event(
+                    &event.kind,
+                    &event.instance_name,
+                    &event.hosts,
+                    event.port,
+                    event.observed_at,
+                    event.ttl_ms,
+                ) {
+                    log::debug!("mdns_event push skipped: {e}");
+                }
+            }
+            fn sidecar_alive(&self) -> bool {
+                self.sc.is_alive()
+            }
+            // DC-21 §3.2(b): every observation also lands in the
+            // BrowseService snapshot buffer (via the svc handle the
+            // browse loop is started with) so a sidecar restart can
+            // be re-seeded instantly.
+            fn record_observation(&self, event: mdns_service::MdnsEvent) {
+                // Snapshot bookkeeping happens in BrowseService; the
+                // sink's own record is a no-op placeholder (the
+                // BrowseService.record path covers it in start()).
+                let _ = event;
+            }
+        }
+        if let Ok(state) = app
+            .try_state::<SidecarState>()
+            .ok_or_else(|| "no sidecar".to_string())
+            .and_then(|s| {
+                s.0.lock()
+                    .map(|g| g.clone())
+                    .map_err(|_| "sidecar lock poisoned".to_string())
+            })
+        {
+            if let Some(sc) = state {
+                let sink: Arc<dyn mdns_service::EventSink> =
+                    Arc::new(SidecarEventSink { sc });
+                let svc = app.state::<mdns_service::BrowseService>();
+                let mdns = match mdns_service::MdnsAdapterImpl::new() {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        log::warn!(
+                            "mdns daemon unavailable: {e} (sidecar falls back to last-known endpoints, DC-21 §6.1)"
+                        );
+                        None
+                    }
+                };
+                match mdns {
+                    Some(m) => {
+                        if let Err(e) = svc.start(sink, m) {
+                            log::warn!("mdns browse service failed to start: {e}");
+                        }
+                    }
+                    None => {
+                        // Feature on but daemon unavailable: skip the
+                        // browse loop; sidecar uses last-known (D9).
+                    }
+                }
+            } else {
+                log::warn!("mdns browse service not started: no sidecar");
+            }
+        }
+    }
+    #[cfg(not(feature = "mdns"))]
+    {
+        log::info!("mdns browse service not started: feature disabled (DC-21 §6.1/D9)");
+    }
+}
+
+/// Fills the core handle (managed as empty first on Android, where the core starts after setup).
+fn set_sidecar(app: &AppHandle, sc: Option<Arc<supervisor::Supervisor>>) {
+    match app.try_state::<SidecarState>() {
+        Some(st) => *st.0.lock().unwrap() = sc,
+        None => {
+            app.manage(SidecarState(Mutex::new(sc)));
+        }
+    }
+}
+
 fn sidecar_handle(sc: &SidecarState) -> Result<Arc<supervisor::Supervisor>, String> {
     sc.0
         .lock()
@@ -2013,6 +2104,8 @@ pub fn run() {
         // provides the dialog; the exporter itself stays fs/pure, §5).
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            #[cfg(target_os = "android")]
+            app.handle().plugin(android_host::init())?;
             // Runtime window icon: in a dev launch (cargo run) nothing else
             // sets the GTK window icon, so the taskbar falls back to the
             // WebKitGTK default ("W"). The bundle icons are embedded at
@@ -2168,6 +2261,7 @@ pub fn run() {
                 );
             }
 
+            #[cfg_attr(target_os = "android", allow(unused_variables))] // the Android core gets its path from CoreService
             let db_path = data_dir.join("tide-domain.db");
 
             // DC-21 (pkg10 review F1): manage the browse service BEFORE the
@@ -2187,17 +2281,28 @@ pub fn run() {
             #[cfg(feature = "mdns")]
             app.manage(mdns_service::RegistrationService::new());
 
-            match resolve_sidecar_path(app.handle()) {
+            // Android: the core is a bundle owned by CoreService in the :core process; the path is only a label here.
+            #[cfg(target_os = "android")]
+            let sidecar_path = Some(data_dir.join("bundle"));
+            #[cfg(not(target_os = "android"))]
+            let sidecar_path = resolve_sidecar_path(app.handle());
+            match sidecar_path {
                 Some(path) => {
                     // DC-24 P3 (2026-10-12): bundled node.exe preferred on
                     // Windows; system node stays the Linux/dev path.
+                    #[cfg(not(target_os = "android"))]
                     let node = resolve_node_command(app.handle());
+                    #[cfg(not(target_os = "android"))]
                     log::info!("sidecar node runtime: {node}");
                     // DC-13 A.4: the SAME start-up for the first start and every automatic restart.
                     // Owner 2026-11-23: conflict / sync-error desktop notifications on/off
                     // (Options > General); load_settings(handle) reads the file the Options
                     // window writes (app_config_dir, %APPDATA% on Windows).
                     // The value is read at EVERY start, so a restart uses the current setting.
+                    // Android: each start consumes the channel descriptor that CoreService hands over (core_backend.rs).
+                    #[cfg(target_os = "android")]
+                    let spawn = core_backend::attached_core_factory();
+                    #[cfg(not(target_os = "android"))]
                     let spawn: Arc<dyn Fn(sidecar::NoticeSink) -> Result<sidecar::Sidecar, String> + Send + Sync> = {
                         let (node, db_path, data_dir, path) =
                             (node.clone(), db_path.clone(), data_dir.clone(), path.clone());
@@ -2263,6 +2368,11 @@ pub fn run() {
                             }
                             supervisor::SupervisorEvent::RestartsExhausted => {
                                 let _ = events_app.emit("tide://service-exhausted", json!({}));
+                                // Android: unbind, or the system keeps recreating the core with nobody to attach it.
+                                #[cfg(target_os = "android")]
+                                if let Err(e) = android_host::stop_core(&events_app) {
+                                    log::error!("stopCore failed: {e}");
+                                }
                             }
                             supervisor::SupervisorEvent::SwitchFailed(cause) => {
                                 // A2 (n6): never a silent exit. The log line has the same cause.
@@ -2286,8 +2396,8 @@ pub fn run() {
                         max_restarts: 3,
                         restart_window: std::time::Duration::from_secs(600),
                     };
-                    match supervisor::Supervisor::start(cfg, notices, events) {
-                        Ok(sc) => {
+                    let (data_dir, path) = (data_dir.clone(), path.clone());
+                    let on_ready = move |app: &tauri::AppHandle, sc: Arc<supervisor::Supervisor>| {
                             sc.set_switch_journal(data_dir.join(SWITCH_JOURNAL));
                             match sc.ping() {
                                 Ok(_) => log::info!(
@@ -2310,12 +2420,17 @@ pub fn run() {
                                 let sc_arc = sc;
                                 let svc = app.state::<mdns_service::BrowseService>();
                                 svc.push_snapshot(Arc::new(mdns_service::PingSink { sc: Arc::clone(&sc_arc) }));
-                                app.manage(SidecarState(Mutex::new(Some(Arc::clone(&sc_arc)))));
+                                set_sidecar(app, Some(Arc::clone(&sc_arc)));
+                                // The window may have asked before the core was up (Android starts it off the main thread).
+                                #[cfg(target_os = "android")]
+                                let _ = app.emit("tide://data-changed", json!({ "applied": 0 }));
+                                #[cfg(target_os = "android")]
+                                start_mdns_browse(app);
 
                                 // DC-28 P3/P9: hand the saved own name to the
                                 // sidecar (pairing sends only that value).
                                 {
-                                    let app2 = app.handle().clone();
+                                    let app2 = app.clone();
                                     let sc2 = Arc::clone(&sc_arc);
                                     let _ = tauri::async_runtime::spawn_blocking(move || {
                                         let _ = push_saved_device_name(&app2, &sc2);
@@ -2360,7 +2475,7 @@ pub fn run() {
                                     if port == 0 || instance.is_empty() {
                                         log::warn!("mdns registration skipped: sidecar supplied no listening port/instance name");
                                     } else if let Err(e) = mdns_register_shared(
-                                        app.handle(), &instance, port, &txt, &host_label,
+                                        app, &instance, port, &txt, &host_label,
                                     ) {
                                         log::warn!("mdns service registration failed: {e} (browsing still active; peers must have a last-known endpoint to reach us)");
                                     } else {
@@ -2373,10 +2488,43 @@ pub fn run() {
                                     }
                                 }
                             }
-                        }
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    match supervisor::Supervisor::start(cfg, notices, events) {
+                        Ok(sc) => on_ready(app.handle(), sc),
                         Err(e) => {
                             log::error!("failed to spawn tide sidecar: {e}");
                             app.manage(SidecarState(Mutex::new(None)));
+                        }
+                    }
+                    // Android (WP 2 requirement 7): Supervisor::start waits for the first nativeAttach, which
+                    // Kotlin calls from onServiceConnected on the main thread; start it on a worker thread.
+                    #[cfg(target_os = "android")]
+                    {
+                        app.manage(SidecarState(Mutex::new(None)));
+                        let h = app.handle().clone();
+                        let spawned = std::thread::Builder::new().name("tide-core-start".into()).spawn(move || {
+                            match android_host::start_core(&h) {
+                                Ok(true) => {}
+                                Ok(false) => return log::error!("core service could not be bound"),
+                                Err(e) => return log::error!("startCore failed: {e}"),
+                            }
+                            match android_host::data_dir(&h) {
+                                Ok(d) if std::path::Path::new(&d) == app_db_path(&h).parent().unwrap_or(std::path::Path::new("")) => {}
+                                other => {
+                                    // Two folders would give two databases: refuse to run rather than split the data.
+                                    log::error!("core data folder {other:?} differs from the shell's; core not used");
+                                    let _ = android_host::stop_core(&h);
+                                    return;
+                                }
+                            }
+                            match supervisor::Supervisor::start(cfg, notices, events) {
+                                Ok(sc) => on_ready(&h, sc),
+                                Err(e) => log::error!("failed to start the core supervisor: {e}"),
+                            }
+                        });
+                        if let Err(e) = spawned {
+                            log::error!("cannot start the core thread: {e}");
                         }
                     }
                 }
@@ -2412,80 +2560,8 @@ pub fn run() {
             // stores peer state (D3: routing hints only). Feature-gated:
             // without the `mdns` cargo feature this is an honest no-op
             // (§6.1/D9) and the sidecar falls back to last-known endpoints.
-            #[cfg(feature = "mdns")]
-            {
-                struct SidecarEventSink {
-                    sc: Arc<supervisor::Supervisor>,
-                }
-                impl mdns_service::EventSink for SidecarEventSink {
-                    fn push_event(&self, event: mdns_service::MdnsEvent) {
-                        if let Err(e) = self.sc.notify_mdns_event(
-                            &event.kind,
-                            &event.instance_name,
-                            &event.hosts,
-                            event.port,
-                            event.observed_at,
-                            event.ttl_ms,
-                        ) {
-                            log::debug!("mdns_event push skipped: {e}");
-                        }
-                    }
-                    fn sidecar_alive(&self) -> bool {
-                        self.sc.is_alive()
-                    }
-                    // DC-21 §3.2(b): every observation also lands in the
-                    // BrowseService snapshot buffer (via the svc handle the
-                    // browse loop is started with) so a sidecar restart can
-                    // be re-seeded instantly.
-                    fn record_observation(&self, event: mdns_service::MdnsEvent) {
-                        // Snapshot bookkeeping happens in BrowseService; the
-                        // sink's own record is a no-op placeholder (the
-                        // BrowseService.record path covers it in start()).
-                        let _ = event;
-                    }
-                }
-                if let Ok(state) = app
-                    .try_state::<SidecarState>()
-                    .ok_or_else(|| "no sidecar".to_string())
-                    .and_then(|s| {
-                        s.0.lock()
-                            .map(|g| g.clone())
-                            .map_err(|_| "sidecar lock poisoned".to_string())
-                    })
-                {
-                    if let Some(sc) = state {
-                        let sink: Arc<dyn mdns_service::EventSink> =
-                            Arc::new(SidecarEventSink { sc });
-                        let svc = app.state::<mdns_service::BrowseService>();
-                        let mdns = match mdns_service::MdnsAdapterImpl::new() {
-                            Ok(m) => Some(m),
-                            Err(e) => {
-                                log::warn!(
-                                    "mdns daemon unavailable: {e} (sidecar falls back to last-known endpoints, DC-21 §6.1)"
-                                );
-                                None
-                            }
-                        };
-                        match mdns {
-                            Some(m) => {
-                                if let Err(e) = svc.start(sink, m) {
-                                    log::warn!("mdns browse service failed to start: {e}");
-                                }
-                            }
-                            None => {
-                                // Feature on but daemon unavailable: skip the
-                                // browse loop; sidecar uses last-known (D9).
-                            }
-                        }
-                    } else {
-                        log::warn!("mdns browse service not started: no sidecar");
-                    }
-                }
-            }
-            #[cfg(not(feature = "mdns"))]
-            {
-                log::info!("mdns browse service not started: feature disabled (DC-21 §6.1/D9)");
-            }
+            #[cfg(not(target_os = "android"))]
+            start_mdns_browse(app.handle());
 
             Ok(())
         })

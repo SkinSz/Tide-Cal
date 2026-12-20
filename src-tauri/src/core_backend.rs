@@ -347,7 +347,6 @@ mod stream {
     /// Factory for `SupervisorConfig.spawn` on Android: each start consumes the descriptor delivered by
     /// `nativeAttach` and WAITS for it (a new `:core` needs about a second before it calls us), with no
     /// time limit; only the supervisor's shutdown ends the wait.
-    #[cfg_attr(target_os = "android", allow(dead_code))] // wired in WP 3
     pub fn attached_core_factory() -> Arc<dyn Fn(NoticeSink) -> Result<Sidecar, String> + Send + Sync> {
         Arc::new(|notices| {
             let mut g = SLOT.lock().unwrap();

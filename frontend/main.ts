@@ -87,9 +87,11 @@ if ("__TAURI_INTERNALS__" in globalThis) {
   if ("__TAURI_INTERNALS__" in globalThis) {
     void import("@tauri-apps/api/event")
       .then(({ listen }) => {
-        void listen("tide://service-restarted", () =>
-          show("Tide's background service stopped and was restarted.", true),
-        );
+        void listen("tide://service-restarted", () => {
+          show("Tide's background service stopped and was restarted.", true);
+          // A render during the restart showed an empty calendar (a failed list); reload it from the new service.
+          document.dispatchEvent(new Event("tide:data-changed"));
+        });
         void listen("tide://service-exhausted", () =>
           show(
             "Tide's background service keeps stopping. Please restart Tide. Sync and reminders are not working until then.",

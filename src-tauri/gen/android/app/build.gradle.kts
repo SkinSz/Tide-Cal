@@ -16,6 +16,7 @@ val tauriProperties = Properties().apply {
 android {
     compileSdk = 36
     namespace = "com.tide.app"
+    ndkVersion = "28.2.13676358"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.tide.app"
@@ -23,7 +24,12 @@ android {
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    // libtidecore.so (JNI of the :core process). The ABI list comes from the product flavors (RustPlugin).
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+    // libnode.so and libbetter_sqlite3.so are loaded by path from nativeLibraryDir: they must exist as files (P1 decision).
+    packaging { jniLibs { useLegacyPackaging = true } }
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
@@ -50,6 +56,7 @@ android {
         jvmTarget = "1.8"
     }
     buildFeatures {
+        aidl = true
         buildConfig = true
     }
 }
@@ -66,6 +73,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test:rules:1.5.0")
+    androidTestImplementation("com.fasterxml.jackson.core:jackson-databind:2.15.3") // Invoke() in the plugin tests
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
 }
 

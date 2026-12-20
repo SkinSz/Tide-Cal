@@ -30,8 +30,16 @@ export interface OpenOptions {
   selfDeviceId?: string;
 }
 
+/** Android seam (TD-149 4.2): the loader stores the dlopen'ed addon on globalThis; env TIDE_SQLITE_BINDING=1 opts in. */
+function sqliteBindingOption(): Database.Options | undefined {
+  if (process.env.TIDE_SQLITE_BINDING !== "1") return undefined;
+  const nativeBinding = (globalThis as { __tideSqliteBinding?: object }).__tideSqliteBinding;
+  if (!nativeBinding) throw new Error("TIDE_SQLITE_BINDING=1 but globalThis.__tideSqliteBinding is not set");
+  return { nativeBinding } as unknown as Database.Options;
+}
+
 export function openDatabase(opts: OpenOptions): Database.Database {
-  const db = new Database(opts.path);
+  const db = new Database(opts.path, sqliteBindingOption());
   db.pragma("journal_mode = WAL");
   // A2 (design 2.7 c): a committed change must survive a power cut, or the restore rule (a peer remembers more of
   // our changes than we hold) could fire on an honest device. FULL = one WAL fsync per commit.

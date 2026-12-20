@@ -174,6 +174,9 @@ async function withFallback<T>(
   primary: () => Promise<T>,
   fallback: () => Promise<T>,
 ): Promise<T> {
+  // In the shell a backend error must reach the caller: a silent local copy would show events that never
+  // reach the database (same rule as makeSeries below). Only a plain browser degrades to localStorage.
+  if ("__TAURI_INTERNALS__" in globalThis) return primary();
   if (usingFallback) return fallback();
   try {
     return await primary();

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(tidecore CXX)
+set(CMAKE_CXX_STANDARD 20)
+add_library(tidecore SHARED tidecore.cpp)
+target_link_libraries(tidecore log)
+target_link_options(tidecore PRIVATE -Wl,-z,max-page-size=16384)

@@ -4,3 +4,6 @@
 /tauri.build.gradle.kts
 /proguard-tauri.pro
 /tauri.properties
+# TD-149 WP 3a: filled by scripts/android_prepare_native.sh (binaries and the copied bundle are never committed)
+/src/main/jniLibs/
+/src/main/assets/core/

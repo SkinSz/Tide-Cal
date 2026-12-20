@@ -32,7 +32,7 @@ jobs:
       - name: Android SDK and NDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           NDK_BIN=$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin
           echo "$NDK_BIN" >> "$GITHUB_PATH"
@@ -45,6 +45,10 @@ jobs:
 
       # Gitignored placeholder; the Android config removes the resource, this keeps the desktop build script happy.
       - run: mkdir -p src-tauri/resources/runtime-node && touch src-tauri/resources/runtime-node/node.exe
+
+      # TD-149 WP 3a: libnode.so and libbetter_sqlite3.so are built by hand (WP 0) and are not in the repository,
+      # so this APK has the shell and the JNI glue but NO core: it builds and packages, it cannot start the core.
+      - run: echo "::warning::APK built without libnode.so, libbetter_sqlite3.so and the core bundle (scripts/android_prepare_native.sh needs the local WP 0 build output)"
 
       - run: npx tauri android build --debug --target x86_64 --target aarch64 --apk
 

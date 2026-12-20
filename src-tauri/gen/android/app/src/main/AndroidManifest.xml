@@ -20,6 +20,12 @@
             </intent-filter>
         </activity>
 
+        <!-- The core lives in its own private process; only this app can bind it. -->
+        <service
+            android:name=".CoreService"
+            android:process=":core"
+            android:exported="false" />
+
         <provider
           android:name="androidx.core.content.FileProvider"
           android:authorities="${applicationId}.fileprovider"

@@ -185,21 +185,24 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-149 | Android port: building plan and first spike | OPEN | - |
 | TD-150 | Android: generated file-sharing paths cover all shared storage | OPEN | TD-149 |
 | TD-151 | Real-transport tests failed once and passed on rerun (2026-12-20) | OPEN | - |
+| TD-152 | The window switched to a local copy after one backend error, so appointments saved afterwards never reached the database | FIXED | TD-149 |
+| TD-153 | Android core: rare exit-signal, crash-log and wrong-folder message gaps | OPEN | TD-149 |
+| TD-154 | A reminder that fails after a successful create reports the whole save as failed; a retry makes a duplicate | OPEN | - |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 79 |
+| FIXED | 80 |
 | FIXED (reduced form) | 3 |
-| OPEN | 40 |
+| OPEN | 42 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **150** |
+| **Total** | **153** |
 
 ---
 
@@ -1401,6 +1404,24 @@ Count per status:
 
 ## TD-151 — Real-transport tests failed once and passed on rerun (2026-12-20)
 - **ID:** TD-151
-- **Title:** Three failures seen once each on 2026-12-20, every one green on rerun, causes not traced (HYPOTHESIS: timing under load; the runs were limited to 4 cores in a loopback-only network namespace). (a) `npm run harness:three-device`, scenario `offline_peer`: "C sync_now: No address is known for Device 54fa6abd yet" after 379 s (normal run 3.7 s); two single-scenario reruns and one full rerun passed (logs: android-build/logs/wp1/lead/harness*.log). (b) `tests/mergefix_f3_real.test.ts` scenario 6: "B: listener never accepted (reported port 0)", seen once before in internal/logs/batch-e/autosync/diag/with3.log. (c) `tests/stepb_sync_real_d.test.ts` B24. (b) and (c) passed 2 of 2 on rerun (android-build/logs/p8/). None was in code changed that day.
+- **Title:** Three failures seen once each on 2026-12-20, every one green on rerun, causes not traced (HYPOTHESIS: timing under load; the runs were limited to 4 cores in a loopback-only network namespace). (a) `npm run harness:three-device`, scenario `offline_peer`: "C sync_now: No address is known for Device 54fa6abd yet" after 379 s (normal run 3.7 s); two single-scenario reruns and one full rerun passed (logs: android-build/logs/wp1/lead/harness*.log). (b) `tests/mergefix_f3_real.test.ts` scenario 6: "B: listener never accepted (reported port 0)", seen once before in internal/logs/batch-e/autosync/diag/with3.log. (c) `tests/stepb_sync_real_d.test.ts` B24. (b) and (c) passed 2 of 2 on rerun (android-build/logs/p8/). (d) `tests/stepb_sync_real_c.test.ts` B17 under a 2-core limit: "expected 'Missed reminder: Ahead' to be 'Ahead'"; passed 2 of 2 on rerun (android-build/logs/wp3a/lead/r2/). None was in code changed that day.
 - **Priority:** 3/10 — LOW (tests only so far; (a) touches peer address discovery, so trace it before calling it harmless)
 - **Status:** OPEN. Next step: runtime trace of (a) with the harness under the same 4-core limit.
+
+## TD-152 — The window switched to a local copy after one backend error
+- **ID:** TD-152
+- **Title:** `withFallback` in `frontend/store.ts` treated any backend error as "no backend" and switched the window for the rest of the session to the browser's local storage. In the app this happened after a single failed call, for example during a background-service restart: appointments created or changed afterwards were shown but never reached the database or other devices, and were gone after the next start. Found by the TD-149 WP 3a blind review (on Android the core starts after the window, so the switch happened routinely).
+- **Priority:** 9/10 — HIGH (silent data loss)
+- **Status:** FIXED 2026-12-20. Inside the app a backend error now reaches the caller and its existing error message; only a plain browser falls back. After a service restart the calendar reloads. Test: `tests/store_no_fallback_in_shell.test.ts`. Also shipped to desktop as hotfix 0.2.1.
+
+## TD-153 — Android core: rare exit-signal, crash-log and wrong-folder message gaps
+- **ID:** TD-153
+- **Title:** Three small gaps found by the WP 3a re-review. (a) If the core ends within milliseconds of starting, before the shell's channel reply has left, the shell can miss the "start fresh" exit notice and show "not responding" instead of the plain message (the unbind itself is still correct). (b) The last lines the core writes to its error output can be missing from `core-stderr.log` when the service ends the process right after the exit notice. (c) When the shell and the core disagree on the data folder, the core is refused without a message to the user.
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN. Address with TD-149 WP 3b.
+
+## TD-154 — A reminder that fails after a successful create reports the whole save as failed
+- **ID:** TD-154
+- **Title:** In the appointment dialog, if creating the appointment succeeds and setting its reminder then fails, the dialog shows "Failed to save event" for an appointment that was saved; saving again creates a duplicate. Found by the WP 3a re-review; present before that work.
+- **Priority:** 3/10 — LOW
+- **Status:** OPEN.
