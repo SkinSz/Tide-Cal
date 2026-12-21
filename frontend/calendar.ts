@@ -1,5 +1,5 @@
 // Tide calendar grid: month view and week view, vanilla TS DOM rendering.
-import { isEditingOff } from "./editing_state.ts";
+import { EDITING_OFF_LINE, isEditingOff } from "./editing_state.ts";
 import type { CalendarEvent } from "./store.ts";
 import { listEvents, listSeries, updateEvent, updateOccurrence, deleteEvent, type SeriesRow } from "./store.ts";
 import { askScope } from "./scope_question.ts";
@@ -9,43 +9,27 @@ import { expandOccurrences } from "../src/domain/recurrence_conflicts.ts";
 import { msFromWallId, baseStartWall } from "../src/domain/wall_time.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
 import { uiLocale } from "./device-label.ts";
+import { isPhone } from "./phone.ts";
+import { addDays, dayName, sameDay, startOfDay, startOfWeek } from "./day_math.ts";
+
+export { addDays, startOfDay, startOfWeek };
+import {
+  buildPhoneBody,
+  COMING_UP_STEP_DAYS,
+  dayKey,
+  periodLabel,
+  phoneMonthDays,
+  phoneWeekDays,
+} from "./calendar_phone.ts";
 
 export type ViewMode = "month" | "week";
 
 const DAY_MS = 86_400_000;
 
-export function startOfDay(d: Date): Date {
-  const c = new Date(d);
-  c.setHours(0, 0, 0, 0);
-  return c;
-}
-
-/** Monday-based week start. */
-export function startOfWeek(d: Date): Date {
-  const c = startOfDay(d);
-  const dow = (c.getDay() + 6) % 7; // Mon=0..Sun=6
-  c.setDate(c.getDate() - dow);
-  return c;
-}
-
 function startOfMonth(d: Date): Date {
   const c = startOfDay(d);
   c.setDate(1);
   return c;
-}
-
-export function addDays(d: Date, n: number): Date {
-  const c = new Date(d);
-  c.setDate(c.getDate() + n);
-  return c;
-}
-
-function sameDay(a: Date, b: Date): boolean {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
 }
 
 function fmtTime(ms: number): string {
@@ -77,13 +61,58 @@ export function getSelectedDate(): Date {
 
 export function setViewMode(m: ViewMode): void {
   mode = m;
+  comingUpDays = COMING_UP_STEP_DAYS;
+  if (isPhone()) {
+    lsWrite(VIEW_KEY, m); // desktop keeps its own habit: it starts on Month
+    current = new Date(selectedDate); // the period shown must hold the selected day (DC-29 4.8c, 4.4h)
+  }
   render();
 }
 
+// DC-29 4.4g: the phone keeps the chosen view for the next start.
+const VIEW_KEY = "tide.view_mode";
+const FIRST_START_KEY = "tide.first_start_card_hidden";
+function lsRead(key: string): string | null {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function lsWrite(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* non-fatal: the choice is only remembered for this run */
+  }
+}
+if (isPhone() && lsRead(VIEW_KEY) === "week") mode = "week";
+
+/** How many days the phone's coming-up list covers (DC-29 4.7f). */
+let comingUpDays = COMING_UP_STEP_DAYS;
+let phoneHooks: { pairedCount: () => Promise<number> } | null = null;
+/** main.ts hands in what the phone body needs from other modules (keeps this file free of their imports). */
+export function setPhoneHooks(hooks: { pairedCount: () => Promise<number> }): void {
+  phoneHooks = hooks;
+}
+
 export function navigate(dir: -1 | 1 | 0): void {
+  comingUpDays = COMING_UP_STEP_DAYS;
   if (dir === 0) {
     current = new Date();
     selectedDate = startOfDay(new Date());
+  } else if (isPhone()) {
+    // DC-29 4.8c: the selected day follows the period, so the list never shows a day outside it.
+    if (mode === "month") {
+      const target = new Date(selectedDate.getFullYear(), selectedDate.getMonth() + dir, 1);
+      const last = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+      target.setDate(Math.min(selectedDate.getDate(), last));
+      selectedDate = startOfDay(target);
+      current = new Date(target.getFullYear(), target.getMonth(), 1);
+    } else {
+      selectedDate = startOfDay(addDays(selectedDate, dir * 7));
+      current = addDays(current, dir * 7);
+    }
   } else if (mode === "month") {
     current = new Date(current.getFullYear(), current.getMonth() + dir, 1);
   } else {
@@ -274,9 +303,9 @@ export function expandSeriesEvents(
 
 // Drawn icons (one stroke family) instead of emoji, which WebKit renders as
 // colour pictograms that ignore the theme. Constant markup, never user data.
-const ICON_REPEAT =
+export const ICON_REPEAT =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>';
-const ICON_EDITED =
+export const ICON_EDITED =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
 
 /**
@@ -741,6 +770,8 @@ let renderSeq = 0;
 export async function render(): Promise<void> {
   const root = document.getElementById("calendar-grid");
   if (!root) return;
+  if (isPhone()) return renderPhone(root);
+  root.classList.remove("phone-body");
   const seq = ++renderSeq;
   // Fetch BEFORE clearing (review MINOR-4): the old grid stays on screen
   // while data loads, so a background refresh never flashes an empty grid
@@ -1106,12 +1137,7 @@ function chooseTabStop(cells: DayCell[]): Date {
 }
 
 function dayAriaLabel(d: Date): string {
-  const text = d.toLocaleDateString(uiLocale(), {
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-  });
+  const text = dayName(d);
   return sameDay(d, new Date()) ? `${text}, today` : text;
 }
 
@@ -1265,4 +1291,126 @@ function onEventClick(ev: CalendarEvent): void {
   document.dispatchEvent(
     new CustomEvent("tide:eventclick", { detail: ev }),
   );
+}
+
+// ---------------------------------------------------------------------------
+// Phone form (DC-29 4.4 to 4.8, 4.18): the same data as above, drawn as a month
+// of marks plus a day list, or a week strip plus seven day sections.
+// ---------------------------------------------------------------------------
+
+async function renderPhone(root: HTMLElement): Promise<void> {
+  const seq = ++renderSeq;
+  const days = mode === "month" ? phoneMonthDays(current) : phoneWeekDays(current);
+  let rangeStart = days[0]!;
+  let rangeEnd = addDays(days[days.length - 1]!, 1);
+  if (mode === "month") {
+    // The coming-up list may reach past the grid (and the selected day may lie before it).
+    const listEnd = addDays(startOfDay(selectedDate), comingUpDays);
+    if (listEnd > rangeEnd) rangeEnd = listEnd;
+    if (selectedDate < rangeStart) rangeStart = startOfDay(selectedDate);
+  }
+  const [baseEvents, series, pairedCount] = await Promise.all([
+    eventsForRange(rangeStart, rangeEnd),
+    seriesByBaseEvent(),
+    phoneHooks ? phoneHooks.pairedCount().catch(() => -1) : Promise.resolve(-1),
+  ]);
+  if (seq !== renderSeq) return; // the user moved on while the data loaded
+  seriesLookup = series;
+  const events = expandSeriesEvents(baseEvents, seriesRowsCache, rangeStart, rangeEnd);
+  const scrollBox = root.closest("main");
+  const scrollTop = scrollBox?.scrollTop ?? 0;
+  const refocus = phoneFocusKey(root);
+
+  const today = new Date();
+  root.classList.remove("week");
+  root.classList.add("phone-body");
+  root.replaceChildren();
+  buildPhoneBody(root, {
+    mode,
+    current,
+    selected: selectedDate,
+    today,
+    events,
+    series,
+    occurrenceOf,
+    fmtTime,
+    editingOff: isEditingOff(),
+    editingOffReason: EDITING_OFF_LINE,
+    comingUpDays,
+    pairedCount,
+    firstStartCardHidden: lsRead(FIRST_START_KEY) === "1",
+    iconRepeat: ICON_REPEAT,
+    iconEdited: ICON_EDITED,
+    select: phoneSelect,
+    open: (ev) => onEventClick(ev),
+    newEvent: () => document.getElementById("btn-new")?.click(),
+    showMore: () => {
+      comingUpDays += COMING_UP_STEP_DAYS;
+      void render();
+    },
+    pairDevice: () => document.getElementById("btn-devices")?.click(),
+    hideFirstStartCard: () => {
+      lsWrite(FIRST_START_KEY, "1");
+      document.getElementById("first-start-card")?.remove();
+    },
+  });
+
+  const label = periodLabel(mode, current, today);
+  const labelEl = document.getElementById("cal-label")!;
+  labelEl.textContent = label.text;
+  labelEl.setAttribute("aria-label", label.full);
+  const noun = mode === "month" ? "month" : "week";
+  document.getElementById("btn-prev")?.setAttribute("aria-label", `Previous ${noun}`);
+  document.getElementById("btn-next")?.setAttribute("aria-label", `Next ${noun}`);
+
+  selectedEvent = null; // no selection highlight on the phone: a tap opens (DC-29 4.7d)
+  if (scrollBox) scrollBox.scrollTop = scrollTop;
+  // A redraw gives focus back to the very element that had it, and never moves it elsewhere (DC-29 4.21).
+  if (refocus) (root.querySelector(refocus) as HTMLElement | null)?.focus({ preventScroll: true });
+  // The paired-device question doubles as "is the background service up yet?". Just after a start it is not, and
+  // the lists above came back empty: draw again a few times until it answers.
+  if (pairedCount === -1 && phoneHooks && phoneRetries < PHONE_RETRY_MAX) {
+    phoneRetries++;
+    setTimeout(() => {
+      if (seq === renderSeq) void render();
+    }, PHONE_RETRY_MS);
+  } else if (pairedCount !== -1) {
+    phoneRetries = 0;
+  }
+  document.dispatchEvent(new CustomEvent("tide:rendered"));
+}
+const PHONE_RETRY_MAX = 6;
+const PHONE_RETRY_MS = 2000;
+let phoneRetries = 0;
+
+/** A selector that finds, after a redraw, the element of the body that has focus now (null when none has). */
+function phoneFocusKey(root: HTMLElement): string | null {
+  const a = document.activeElement as HTMLElement | null;
+  if (!a || a === root || !root.contains(a)) return null;
+  const el = a.closest("button");
+  if (!el) return null;
+  const q = (v: string): string => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(v) : v.replace(/["\\\]]/g, "\\$&"));
+  if (el.dataset.date) return `.pday[data-date="${q(el.dataset.date)}"]`;
+  if (el.dataset.eventId) {
+    // An appointment past midnight has a row on two days: keep the day too, or focus lands on the other one.
+    const sec = el.closest("section.day-section");
+    const row = `.day-row[data-event-id="${q(el.dataset.eventId)}"]`;
+    return sec?.id ? `#${q(sec.id)} ${row}` : row;
+  }
+  for (const c of ["coming-up-more", "day-empty-new"]) if (el.classList.contains(c)) return `.${c}`;
+  return null;
+}
+
+function phoneSelect(d: Date): void {
+  selectedDate = startOfDay(d);
+  comingUpDays = COMING_UP_STEP_DAYS;
+  // A day of the neighbouring month shows that month; the day stays selected.
+  if (mode === "month" && (d.getMonth() !== current.getMonth() || d.getFullYear() !== current.getFullYear())) {
+    current = startOfMonth(d);
+  }
+  void render().then(() => {
+    const sec = document.getElementById(`phone-day-${dayKey(selectedDate)}`);
+    sec?.scrollIntoView?.({ block: mode === "week" ? "start" : "nearest" });
+  });
+  document.dispatchEvent(new CustomEvent("tide:dayclick", { detail: selectedDate.toISOString() }));
 }

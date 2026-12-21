@@ -1,5 +1,5 @@
 // Tide app-shell entry: toolbar wiring + calendar render loop.
-import { getViewMode, isDragging, navigate, render, setViewMode } from "./calendar.ts";
+import { getViewMode, isDragging, navigate, render, setPhoneHooks, setViewMode } from "./calendar.ts";
 import { initDialog } from "./dialog.ts";
 import { initConflicts } from "./conflicts.ts";
 import { initDataRefresh } from "./data_refresh.ts";
@@ -7,8 +7,10 @@ import { initDevices, openDevicesDialog, syncOp } from "./devices.ts";
 import { initRestoreWarning, type RestoreView } from "./restore_warning.ts";
 import { initSameDeviceQuestions } from "./same_device_question.ts";
 import { initSyncErrors } from "./sync_errors.ts";
-import { initMenu } from "./menu.ts";
-import { initPairedDevices } from "./paired_devices.ts";
+import { closeDrawer, initMenu } from "./menu.ts";
+import { initBack } from "./back.ts";
+import { initInsets, initPhone, isPhone, syncViewRadios } from "./phone.ts";
+import { fetchPairedDevices, initPairedDevices } from "./paired_devices.ts";
 import { initSyncStatus } from "./sync_status.ts";
 import { applyTheme, getTheme, setTheme, setTimeFormat, type Theme, type TimeFormat } from "./theme.ts";
 
@@ -155,6 +157,7 @@ function setMode(m: "month" | "week"): void {
   const other = m === "month" ? "week" : "month";
   document.getElementById(`btn-${other}`)?.classList.remove("active");
   document.getElementById(`btn-${other}`)?.setAttribute("aria-pressed", "false");
+  syncViewRadios(m);
 }
 
 document.addEventListener("tide:refresh", () => void render());
@@ -175,5 +178,26 @@ initRestoreWarning({
   openStartFresh: openDevicesDialog,
 });
 initSameDeviceQuestions((op, args) => syncOp(op, args));
+// DC-29: the phone form. Nothing below does anything on a window wider than the phone breakpoint.
+setPhoneHooks({ pairedCount: async () => (await fetchPairedDevices()).length });
+initBack();
+initInsets();
+initPhone({
+  getMode: getViewMode,
+  setMode,
+  navigate,
+  closeDrawer,
+  render: () => void render(),
+});
+// Words such as "Today" and "Tomorrow" follow the device date: redraw after midnight.
+function redrawAtMidnight(): void {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1);
+  setTimeout(() => {
+    if (isPhone()) void render();
+    redrawAtMidnight();
+  }, next.getTime() - now.getTime());
+}
+redrawAtMidnight();
 if (getViewMode() === "week") setMode("week");
 else setMode("month");

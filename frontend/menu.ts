@@ -32,10 +32,18 @@ function setOpen(next: boolean, restoreFocus = false): void {
   backdrop.hidden = !open;
   burger.setAttribute("aria-expanded", open ? "true" : "false");
   if (open) {
-    drawer.querySelector<HTMLButtonElement>(".menu-section button:not(:disabled)")?.focus();
+    drawer.querySelector<HTMLButtonElement>(".menu-section:not([hidden]) button:not(:disabled)")?.focus();
   } else if (restoreFocus) {
     burger.focus();
   }
+}
+
+export function isDrawerOpen(): boolean {
+  return open;
+}
+
+export function closeDrawer(): void {
+  setOpen(false, true);
 }
 
 export function initMenu(): void {
@@ -44,7 +52,7 @@ export function initMenu(): void {
   document.getElementById("menu-backdrop")?.addEventListener("click", () => setOpen(false, true));
   // Escape closes the drawer (matches the event-dialog's dismissal habit).
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && open) setOpen(false, true);
+    if (e.key === "Escape" && open) closeDrawer(); // the same function the Android back button uses (back.ts)
   });
 
   // Data I/O entries. Export: close the drawer, then run the DC-18 flow.

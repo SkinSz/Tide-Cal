@@ -5,13 +5,14 @@
        style.css hides the ampm field too). -->
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Tide</title>
     <link rel="icon" type="image/png" sizes="32x32" href="./assets/tide-icon-32.png" />
     <link rel="icon" type="image/png" sizes="64x64" href="./assets/tide-icon-64.png" />
     <link rel="icon" type="image/png" sizes="128x128" href="./assets/tide-icon-128.png" />
     <link rel="icon" type="image/png" sizes="256x256" href="./assets/tide-icon-256.png" />
     <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./phone.css" />
   </head>
   <body>
     <div id="service-notice" class="service-notice" role="status" hidden>
@@ -43,6 +44,8 @@
         <button id="btn-week" aria-pressed="false" title="Week view (W)">Week</button>
       </div>
     </header>
+    <!-- Phone only (phone.ts moves the Conflicts, Sync errors and editing-off items in); empty and hidden on the desktop. -->
+    <div id="attention-row" class="attention-row" aria-live="polite" hidden></div>
 
     <!-- DC-18 §2/§7 + burger menu (owner request 2026-09-08): slide-in nav
          drawer. Data I/O (Import/Export) lives here; status indicators stay
@@ -52,6 +55,13 @@
       <div class="menu-head">
         <h2>Tide</h2>
         <button id="btn-menu-close" title="Close menu" aria-label="Close menu">✕</button>
+      </div>
+      <!-- Phone only: filled and shown by phone.ts. -->
+      <div id="drawer-status" class="menu-status" hidden></div>
+      <div id="menu-view" class="menu-section" role="radiogroup" aria-labelledby="menu-view-title" hidden>
+        <h3 id="menu-view-title">View</h3>
+        <button type="button" id="view-month" role="radio" aria-checked="true">Month</button>
+        <button type="button" id="view-week" role="radio" aria-checked="false">Week</button>
       </div>
       <div class="menu-section">
         <h3>Calendar data</h3>

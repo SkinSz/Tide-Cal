@@ -2025,6 +2025,30 @@ async fn open_options(app: tauri::AppHandle) {
     let _ = app;
 }
 
+/// DC-29 4.2d: the page tells the shell its theme so the system bars get matching icons. No-op off Android.
+#[tauri::command(rename_all = "snake_case")]
+async fn set_system_bars(app: tauri::AppHandle, theme: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return android_host::set_system_bars(&app, &theme);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, theme);
+        Ok(())
+    }
+}
+
+/// DC-29 4.2b: the last known system bar and keyboard sizes in dp (the page then follows the events). Empty off Android.
+#[tauri::command]
+async fn get_insets(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    return android_host::insets(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({}))
+    }
+}
+
 /// DC-19 A.5: what Options shows for "Start Tide with the computer".
 #[derive(Serialize)]
 struct AutostartInfo {
@@ -2636,6 +2660,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_events,
+            set_system_bars,
+            get_insets,
             create_event,
             sync_op,
             update_event,

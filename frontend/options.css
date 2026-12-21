@@ -48,7 +48,9 @@ html {
   font-size: 0.85rem;
   cursor: pointer;
 }
+@media (hover: hover) {
 .options-nav-item:hover { background: var(--accent-soft); color: var(--text); }
+}
 .options-nav-item.active {
   background: var(--accent-soft);
   color: var(--accent);
@@ -116,7 +118,9 @@ html {
   color: var(--on-accent);
   font-weight: 600;
 }
+@media (hover: hover) {
 .options-footer button:hover { filter: brightness(1.15); }
+}
 
 .dialog-error {
   color: var(--danger);

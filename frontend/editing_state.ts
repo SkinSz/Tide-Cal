@@ -27,6 +27,13 @@ export function setEditingOff(value: boolean): void {
     el.title = value ? EDITING_OFF_LINE : el.dataset.defaultTitle ?? el.title;
   }
   document.body?.classList.toggle("editing-off", value);
+  // The phone's "New event" button inside an empty day follows the same rule (DC-29 4.18c).
+  // (a test double may have no querySelectorAll)
+  const empties = typeof document.querySelectorAll === "function" ? document.querySelectorAll<HTMLButtonElement>(".day-empty-new") : [];
+  for (const b of Array.from(empties)) {
+    b.disabled = value;
+    b.title = value ? EDITING_OFF_LINE : "";
+  }
   const line = document.getElementById("editing-off-line");
   if (line !== null) {
     line.textContent = value ? EDITING_OFF_LINE : "";

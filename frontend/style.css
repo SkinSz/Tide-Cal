@@ -88,7 +88,9 @@ button {
   cursor: pointer;
   font-size: 0.85rem;
 }
+@media (hover: hover) {
 button:hover { background: var(--accent-soft); }
+}
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 /* Disabled buttons look unavailable everywhere (before, only the menu
    drawer styled them, so a disabled "Unblock" looked clickable). */
@@ -126,7 +128,9 @@ button.danger { color: var(--danger); border-color: var(--danger); }
   border-color: transparent;
   color: var(--muted);
 }
+@media (hover: hover) {
 .sync-status:hover { border-color: var(--border); }
+}
 .sync-status[data-tone="attention"] { color: var(--danger); }
 
 /* Burger menu drawer (owner request 2026-09-08) */
@@ -255,7 +259,9 @@ main { flex: 1; overflow: auto; padding: 8px; }
 }
 .chip-allday { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 .chip-selected { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (hover: hover) {
 .chip:hover { filter: brightness(1.15); }
+}
 
 /* Dialog */
 dialog {
@@ -319,7 +325,9 @@ dialog menu .spacer { flex: 1 1 auto; }
   font: inherit;
   cursor: pointer;
 }
+@media (hover: hover) {
 .conflict-row:hover { border-color: var(--accent); }
+}
 .conflict-row.selected { border-color: var(--accent); background: var(--panel); }
 .conflict-row-title { display: block; font-weight: 600; margin-bottom: 2px; }
 .muted { color: var(--muted); font-size: 0.78rem; }
@@ -496,7 +504,9 @@ dialog menu .spacer { flex: 1 1 auto; }
   z-index: 1;
   cursor: pointer;
 }
+@media (hover: hover) {
 .hour-cell:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+}
 /* Week view keyboard hour: shown only on the column that has keyboard focus. */
 #calendar-grid.week .day-col:focus-visible .hour-cell.kb-hour {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
@@ -536,7 +546,9 @@ input[type="time"]::-webkit-time-picker-indicator { display: none; }
   min-width: 3.2em;
   color: var(--muted);
 }
+@media (hover: hover) {
 .ampm-toggle:hover { color: var(--text); border-color: var(--accent); }
+}
 .time-arrow {
   padding: 4px 9px;
   font-size: 0.7rem;
@@ -546,7 +558,9 @@ input[type="time"]::-webkit-time-picker-indicator { display: none; }
   border-radius: 0 6px 6px 0;
 }
 .time-wrap .ampm-toggle { margin-left: 4px; }
+@media (hover: hover) {
 .time-arrow:hover { color: var(--text); border-color: var(--accent); }
+}
 #time-menu {
   position: absolute;
   z-index: 50;
@@ -571,7 +585,9 @@ input[type="time"]::-webkit-time-picker-indicator { display: none; }
   border-radius: 4px;
   cursor: pointer;
 }
+@media (hover: hover) {
 .time-option:hover { background: var(--accent-soft); }
+}
 .time-option.picked { color: var(--accent); font-weight: 600; }
 
 /* Clicked-hour highlight in week view */
@@ -859,7 +875,9 @@ dialog label.check select { padding-right: 26px; }
    --delete-armed with white text is 5.7:1 in Dark and Light. */
 #restore-banner { background: var(--delete-armed); color: #fff; border-bottom-color: transparent; }
 #restore-banner button { color: #fff; border-color: rgba(255, 255, 255, 0.7); }
+@media (hover: hover) {
 #restore-banner button:hover { background: rgba(255, 255, 255, 0.15); }
+}
 #restore-banner .muted { color: #fff; }
 
 /* Light theme: the whole-day column is a pale tint so the day's other

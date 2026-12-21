@@ -24,6 +24,7 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 
+@InvokeArg class ThemeArgs { var theme: String = "dark" }
 @InvokeArg class MulticastArgs { var on: Boolean = false }
 @InvokeArg class NotifyArgs { var channel: String = ""; var title: String = ""; var body: String = ""; var id: Int = 0 }
 @InvokeArg class ArmArgs { var atEpochMs: Long = 0; var token: String = "" }
@@ -87,11 +88,13 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
         }
     }
 
+    @Volatile private var page: WebView? = null
     private val ctx: Context get() = activity.applicationContext
     private val cm: ConnectivityManager get() = ctx.getSystemService(ConnectivityManager::class.java)
 
     override fun load(webView: WebView) {
         instance = this
+        page = webView
         Notifications.ensureChannels(ctx)
         if (!netCallbackRegistered.compareAndSet(false, true)) return
         // Every network change: the shell is told (event "network-state"). WP 4 turns that into the core's network_state op.
@@ -121,7 +124,40 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
     fun attach(a: Activity) { activity = a }
     /** Called by MainActivity.onResume (the plugin hook of the same name did not fire on the emulator). */
     fun resumed() { emit("android-resume", JSObject()) }
-    fun back() { emit("android-back", JSObject()) }
+    /** System bar and keyboard sizes in dp (DC-29 4.2b), as the page wants them. */
+    @Volatile private var lastInsets = JSObject().put("top", 0).put("bottom", 0).put("left", 0).put("right", 0).put("ime", 0)
+
+    /** Called by MainActivity when the window insets change: remembered, and pushed as event tide://android-insets. */
+    fun insetsChanged(top: Double, bottom: Double, left: Double, right: Double, ime: Double) {
+        lastInsets = JSObject().put("top", top).put("bottom", bottom).put("left", left).put("right", right).put("ime", ime)
+        emit("android-insets", lastInsets)
+    }
+
+    @Command
+    fun insets(invoke: Invoke) { invoke.resolve(lastInsets) }
+
+    /** Icon colour of the status and navigation bar follows the page theme (DC-29 4.2d): light theme = dark icons. */
+    @Command
+    fun setSystemBars(invoke: Invoke) {
+        val light = invoke.parseArgs(ThemeArgs::class.java).theme == "light"
+        activity.runOnUiThread {
+            val c = androidx.core.view.WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+            c.isAppearanceLightStatusBars = light
+            c.isAppearanceLightNavigationBars = light
+        }
+        invoke.resolve()
+    }
+
+    /**
+     * Back button (DC-29 4.19): the page decides. It answers true when it closed something (a sheet, the drawer);
+     * anything else, also a page that is not ready, means "nothing open": [done] gets false and the activity leaves.
+     */
+    fun askPageBack(done: (Boolean) -> Unit) {
+        val v = page ?: return done(false)
+        v.post {
+            v.evaluateJavascript("(function(){try{return window.__tideBack?window.__tideBack():false}catch(e){return false}})()") { r -> done(r == "true") }
+        }
+    }
 
     /** A calendar file opened with or shared to Tide: event tide://share-in { uri, mime }. */
     fun shareIn(intent: Intent) { shareOf(intent)?.let { emit("share-in", it) } }

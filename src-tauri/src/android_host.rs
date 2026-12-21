@@ -19,13 +19,13 @@ pub fn init() -> TauriPlugin<Wry> {
         .setup(|app, api| {
             let handle = api.register_android_plugin("com.tide.app", "TidePlugin")?;
             app.manage(Host(handle));
-            // Kotlin events become window events (tide://android-back, tide://android-resume, tide://share-in).
+            // Kotlin events become window events (tide://android-resume, tide://android-insets, tide://share-in).
             // Registering waits for the plugin, so it runs off the main thread.
             let app = app.clone();
             std::thread::Builder::new().name("tide-android-events".into()).spawn(move || {
                 for (event, window_event) in [
-                    ("android-back", "tide://android-back"),
                     ("android-resume", "tide://android-resume"),
+                    ("android-insets", "tide://android-insets"),
                     ("share-in", "tide://share-in"),
                     ("network-state", ""), // WP 4: goes to the core as its network_state op (handled below, no window event)
                 ] {
@@ -192,4 +192,14 @@ pub fn share_file(app: &AppHandle, name: &str, text: &str) -> Result<(), String>
 #[allow(dead_code)] // used from WP 6/7/8
 pub fn open_battery_settings(app: &AppHandle) -> Result<(), String> {
     call_unit(app, "openBatterySettings", json!({}))
+}
+
+/// Light or dark icons in the status and navigation bar, following the page theme ("light" | "dark").
+pub fn set_system_bars(app: &AppHandle, theme: &str) -> Result<(), String> {
+    call_unit(app, "setSystemBars", json!({ "theme": theme }))
+}
+
+/// The last known window insets in dp: `{top, bottom, left, right, ime}`.
+pub fn insets(app: &AppHandle) -> Result<serde_json::Value, String> {
+    call(app, "insets", json!({}))
 }

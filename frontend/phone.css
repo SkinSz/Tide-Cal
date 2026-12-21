@@ -1,0 +1,419 @@
+/* Phone form of the calendar (DC-29). Everything here sits inside the one phone
+   query, the same text as PHONE_MQ in phone.ts; the desktop rules in style.css
+   stay as they are from 600 px up. The root size follows the system text size
+   (100 % of the WebView default), all text is rem, and every tappable control is
+   at least 48 x 48 CSS px (1 CSS px = 1 dp, to be confirmed on a device). */
+@media (max-width: 599px), (pointer: coarse) and (max-height: 499px) {
+  :root {
+    --inset-top: 0px;
+    --inset-bottom: 0px;
+    --inset-left: 0px;
+    --inset-right: 0px;
+    --inset-ime: 0px;
+    --safe-top: max(var(--inset-top), env(safe-area-inset-top, 0px));
+    --safe-bottom: max(var(--inset-bottom), env(safe-area-inset-bottom, 0px));
+    --safe-left: max(var(--inset-left), env(safe-area-inset-left, 0px));
+    --safe-right: max(var(--inset-right), env(safe-area-inset-right, 0px));
+  }
+  html {
+    font-size: 100%;
+    background: var(--bg);
+  }
+  body {
+    height: 100dvh;
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+    -webkit-text-size-adjust: 100%;
+  }
+  /* The status bar area is painted in the app bar colour (4.2d). */
+  body::before {
+    content: "";
+    display: block;
+    flex: none;
+    height: var(--safe-top);
+    margin-left: calc(-1 * var(--safe-left));
+    margin-right: calc(-1 * var(--safe-right));
+    background: var(--panel);
+  }
+
+  /* --- touch targets and pressed state (4.3) --- */
+  button,
+  [role="button"],
+  select,
+  input:not([type="text"]):not([type="hidden"]),
+  .day-row,
+  .coming-up-more,
+  .day-empty-new {
+    min-height: 48px;
+    min-width: 48px;
+    touch-action: manipulation;
+    font-size: 1rem;
+  }
+  /* A day cell is a seventh of the width: 48 px from 348 px of screen width upwards. */
+  .pday {
+    min-width: min(48px, calc((100vw - 12px) / 7));
+  }
+  button:active,
+  .pday:active,
+  .day-row:active {
+    background: var(--accent-soft);
+  }
+  button.primary:active {
+    filter: brightness(1.15);
+    background: var(--accent);
+  }
+  .day-row-allday:active {
+    background: var(--accent);
+    filter: brightness(1.15);
+  }
+  /* Lists and the grid are not selectable (a long press must not open a selection handle); fields are. */
+  input,
+  textarea {
+    user-select: text;
+  }
+  .day-row,
+  .pday {
+    -webkit-touch-callout: none;
+  }
+
+  /* --- app bar (4.4) --- */
+  #toolbar {
+    flex-wrap: wrap;
+    gap: 0;
+    padding: 0 4px;
+    min-height: 56px;
+  }
+  #toolbar #cal-label {
+    flex: 1 1 0;
+    min-width: min-content; /* replaces the desktop 170px minimum, which pushed the Next arrow to a second line; a word never breaks */
+    margin: 0;
+    padding: 0 4px;
+    font-size: 1.25rem;
+    line-height: 1.2;
+    overflow-wrap: break-word;
+  }
+  #toolbar .spacer,
+  #toolbar .seg {
+    display: none;
+  }
+  #toolbar button {
+    border-color: transparent;
+    padding: 0 8px;
+  }
+  #toolbar #btn-today {
+    padding: 0 4px; /* the app bar must fit one row at 320 dp */
+  }
+  #btn-menu {
+    position: relative;
+    font-size: 1.4rem;
+  }
+  #btn-menu.needs-attention::after {
+    content: "";
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--danger);
+  }
+  #btn-prev,
+  #btn-next {
+    font-size: 1.6rem;
+  }
+  .attention-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .attention-row button {
+    color: var(--danger);
+    border-color: var(--danger);
+  }
+  .attention-row .muted {
+    display: flex;
+    align-items: center;
+    min-height: 48px;
+  }
+
+  /* --- banners (4.18b) --- */
+  .service-notice,
+  .restore-banner {
+    max-height: 40vh;
+    overflow-y: auto;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  /* --- body (4.4h: free space under the last row for the round button) --- */
+  main {
+    padding: 0 0 calc(88px + var(--safe-bottom));
+  }
+  #calendar-grid.phone-body {
+    display: block;
+    height: auto;
+  }
+
+  /* --- month (4.5) --- */
+  .phone-weekdays {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 2px;
+    padding: 6px 0 2px;
+    text-align: center;
+    font-size: 0.72rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .phone-grid,
+  .phone-strip {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 2px;
+  }
+  .pday {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 2px;
+    padding: 4px 0;
+    background: var(--panel);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 1rem;
+  }
+  .pday-out {
+    background: var(--bg);
+  }
+  .pday-num {
+    font-size: 0.85rem;
+    line-height: 1.2;
+    color: var(--text);
+  }
+  .pday-wd {
+    font-size: 0.72rem;
+    line-height: 1;
+    color: var(--muted);
+  }
+  .pday-today {
+    border-color: var(--accent);
+  }
+  .pday-today .pday-num {
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .pday-selected {
+    background: var(--accent-soft);
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .pday-marks {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-height: 8px;
+  }
+  .mark-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .mark-bar {
+    width: 12px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+  .mark-more {
+    font-size: 0.72rem;
+    line-height: 1;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  /* --- week strip (4.6) --- */
+  .phone-strip {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    padding: 6px 0 2px;
+    background: var(--bg);
+  }
+
+  /* --- day lists and headings (4.7) --- */
+  .day-section {
+    padding: 0 12px;
+    scroll-margin-top: 5rem;
+  }
+  .day-heading {
+    display: flex;
+    align-items: center;
+    min-height: 48px;
+    margin: 0;
+    font-size: 0.85rem;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+  }
+  .day-heading-today {
+    color: var(--accent);
+  }
+  .day-empty {
+    margin: 0 0 4px;
+    font-size: 0.85rem;
+  }
+  .day-empty-new,
+  .coming-up-more {
+    color: var(--accent);
+    border-color: transparent;
+    background: transparent;
+  }
+  .coming-up-end {
+    margin: 12px 12px 0;
+    font-size: 0.85rem;
+  }
+  .coming-up-more {
+    margin: 0 12px;
+  }
+  .day-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    width: 100%;
+    margin-bottom: 4px;
+    padding: 8px 12px;
+    text-align: left;
+    background: var(--accent-soft);
+    border: none;
+    border-left: 3px solid var(--accent);
+    border-radius: 4px;
+  }
+  .day-row-allday {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+  .day-row-time {
+    flex: none;
+    min-width: 56px;
+    font-variant-numeric: tabular-nums;
+  }
+  .day-row-main {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .day-row-title {
+    overflow-wrap: anywhere;
+  }
+  .day-row-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.78rem;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .day-row-allday .day-row-sub {
+    color: inherit;
+  }
+  .day-row-sub svg {
+    width: 1em;
+    height: 1em;
+    vertical-align: -0.1em;
+  }
+  .first-start-card {
+    margin: 16px 12px 0;
+    padding: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .first-start-card p {
+    margin: 0 0 8px;
+  }
+  .first-start-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* --- the New control (4.4h): the one filled accent control --- */
+  #btn-new {
+    position: fixed;
+    right: calc(16px + var(--safe-right));
+    bottom: calc(16px + var(--safe-bottom));
+    z-index: 30;
+    width: 56px;
+    height: 56px;
+    min-width: 56px;
+    padding: 0;
+    border-radius: 50%;
+    font-size: 2rem;
+    line-height: 1;
+  }
+  #btn-new:disabled {
+    opacity: 0.55;
+  }
+
+  /* --- drawer (4.4f, 4.4g) --- */
+  #menu-drawer {
+    width: min(320px, 85vw);
+    max-width: none;
+    overflow-y: auto;
+    padding-top: calc(12px + var(--safe-top));
+    padding-bottom: calc(12px + var(--safe-bottom));
+  }
+  #menu-drawer .menu-section button {
+    min-height: 48px;
+    flex-wrap: wrap;
+    font-size: 1rem;
+  }
+  #menu-drawer .menu-section button.picked {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .menu-sub {
+    flex-basis: 100%;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .menu-status #sync-status {
+    display: block;
+    width: 100%;
+    min-height: 48px;
+    text-align: left;
+    white-space: normal;
+  }
+
+  /* --- the desktop dialogs, until their phone sheets exist: they must at least fit the screen --- */
+  dialog {
+    min-width: 0;
+    width: calc(100vw - 16px);
+    max-width: none;
+    max-height: calc(100dvh - 16px);
+    overflow: auto;
+    padding: 16px;
+  }
+  #event-dialog {
+    max-width: none;
+  }
+  .conflicts-dlg,
+  .devices-dlg {
+    min-width: 0;
+  }
+  .conflicts-layout {
+    flex-direction: column;
+  }
+}

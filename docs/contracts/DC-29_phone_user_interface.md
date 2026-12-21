@@ -1,6 +1,13 @@
 # TIDE DESIGN CONTRACT DC-29
 # Phone User Interface (Android, version 1)
 Status: APPROVED by project owner (2026-12-19)
+Changes in v4 (2026-12-21): implementation note, owner-approved behaviour
+  unchanged. The system back reaches the page as a call: the Android
+  shell runs window.__tideBack() in the page; the answer true means
+  handled, false (or no answer) means the shell leaves the app. No
+  tide://android-back event exists (4.19, OI-10). The 320 dp month cell
+  keeps a narrower minimum than 48 dp (7 cells must fit); TR-18 lists
+  it as an exemption.
 Changes in v3 (2026-12-19): design review for overview and ease of use.
   Owner chose Q6 A, Q7 A, Q8 A (D29-D31): a "coming up" list under the
   month (4.7), the Month/Week choice moved into the drawer (4.4g), pull
@@ -872,10 +879,12 @@ The desktop layout above the breakpoint is unchanged (D5).
 
 4.19 ANDROID BACK BUTTON AND GESTURE             (TD-149 4.3 row "Back")
 
-     The Kotlin activity forwards the system back as event
-     tide://android-back; the page decides:
+     The Kotlin activity forwards the system back by calling
+     window.__tideBack() in the page; the page decides and answers
+     true (handled) or false (not handled; a missing answer counts as
+     false):
 
-         on android-back:
+         on back:
            if a bottom sheet or a nested sheet is open:
                close the topmost one            # scope, details, import
            elif a full sheet is open:
@@ -1342,7 +1351,10 @@ bounds and content descriptions.
         360 x 800 and 320 x 640: for every screen in sections 4.4-4.17
         a screenshot is taken and `uiautomator dump` shows no node
         wider than the screen, no clipped text node, and all clickable
-        bounds at least 48 x 48 dp. TalkBack on: swipe-through of the
+        bounds at least 48 x 48 dp (exemption: a month-grid day cell at
+        320 dp may be narrower than 48 dp, 7 cells must fit; it is at
+        least 44 dp wide and stays at least 48 dp high). TalkBack on:
+        swipe-through of the
         calendar visits nodes in the order of 4.21a; every sheet takes
         focus on open and returns it on close.
   TR-19 emulator. Back: from each state in the table of 4.19, `adb
@@ -1425,7 +1437,7 @@ bounds and content descriptions.
         floating control, system bar colours). DESIGN.md says itself
         that Android "will need its own section".
   OI-10 TD-149 WP 3 interfaces named here: tide://android-insets,
-        set_system_bars, tide://android-back, tide://android-resume,
+        set_system_bars, window.__tideBack(), tide://android-resume,
         tide://open?event&start, scanner presence flag, text zoom.
   OI-11 The typed code: the code is the text of the QR payload (DC-05
         §5.1). WP 13 step 1 measures its length. If it is too long to
