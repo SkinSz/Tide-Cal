@@ -36,6 +36,7 @@ export interface IdentityMismatch {
 /** Write `data` to `path` through a temp file: write, fsync, rename. */
 export function writeFileAtomic(path: string, data: string | Uint8Array, mode = 0o600): void {
   const tmp = `${path}.tmp`;
+  try { unlinkSync(tmp); } catch { /* none, or not removable: openSync below reports what matters */ } // a leftover temp file would keep its old (maybe wider) mode: openSync(mode) only applies to new files
   const fd = openSync(tmp, "w", mode);
   try {
     writeFileSync(fd, data);

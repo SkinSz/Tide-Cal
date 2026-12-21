@@ -138,3 +138,23 @@ fn a2_failed_switch_is_reported_to_the_shell_with_its_cause_and_not_restarted() 
         sup.shutdown();
     }
 }
+
+/// TD-149 WP 4 (T-KEY): exit 79 (the key file is unusable) is reported once with its own cause and never restarted.
+#[test]
+fn wp4_unreadable_key_exit_79_is_not_restarted_and_gives_one_message() {
+    let guard = Scratch::new("key79");
+    let dir = guard.path();
+    let spawns = Arc::new(AtomicU32::new(0));
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let s2 = Arc::clone(&seen);
+    let events: Arc<dyn Fn(SupervisorEvent) + Send + Sync> = Arc::new(move |e| s2.lock().unwrap().push(format!("{e:?}")));
+    let sup = start(&dir, exits_n_times(crate::supervisor::EXIT_KEY_UNREADABLE as i32, 1, Arc::clone(&spawns)), 3, events);
+    let t0 = Instant::now();
+    while seen.lock().unwrap().is_empty() && t0.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(700)); // a restart or a second message would show up by now
+    assert_eq!(seen.lock().unwrap().as_slice(), ["SwitchFailed(KeyUnreadable)"]);
+    assert_eq!(spawns.load(Ordering::SeqCst), 1, "no restart");
+    sup.shutdown();
+}

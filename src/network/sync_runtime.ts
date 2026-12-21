@@ -8,7 +8,7 @@
 //   - host/connect session management over that carrier
 //   - pairing payload convenience helper
 import { createServer, connect, type Server, type Socket } from "node:net";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { networkInterfaces } from "node:os";
 import {
@@ -28,6 +28,8 @@ import {
   NoiseSessionTransport,
 } from "./noise_transport.ts";
 import { SYNC_IDLE_TIMEOUT_MS } from "../sync/sync_engine.ts";
+import { KeyUnreadableError } from "../persistence/identity_switch.ts";
+import { fsyncDir, writeFileAtomic } from "../persistence/restore_state.ts";
 
 const KEY_FILE = "device_identity.key";
 export const SYNC_DEFAULT_PORT = 47471;
@@ -57,18 +59,85 @@ export type SyncChannel = NoiseTransportHandle;
 // Identity bootstrap
 // ---------------------------------------------------------------------------
 
-/** Load or create this installation's Ed25519 identity (0600 key file). */
+const KEY_PERMANENT_READ_ERRORS: ReadonlySet<string> = new Set(["EACCES", "EISDIR", "ELOOP", "ENOTDIR"]);
+
+/**
+ * Load or create this installation's Ed25519 identity (0600 key file).
+ * A missing file is a first start: the key is written through a temp file, fsynced and renamed, so a crash leaves
+ * either no key or a complete one. A file that exists but cannot be read, or is not exactly one 32-byte seed, is an
+ * error (KeyUnreadableError, exit 79): the identity is never replaced silently.
+ */
 export function loadOrCreateIdentity(dataDir: string): DeviceIdentity {
   const path = join(dataDir, KEY_FILE);
-  if (existsSync(path)) {
-    return identityFromPrivateKey(new Uint8Array(readFileSync(path)));
+  let bytes: Buffer | null = null;
+  try {
+    bytes = readFileSync(path);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      // Permanent causes only become exit 79. Everything else (EBUSY/EPERM: a virus scanner or another program holds
+      // the file for a moment on Windows; EMFILE/ENFILE/EAGAIN: busy system; EIO: may pass) is an ordinary start failure,
+      // which the shell restarts a few times and then reports, as before.
+      if (code !== undefined && KEY_PERMANENT_READ_ERRORS.has(code)) {
+        throw new KeyUnreadableError(`The key file ${path} cannot be read (${code}). Nothing was changed.`);
+      }
+      throw e;
+    }
+  }
+  if (bytes !== null) {
+    if (bytes.length !== 32) {
+      throw new KeyUnreadableError(`The key file ${path} is damaged (${bytes.length} bytes instead of 32). Nothing was changed.`);
+    }
+    return identityFromPrivateKey(new Uint8Array(bytes));
   }
   const id = generateIdentity();
-  writeFileSync(path, Buffer.from(id.privateKey), { mode: 0o600 });
+  writeFileAtomic(path, id.privateKey, 0o600);
+  fsyncDir(dataDir);
   // NOTE(key custody): OS-keystore binding is a tracked pre-ship requirement;
   // until then the raw seed lives next to the DB with restrictive mode.
   return id;
 }
+
+// ---------------------------------------------------------------------------
+// Network state (TD-149 WP 4): the platform tells the core whether it may dial.
+// ---------------------------------------------------------------------------
+
+interface NetworkState {
+  wifi: boolean;
+  ipv4: string | null;
+}
+let network: NetworkState = initialNetwork();
+let dialSockets = 0;
+
+function initialNetwork(): NetworkState {
+  // Desktop leaves the variable unset and may dial at once; Android starts with "none" until the first report.
+  return { wifi: process.env.TIDE_NETWORK_INITIAL !== "none", ipv4: null };
+}
+
+/** Test seam: forget what the platform reported and read the environment again. */
+export function resetNetworkState(): void {
+  network = initialNetwork();
+  dialSockets = 0;
+}
+
+/** Stores the platform report; returns whether dialling was allowed before it. */
+export function setNetworkState(wifi: boolean, ipv4: string | null): boolean {
+  const before = network.wifi;
+  network = { wifi, ipv4 };
+  return before;
+}
+
+/** False when the platform said there is no Wi-Fi (or has not said yet and TIDE_NETWORK_INITIAL=none): no outgoing connection. */
+export function networkAllowsDial(): boolean {
+  return network.wifi;
+}
+
+/** Debug seam: how many outgoing sockets connectSync really opened since the start (or the last reset). */
+export function dialSocketCount(): number {
+  return dialSockets;
+}
+
+export const NO_NETWORK_TEXT = "No Wi-Fi connection, so Tide did not try to reach the other device.";
 
 // ---------------------------------------------------------------------------
 // TCP framing
@@ -482,6 +551,8 @@ export async function connectSync(
   signal?: AbortSignal,
 ): Promise<InboundSession> {
   signal?.throwIfAborted(); // an attempt given up before it started opens no socket
+  if (!network.wifi) throw new Error(NO_NETWORK_TEXT); // the one choke point of every outgoing connection
+  dialSockets++;
   const sock = await new Promise<Socket>((resolve, reject) => {
     const s = connect({ host, port }, () => resolve(s));
     s.once("error", reject);
@@ -650,7 +721,7 @@ export function makePairingPayload(
     v: 2,
     device_id: identity.deviceId,
     public_key: Buffer.from(identity.publicKey).toString("base64"),
-    connect: { ip: localIpHint(), port },
+    connect: { ip: network.ipv4 ?? localIpHint(), port },
     // DC-28 P5: no "name" — the code travels through screens/clipboards.
   };
 }

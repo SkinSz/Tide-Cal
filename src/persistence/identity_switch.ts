@@ -20,6 +20,8 @@ export const EXIT_SWITCH_FAILED = 76;
 export const EXIT_JOURNAL_DAMAGED = 77;
 /** Tide's own small files (warning marker, high-water file) could not be written at start-up. Not restarted in a loop. */
 export const EXIT_FILES_LOCKED = 78;
+/** The key file exists but cannot be read or has the wrong length: it is never replaced silently. Not restarted in a loop. */
+export const EXIT_KEY_UNREADABLE = 79;
 
 export const JOURNAL_MISMATCH_TEXT = "identity switch journal does not match this installation";
 export const NO_PEER_TEXT = "Pair another device first. Start fresh gets your calendar back from your other devices.";
@@ -33,8 +35,17 @@ export class SwitchError extends Error {
   }
 }
 
+/** The identity key file is there but cannot be used (unreadable, or not exactly one 32-byte seed). */
+export class KeyUnreadableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "KeyUnreadableError";
+  }
+}
+
 /** The exit code the service leaves with for a failed start-up step, by cause (design n6). */
 export function exitCodeFor(e: unknown): number {
+  if (e instanceof KeyUnreadableError) return EXIT_KEY_UNREADABLE;
   if (e instanceof SwitchError && e.kind === "journal") return EXIT_JOURNAL_DAMAGED;
   return EXIT_SWITCH_FAILED;
 }

@@ -23,9 +23,14 @@ interface PeerDiscovery {
  * Steps: ping (the core is up), list_paired_devices, feed discovered peers as mdns_event notifications (the format of
  * sidecar.rs notify_mdns_event; with nothing found the core dials its last-known endpoints), sync_now per peer, all
  * inside the budget.
- * Not sent: network_state. The core has no such op before WP 4; WP 4 adds the send at the marked place below.
+ * network_state {wifi, ipv4} is sent right after ping, before anything can dial (the core starts as "no Wi-Fi").
+ * `network` is null only in tests that do not care.
  */
-class HeadlessSync(private val send: (ByteArray) -> Unit, private val discovery: PeerDiscovery?) {
+class HeadlessSync(
+    private val send: (ByteArray) -> Unit,
+    private val discovery: PeerDiscovery?,
+    private val network: (() -> Wifi.State)? = null,
+) {
     companion object {
         const val TAG = "TideHeadless"
         const val DISCOVERY_MAX_MS = 4000L
@@ -72,7 +77,11 @@ class HeadlessSync(private val send: (ByteArray) -> Unit, private val discovery:
         fun aborted() = abortedWhy
         val ping = call("ping", JSONObject(), deadline)
         if (ping?.optBoolean("ok") != true) return Result(0, 0, aborted() == null, aborted())
-        // WP 4: send network_state {wifi, ipv4} here once the core has the op.
+        network?.let { n ->
+            val w = n()
+            val r = call("network_state", JSONObject().put("wifi", w.connected).put("ipv4", w.ipv4 ?: JSONObject.NULL), deadline)
+            if (r?.optBoolean("ok") != true) return Result(0, 0, r == null && aborted() == null, aborted())
+        }
         val list = call("list_paired_devices", JSONObject(), deadline)
         val devices = list?.optJSONObject("result")?.optJSONArray("devices")
         val ids = (0 until (devices?.length() ?: 0)).map { devices!!.getJSONObject(it) }

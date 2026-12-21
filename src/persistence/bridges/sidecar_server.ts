@@ -36,6 +36,8 @@ import {
   loadOrCreateIdentity,
   serveSync,
   connectSync,
+  networkAllowsDial,
+  setNetworkState,
   SYNC_DEFAULT_PORT,
   type InboundSession,
 } from "../../network/sync_runtime.ts";
@@ -75,6 +77,8 @@ import { runStartupAudit } from "../storage_bounds.ts";
 declare const __TIDE_DEBUG_SEAMS__: boolean;
 import { createReminderRuntime, REMINDER_CHECK_INTERVAL_MS } from "../../application/reminder_runtime.ts";
 import { deliverMessage, deliverNotification } from "../../application/notification_delivery.ts";
+import { isIPv4 } from "node:net";
+import { FIRES_DEFAULT_LIMIT, refreshReminderHost } from "../../application/reminder_host.ts";
 import { AttentionNotifier } from "../../application/attention_notifier.ts";
 // Smoke-test fix (2026-09-03): reminders on series events fired against the
 // BASE row's stored instant only — a reminder set on any occurrence chip
@@ -129,6 +133,8 @@ import {
   EXIT_FILES_LOCKED,
   NO_PEER_TEXT,
   exitCodeFor,
+  EXIT_KEY_UNREADABLE,
+  KeyUnreadableError,
   rollForward,
   SwitchError,
   upFrontChecks,
@@ -1458,6 +1464,11 @@ function requireEventId(raw: unknown, op: string): string {
   return raw;
 }
 
+/** The folder of the database: where the key, the markers and the reminder files live (as in main()). */
+function dataDirOf(core: EventCore): string {
+  return process.env.TIDE_DATA_DIR ?? core.dbPath.replace(/[/\\][^/\\]+$/, "");
+}
+
 /** Dispatcher ops that write local changes (DC-13 §3.1 local-change trigger). */
 const LOCAL_WRITE_OPS: ReadonlySet<string> = new Set([
   "create_event", "update_event", "delete_event", "set_reminder", "clear_reminder",
@@ -1475,6 +1486,16 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
     switch (op) {
       case "ping":
         return { pong: true, device_id: core.selfDeviceId };
+      // TD-149 WP 4: the next fires for a host that delivers them itself (Android). Imports the delivered keys first,
+      // writes <dataDir>/reminder_fires.json, then answers with the same list.
+      case "reminders_upcoming": {
+        if (typeof args.now_ms !== "number" || !Number.isFinite(args.now_ms)) fail("reminders_upcoming: args.now_ms must be a number");
+        const limit = args.limit === undefined || args.limit === null ? FIRES_DEFAULT_LIMIT : args.limit;
+        if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 1000) {
+          fail("reminders_upcoming: args.limit must be an integer from 1 to 1000");
+        }
+        return { fires: refreshReminderHost(core.db, dataDirOf(core), Math.trunc(args.now_ms as number), limit as number) };
+      }
       // DC-18 §5: export_ics is its own typed surface op (NOT part of the
       // sync_op allow-list semantics — registered here and in lib.rs's
       // ALLOWED list for the passthrough, mirroring the event-CRUD pattern).
@@ -2447,7 +2468,16 @@ function main(): void {
     console.error(`[tide] cannot start: ${msg}`);
     process.exit(exitCodeFor(e));
   }
-  const syncIdentity = loadOrCreateIdentity(dataDir);
+  let syncIdentity: ReturnType<typeof loadOrCreateIdentity>;
+  try {
+    syncIdentity = loadOrCreateIdentity(dataDir);
+  } catch (e) {
+    // The key file is there but unusable: never replaced, the shell says what to do (exit 79, no restart loop).
+    // Any other error (a brief lock, a failed first write) exits 1 so the shell restarts as before; 76 would say
+    // "start fresh failed" to someone who never started fresh.
+    console.error(`[tide] cannot start: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(e instanceof KeyUnreadableError ? EXIT_KEY_UNREADABLE : 1);
+  }
   console.error(`[tide] build ${getBuildInfo().label}`);
   const core = new EventCore(dbPath, syncIdentity.deviceId, { silentDefaultCalendar: switched });
   const restore = new RestoreState(dataDir);
@@ -2496,6 +2526,7 @@ function main(): void {
   // responses (one write per line, so lines never interleave). Count only:
   // no titles, entity ids or device ids (TR-3).
   sync.onDataChanged = (applied) => {
+    refreshFires();
     process.stdout.write(dataChangedNoticeLine(applied) + "\n");
   };
   // Owner 2026-11-23: desktop notification when NEW conflicts or sync errors
@@ -2525,6 +2556,16 @@ function main(): void {
   const attentionTimer = setInterval(() => attention.check(), 60_000);
   attentionTimer.unref();
   const dispatch = makeDispatcher(core);
+  // TD-149 WP 4: the host (Android alarm) delivers reminders; the core only keeps the fire list current.
+  const hostReminders = process.env.TIDE_REMINDER_DELIVERY === "host";
+  const refreshFires = (): void => {
+    if (!hostReminders) return;
+    try {
+      refreshReminderHost(core.db, dataDir, Date.now());
+    } catch (e) {
+      console.error("[tide] reminder fire list not written:", e instanceof Error ? e.message : String(e));
+    }
+  };
   // DC-21 D2: ONE endpoint cache; declared before the sync dispatcher so the
   // sync_endpoints op (bug #1b) resolves against the same cache the
   // mdns_event/mdns_snapshot notifications feed.
@@ -2532,6 +2573,8 @@ function main(): void {
   // DC-20: the scheduler runtime handle is registered when main() wires the
   // runtime (below); update_settings live-applies S1-S3 through it.
   let schedulerHandle: ReturnType<typeof startSchedulerRuntime> | null = null;
+  // Set once the scheduler exists (see runStartupSync); network_state before that cannot arrive: no request is read yet.
+  let onNetworkState: ((wifi: boolean, ipv4: string | null) => void) | null = null;
   const syncDispatch = makeSyncDispatcher(sync, core, {
     endpointCache,
     exclusive: (id, fn) => (schedulerHandle ? schedulerHandle.runExclusive(id, fn) : fn()),
@@ -2540,7 +2583,10 @@ function main(): void {
   // remote changes arrive through sync sessions and never pass here (no ping-pong). Reads never arm.
   const afterLocalWrite = (op: string, result: unknown): unknown => {
     if (!LOCAL_WRITE_OPS.has(op)) return result;
-    const arm = (): void => schedulerHandle?.onLocalChange();
+    const arm = (): void => {
+      schedulerHandle?.onLocalChange();
+      refreshFires();
+    };
     if (result instanceof Promise) return result.then((r) => (arm(), r));
     arm();
     return result;
@@ -2648,6 +2694,17 @@ function main(): void {
       if (appeared) schedulerHandle?.onPeerDiscovered(deviceId);
       return { applied: true };
     }
+    // TD-149 WP 4: the platform reports Wi-Fi. Without it nothing dials; the first wifi:true runs the start-up pass.
+    if (op === "network_state") {
+      const a = args as { wifi?: unknown; ipv4?: unknown };
+      if (typeof a.wifi !== "boolean") fail("network_state: args.wifi must be a boolean");
+      const ip = a.ipv4 === undefined ? null : a.ipv4;
+      if (ip !== null && (typeof ip !== "string" || !isIPv4(ip))) {
+        fail("network_state: args.ipv4 must be a dotted IPv4 address or null");
+      }
+      onNetworkState?.(a.wifi as boolean, ip as string | null);
+      return {};
+    }
     if (op === "mdns_snapshot") {
       // DC-21 §3.2(b): one-shot cache seed at sidecar start (§5.1/§6.3).
       // Rust returns its current browse cache; entries are prefiltered here.
@@ -2703,19 +2760,25 @@ function main(): void {
   // the delivered-once guard is the local table delivered_reminders, so it survives a restart.
   // TIDE_REMINDER_TICK_MS overrides ONLY the check interval (test seam); the label rule keeps its
   // fixed 30 s window.
-  const reminderRuntime = createReminderRuntime({
-    db: core.db,
-    now: Date.now,
-    deliver: deliverNotification,
-  });
-  // §3.2: initial check immediately at start.
-  reminderRuntime.tick();
-  const tickOverride = Number(process.env.TIDE_REMINDER_TICK_MS);
-  const reminderTimer = setInterval(
-    () => reminderRuntime.tick(),
-    Number.isFinite(tickOverride) && tickOverride > 0 ? tickOverride : REMINDER_CHECK_INTERVAL_MS,
-  );
-  void reminderTimer; // cleared implicitly at process exit
+  // TD-149 WP 4: with TIDE_REMINDER_DELIVERY=host there is no runtime, no first check, no timer and no delivery tool:
+  // the host delivers, the core imports what it delivered and writes the next fires (refreshFires).
+  let reminderTimer: ReturnType<typeof setInterval> | undefined;
+  if (hostReminders) {
+    refreshFires();
+  } else {
+    const reminderRuntime = createReminderRuntime({
+      db: core.db,
+      now: Date.now,
+      deliver: deliverNotification,
+    });
+    // §3.2: initial check immediately at start.
+    reminderRuntime.tick();
+    const tickOverride = Number(process.env.TIDE_REMINDER_TICK_MS);
+    reminderTimer = setInterval(
+      () => reminderRuntime.tick(),
+      Number.isFinite(tickOverride) && tickOverride > 0 ? tickOverride : REMINDER_CHECK_INTERVAL_MS,
+    );
+  }
 
   const schedulerRuntime = startSchedulerRuntime({
     now: () => Date.now(),
@@ -2725,8 +2788,8 @@ function main(): void {
     listPeers: () => {
       // pkg10 review F6: ONE query per decision pass, not N+1.
       const peers = listTrustedPeers(core.db);
-      // A2 (design 2.2, n1): a paused device dials nobody.
-      if (sync.isPaused()) return [];
+      // A2 (design 2.2, n1): a paused device dials nobody. TD-149 WP 4: neither does a device without Wi-Fi.
+      if (sync.isPaused() || !networkAllowsDial()) return [];
       return peers.map((p) => ({
         deviceId: p.device_id,
         candidates: candidatesForPeer(endpointCache, p),
@@ -2743,10 +2806,24 @@ function main(): void {
   schedulerHandle = schedulerRuntime;
   // DC-13 §3.1 startup: sync every trusted peer once (a paused device dials nobody; the pause only ends with
   // a restart, which runs this pass again).
-  schedulerRuntime.onStartup();
+  // TD-149 WP 4: without Wi-Fi (Android until the first network_state) the start-up pass waits for the first wifi:true.
+  let startupDone = false;
+  const runStartupSync = (): void => {
+    if (startupDone || !networkAllowsDial()) return;
+    startupDone = true;
+    schedulerRuntime.onStartup();
+  };
+  onNetworkState = (wifi, ipv4) => {
+    const wasUp = setNetworkState(wifi, ipv4);
+    console.error(`[tide] network_state wifi=${wifi} ipv4=${ipv4 ?? "none"}`);
+    // The first wifi:true runs the start-up pass; later false -> true changes use the scheduler's network trigger.
+    if (!startupDone) runStartupSync();
+    else if (wifi && !wasUp) schedulerRuntime.onNetworkChange();
+  };
+  runStartupSync();
   // A2 (design 2.3 step 1): Start fresh stops the timers and the scheduler, then the exit follows the reply.
   sync.quiesce = () => {
-    clearInterval(reminderTimer);
+    if (reminderTimer !== undefined) clearInterval(reminderTimer);
     clearInterval(attentionTimer);
     schedulerRuntime.stop();
   };

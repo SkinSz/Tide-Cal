@@ -189,21 +189,23 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-153 | Android core: rare exit-signal, crash-log and wrong-folder message gaps | FIXED | TD-149 |
 | TD-154 | A reminder that fails after a successful create reports the whole save as failed; a retry makes a duplicate | OPEN | - |
 | TD-155 | Failed loads, deletes and drag moves give no visible message; a series save cut off midway is saved in part | OPEN | TD-152 |
+| TD-156 | Android: no signal re-arms the reminder alarm after the core rewrites the fire list | OPEN | TD-149 |
+| TD-157 | Android host reminder mode never clears old delivered-reminder records | FIXED | TD-149 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 81 |
+| FIXED | 82 |
 | FIXED (reduced form) | 3 |
-| OPEN | 42 |
+| OPEN | 43 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **154** |
+| **Total** | **156** |
 
 ---
 
@@ -1432,3 +1434,15 @@ Count per status:
 - **Title:** Found by the 0.2.1 hotfix review (TD-152); present before it, not made worse by it. (a) When loading appointments fails, the calendar shows an empty grid with no message (`frontend/calendar.ts` around 126-133); the reload after a service restart repairs it, but meanwhile a user may think the data is gone. (b) A failed delete with the Del key and a failed drag move only write to the log (`calendar.ts` around 419, 638, 659); the appointment stays where it was. (c) A save of a repeating appointment takes several steps (`frontend/dialog.ts` around 999-1100); if the background service stops between them, only part is saved.
 - **Priority:** 4/10 — MEDIUM (no silent loss, but confusing; (c) can leave a half-applied edit)
 - **Status:** OPEN.
+
+## TD-156 — Android: no signal re-arms the reminder alarm after the fire list changes
+- **ID:** TD-156
+- **Title:** In host reminder mode the core rewrites `reminder_fires.json` at start, after local writes, after synced changes and on every `reminders_upcoming` call, but nothing tells the Android side to re-arm its single exact alarm from the new file. Until WP 7 adds that trigger (a `reminders_updated` notice or the shell re-arming after the call), a reminder added after the last arm fires only when an earlier alarm, a boot or a time change re-arms.
+- **Priority:** 6/10 — MEDIUM (Android not shipped; must close in WP 7 before reminders are offered)
+- **Status:** OPEN.
+
+## TD-157 — Android host reminder mode never clears old delivered-reminder records
+- **ID:** TD-157
+- **Title:** On desktop the reminder tick removes records of ended or deleted events (`removeObsolete`). In host mode there is no tick, so `delivered_reminders` only grows. Small rows; grows with every reminder ever shown.
+- **Priority:** 2/10 — LOW
+- **Status:** FIXED. `refreshReminderHost` now calls the same cleanup (`removeObsoleteDelivered`, shared with the tick) on every refresh.

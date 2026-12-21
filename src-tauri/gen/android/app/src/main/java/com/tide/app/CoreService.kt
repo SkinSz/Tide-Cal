@@ -50,7 +50,7 @@ class CoreService : Service() {
     private var toCore: FileOutputStream? = null
     private val stderrTail = ArrayDeque<String>()
     private val stopping = AtomicBoolean(false)
-    private val headless by lazy { HeadlessSync({ toCoreQ.add(it) }, NsdDiscovery(this)) }
+    private val headless by lazy { HeadlessSync({ toCoreQ.add(it) }, NsdDiscovery(this), { Wifi.state(this) }) }
     /** Jobs inside headlessSync and the shell-EOF stop that waits for them; both under lifeLock. */
     private val lifeLock = Any()
     private var jobs = 0
@@ -112,6 +112,7 @@ class CoreService : Service() {
         val env = mapOf(
             "TIDE_DB_PATH" to File(dataDir, "tide-domain.db").path, "TIDE_DATA_DIR" to dataDir.path,
             "TIDE_SQLITE_BINDING" to "1", "TIDE_NETWORK_INITIAL" to "none", "TIDE_NOTIFY_ATTENTION" to "0",
+            "TIDE_REMINDER_DELIVERY" to "host", "TIDE_PLATFORM" to "android",
             "TIDE_FD_IN" to pIn[0].toString(), "TIDE_FD_OUT" to pOut[1].toString(), "TIDE_FD_ERR" to pErr[1].toString(),
             "TIDE_SIDECAR_PATH" to File(bundle, "core/sidecar.mjs").path, "TIDE_SQLITE_LIB" to "$lib/libbetter_sqlite3.so",
             "TIDE_TZ" to TimeZone.getDefault().id, "HOME" to filesDir.path,

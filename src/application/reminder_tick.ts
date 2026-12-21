@@ -237,3 +237,21 @@ export function computeDueReminders(
   // tick; only fires that are DUE NOW are delivered (smoke-test bug 2026-09-04).
   return filterDelivered(schedule, delivered).filter((f) => f.fire_at_ms <= nowMs);
 }
+
+/**
+ * The next fires for a platform that delivers them itself (Android alarm): the same schedule as the tick, minus
+ * delivered keys, ascending, at most `limit`. Includes fires already due and not yet delivered (labelled missed).
+ */
+export function computeUpcomingReminders(
+  db: Database.Database,
+  nowMs: number,
+  delivered: Set<string>,
+  limit: number,
+  onProblem?: (p: TickProblem) => void,
+  onTimeFromMs?: number,
+): ScheduledFire[] {
+  const schedule = buildTickSchedule(db, nowMs, null, onProblem, onTimeFromMs);
+  return filterDelivered(schedule, delivered)
+    .sort((a, b) => a.fire_at_ms - b.fire_at_ms || (a.key < b.key ? -1 : 1))
+    .slice(0, limit);
+}

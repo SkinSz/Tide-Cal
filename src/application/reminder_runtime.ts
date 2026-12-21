@@ -22,6 +22,29 @@ export interface ReminderRuntimeDeps {
   log?: (line: string) => void;
 }
 
+/**
+ * B.2 (also used by the host-delivery mode, which has no runtime): drop delivered records of ended occurrences and of
+ * deleted appointments, and the first-seen notes of the same moments (C.6). Returns the schedule keys removed.
+ */
+export function removeObsoleteDelivered(db: Database.Database, nowMs: number): string[] {
+  const rows = db.prepare("SELECT schedule_key, event_id, ends_at_ms FROM delivered_reminders").all() as Array<{
+    schedule_key: string; event_id: string; ends_at_ms: number;
+  }>;
+  const exists = db.prepare("SELECT 1 FROM events WHERE event_id = ?");
+  const del = db.prepare("DELETE FROM delivered_reminders WHERE schedule_key = ?");
+  const removed: string[] = [];
+  for (const r of rows) {
+    if (r.ends_at_ms <= nowMs || exists.get(r.event_id) === undefined) {
+      del.run(r.schedule_key);
+      removed.push(r.schedule_key);
+    }
+  }
+  db.prepare(
+    "DELETE FROM reminder_first_seen WHERE ends_at_ms <= ? OR event_id NOT IN (SELECT event_id FROM events)",
+  ).run(nowMs);
+  return removed;
+}
+
 export function createReminderRuntime(deps: ReminderRuntimeDeps): { tick(): void; startedAtMs: number } {
   const { db, now } = deps;
   const log = deps.log ?? ((line: string): void => console.error(line));
@@ -39,22 +62,7 @@ export function createReminderRuntime(deps: ReminderRuntimeDeps): { tick(): void
 
   /** B.2: drop records of ended occurrences and of deleted appointments. */
   const removeObsolete = (nowMs: number): void => {
-    const rows = db.prepare("SELECT schedule_key, event_id, ends_at_ms FROM delivered_reminders").all() as Array<{
-      schedule_key: string; event_id: string; ends_at_ms: number;
-    }>;
-    const exists = db.prepare("SELECT 1 FROM events WHERE event_id = ?");
-    const del = db.prepare("DELETE FROM delivered_reminders WHERE schedule_key = ?");
-    for (const r of rows) {
-      if (r.ends_at_ms <= nowMs || exists.get(r.event_id) === undefined) {
-        del.run(r.schedule_key);
-        guard.delete(r.schedule_key);
-      }
-    }
-    // DC-22 C.6: the same moments remove a first-seen note (occurrence ended, appointment deleted).
-    // Only removes: the runtime never writes a note.
-    db.prepare(
-      "DELETE FROM reminder_first_seen WHERE ends_at_ms <= ? OR event_id NOT IN (SELECT event_id FROM events)",
-    ).run(nowMs);
+    for (const key of removeObsoleteDelivered(db, nowMs)) guard.delete(key);
   };
 
   const tick = (): void => {

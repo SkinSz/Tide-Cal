@@ -27,12 +27,17 @@ pub fn init() -> TauriPlugin<Wry> {
                     ("android-back", "tide://android-back"),
                     ("android-resume", "tide://android-resume"),
                     ("share-in", "tide://share-in"),
-                    ("network-state", ""), // WP 4: becomes the core's network_state op; nothing consumes it yet
+                    ("network-state", ""), // WP 4: goes to the core as its network_state op (handled below, no window event)
                 ] {
                     let a = app.clone();
                     let ch = tauri::ipc::Channel::<serde_json::Value>::new(move |body| {
-                        if !window_event.is_empty() {
-                            let payload: serde_json::Value = body.deserialize().unwrap_or(json!({}));
+                        let payload: serde_json::Value = body.deserialize().unwrap_or(json!({}));
+                        if window_event.is_empty() {
+                            // network-state: {connected, ipv4}
+                            let wifi = payload.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let ipv4 = payload.get("ipv4").and_then(|v| v.as_str()).map(String::from);
+                            network_changed(&a, wifi, ipv4);
+                        } else {
                             let _ = a.emit(window_event, payload);
                         }
                         Ok(())
@@ -48,6 +53,42 @@ pub fn init() -> TauriPlugin<Wry> {
             Ok(())
         })
         .build()
+}
+
+/// What the platform last said about Wi-Fi, and a lock so the pushes to the core go out one at a time, each carrying
+/// the newest report (a late thread can never put an older state after a newer one).
+static LATEST_NETWORK: std::sync::Mutex<Option<(bool, Option<String>)>> = std::sync::Mutex::new(None);
+static NETWORK_PUSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn push_latest_network(app: &AppHandle) {
+    let _one_at_a_time = NETWORK_PUSH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((wifi, ipv4)) = LATEST_NETWORK.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    // No core yet: it starts as "no Wi-Fi" and `push_current_network` runs when it is up.
+    let Some(sc) = app.try_state::<crate::SidecarState>() else { return };
+    let Ok(core) = crate::sidecar_handle(&sc) else { return };
+    match core.call("network_state", json!({ "wifi": wifi, "ipv4": ipv4 })) {
+        Ok(_) => log::info!("network_state sent to the core: wifi={wifi}"),
+        Err(e) => log::warn!("network_state not delivered to the core: {e}"),
+    }
+}
+
+/// A report from the platform (the plugin event "network-state"). Sent from its own thread: the callback must not block.
+fn network_changed(app: &AppHandle, wifi: bool, ipv4: Option<String>) {
+    *LATEST_NETWORK.lock().unwrap_or_else(|e| e.into_inner()) = Some((wifi, ipv4));
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("tide-network-state".into()).spawn(move || push_latest_network(&app));
+}
+
+/// Called when the core is up: asks the platform for the current state and tells the core (it started as "no Wi-Fi").
+/// Blocks on the plugin: never call it from the main thread.
+pub fn push_current_network(app: &AppHandle) {
+    match wifi_state(app) {
+        Ok(w) => {
+            *LATEST_NETWORK.lock().unwrap_or_else(|e| e.into_inner()) = Some((w.connected, w.ipv4));
+            push_latest_network(app);
+        }
+        Err(e) => log::warn!("cannot read the network state: {e}"),
+    }
 }
 
 fn host(app: &AppHandle) -> Result<tauri::State<'_, Host>, String> {
@@ -80,7 +121,6 @@ fn call_unit(app: &AppHandle, cmd: &str, args: serde_json::Value) -> Result<(), 
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
-#[allow(dead_code)] // used from WP 6/7/8
 pub struct WifiState {
     pub connected: bool,
     pub ipv4: Option<String>,
@@ -92,7 +132,6 @@ struct Posted {
 }
 
 /// Transport Wi-Fi only; `ipv4` is the first IPv4 address of the link.
-#[allow(dead_code)] // used from WP 6/7/8
 pub fn wifi_state(app: &AppHandle) -> Result<WifiState, String> {
     call(app, "wifiState", json!({}))
 }

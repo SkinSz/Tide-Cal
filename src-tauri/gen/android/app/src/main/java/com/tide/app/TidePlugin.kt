@@ -111,12 +111,8 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
     }
 
     private fun wifi(): JSObject {
-        val n = cm.activeNetwork
-        val caps = n?.let { cm.getNetworkCapabilities(it) }
-        val connected = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        val ip = if (connected) cm.getLinkProperties(n)?.linkAddresses?.map { it.address }
-            ?.firstOrNull { it is java.net.Inet4Address }?.hostAddress else null
-        return JSObject().put("connected", connected).put("ipv4", ip ?: JSONObject.NULL)
+        val w = Wifi.state(ctx)
+        return JSObject().put("connected", w.connected).put("ipv4", w.ipv4 ?: JSONObject.NULL)
     }
 
     override fun onNewIntent(intent: Intent) { shareIn(intent) }

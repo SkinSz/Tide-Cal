@@ -231,6 +231,11 @@ export function deliverMessage(
     }
     return;
   }
+  // TD-149 WP 4: on Android the host (alarm receiver) is the only deliverer; the core never spawns a desktop tool.
+  if (process.env.TIDE_PLATFORM === "android") {
+    onResult(false);
+    return;
+  }
   let settled = false;
   const settle = (ok: boolean): void => {
     if (!settled) {

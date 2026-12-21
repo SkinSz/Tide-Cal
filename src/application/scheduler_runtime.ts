@@ -269,6 +269,11 @@ export class SchedulerRuntime {
     this.consume(this.scheduler.onStartup(), { manual: false });
   }
 
+  /** DC-13 §3.4 Wi-Fi came back (TD-149 WP 4, from network_state): immediate attempt, backoff-bounded. */
+  onNetworkChange(): void {
+    this.consume(this.scheduler.onNetworkChange(), { manual: false });
+  }
+
   /** DC-21 peer discovery: a trusted peer appeared; sync that peer only (per-peer lock/backoff/cap coalesce). */
   onPeerDiscovered(deviceId: string): void {
     if (this.stopped) return;
@@ -360,6 +365,7 @@ export interface SchedulerRuntimeHandle {
   manualSyncNow(): void;
   onLocalChange(): void;
   onStartup(): void;
+  onNetworkChange(): void;
   runExclusive<T>(deviceId: string, fn: () => Promise<T>): Promise<T>;
   onPeerDiscovered(deviceId: string): void;
   stop(): void;
@@ -395,6 +401,7 @@ export function startSchedulerRuntime(deps: {
     manualSyncNow: () => runtime.manualSyncNow(),
     onLocalChange: () => runtime.onLocalChange(),
     onStartup: () => runtime.onStartup(),
+    onNetworkChange: () => runtime.onNetworkChange(),
     runExclusive: (id, fn) => runtime.runExclusive(id, fn),
     onPeerDiscovered: (id) => runtime.onPeerDiscovered(id),
     stop: () => runtime.stop(),

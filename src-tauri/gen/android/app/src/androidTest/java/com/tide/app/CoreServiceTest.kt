@@ -464,6 +464,62 @@ class CoreServiceTest {
         assertTrue(shell("logcat -d -s TideReminders:I"), shell("logcat -d -s TideReminders:I").contains("posted=0"))
     }
 
+    /** WP 4: the core runs with the host env (TIDE_REMINDER_DELIVERY=host, TIDE_PLATFORM=android) and takes network_state. */
+    @Test fun theCoreTakesNetworkStateAndNeverDeliversReminders() {
+        assertTrue(client!!.start())
+        val c = nextChannel()
+        c.call("ping")
+        val r = c.call("network_state", """{"wifi":true,"ipv4":"10.0.2.15"}""")
+        assertTrue(r.toString(), r.getJSONObject("result").length() == 0)
+        val bad = c.answer(c.send("network_state", """{"wifi":"yes"}"""))
+        assertFalse(bad.toString(), bad.getBoolean("ok"))
+        val errLog = File(ctx.noBackupFilesDir, "logs/core-stderr.log")
+        fun err() = if (errLog.exists()) errLog.readText() else ""
+        val t0 = System.currentTimeMillis()
+        while (!err().contains("network_state wifi=true ipv4=10.0.2.15") && System.currentTimeMillis() - t0 < 10_000) Thread.sleep(200)
+        assertTrue(err(), err().contains("network_state wifi=true ipv4=10.0.2.15"))
+        // a reminder due in a few seconds: nothing is delivered by the core (the alarm is the only deliverer)
+        val start = System.currentTimeMillis() + 5 * 60_000 + 4_000
+        val e = c.call("create_event", """{"input":{"title":"HostMode","description":"","startMs":$start,"endMs":${start + 600_000},"allDay":false}}""")
+        c.call("set_reminder", """{"event_id":"${e.getJSONObject("result").getString("id")}","minutes_before":5,"enabled":true}""")
+        Thread.sleep(40_000) // longer than one 30 s check
+        assertFalse(err(), err().contains("reminder dispatch"))
+        assertEquals("one Node start", 1, starts())
+    }
+
+    /** WP 4 end to end: a reminder set in the running core makes the fire list the alarm receiver arms from; delivered markers are imported. */
+    @Test fun aReminderMakesTheFireListTheAlarmArmsFromAndAMarkerIsImported() {
+        clearAlarmState()
+        assertTrue(client!!.start())
+        val c = nextChannel()
+        c.call("ping")
+        val start = System.currentTimeMillis() + 10 * 60_000
+        val e = c.call("create_event", """{"input":{"title":"Dentist","description":"","startMs":$start,"endMs":${start + 1_800_000},"allDay":false}}""")
+        val id = e.getJSONObject("result").getString("id")
+        c.call("set_reminder", """{"event_id":"$id","minutes_before":8,"enabled":true}""")
+        val f = ReminderAlarm.firesFile(ctx)
+        val t0 = System.currentTimeMillis()
+        while (!f.exists() && System.currentTimeMillis() - t0 < 20_000) Thread.sleep(100)
+        val text = f.readText()
+        android.util.Log.i("TideWp4", "reminder_fires.json = $text")
+        val fires = ReminderAlarm.readFires(ctx)
+        assertEquals(text, 1, fires.size)
+        assertEquals(start - 8 * 60_000, fires[0].atMs); assertEquals(id, fires[0].eventId); assertTrue(fires[0].body, fires[0].body.isNotEmpty())
+        ReminderAlarm.rearm(ctx, "wp4-test")
+        assertTrue(shell("logcat -d -s TideReminders:I"), shell("logcat -d -s TideReminders:I").contains("alarm armed at ${fires[0].atMs} token=wp4-test"))
+        // the receiver's marker (with posted:false, as it writes it when notifications are off) is imported and the key leaves the list
+        val key = fires[0].key
+        val dir = File(ctx.noBackupFilesDir, ReminderAlarm.DELIVERED_DIR).apply { mkdirs() }
+        File(dir, ReminderAlarm.hash(key) + ".json").writeText(JSONObject().put("schedule_key", key).put("event_id", id)
+            .put("ends_at_ms", start + 1_800_000).put("delivered_at_ms", System.currentTimeMillis()).put("posted", false).toString())
+        val up = c.call("reminders_upcoming", """{"now_ms":${System.currentTimeMillis()},"limit":64}""").getJSONObject("result")
+        assertEquals(up.toString(), 0, up.getJSONArray("fires").length())
+        assertEquals("marker file deleted after the import", 0, dir.listFiles()!!.size)
+        assertTrue(ReminderAlarm.readFires(ctx).isEmpty())
+        ReminderAlarm.cancel(ctx); clearAlarmState()
+        assertEquals("one Node start", 1, starts())
+    }
+
     @Test fun cancelReminderAlarmStopsTheAlarm() {
         grantNotifications(); clearAlarmState()
         val at = System.currentTimeMillis() + 3000

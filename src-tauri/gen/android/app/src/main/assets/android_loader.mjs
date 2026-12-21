@@ -25,7 +25,9 @@ function syncWritable(fd) {
       if (done) process.nextTick(done, null);
       return true;
     },
-    end() {}, on() { return this; }, once() { return this; }, off() { return this; },
+    // console.error() asks for listenerCount first; without it the call throws and Node swallows the error, so every
+    // console.* line of the core was silently lost (found by WP 4 while checking the network_state log line).
+    end() {}, on() { return this; }, once() { return this; }, off() { return this; }, listenerCount() { return 0; },
     removeListener() { return this; }, emit() { return false; }, cork() {}, uncork() {},
   };
 }

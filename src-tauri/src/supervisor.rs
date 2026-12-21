@@ -29,6 +29,9 @@ pub const EXIT_SWITCH_FAILED: u8 = 76;
 pub const EXIT_JOURNAL_DAMAGED: u8 = 77;
 /// A2 (design M8): Tide's own small files could not be written at start-up. Not restarted in a loop.
 pub const EXIT_FILES_LOCKED: u8 = 78;
+/// TD-149 WP 4: the identity key file exists but cannot be read or has the wrong length; the core never replaces it.
+/// Not restarted in a loop: the shell tells the user (one message).
+pub const EXIT_KEY_UNREADABLE: u8 = 79;
 
 /// Why the service refused to start (the shell words each cause differently, design n6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +42,8 @@ pub enum SwitchCause {
     JournalDamaged,
     /// A file Tide writes at start-up stayed locked.
     StartupFiles,
+    /// The identity key file is unreadable or damaged (TD-149 WP 4).
+    KeyUnreadable,
 }
 
 fn switch_cause(code: Option<i32>) -> Option<SwitchCause> {
@@ -46,6 +51,7 @@ fn switch_cause(code: Option<i32>) -> Option<SwitchCause> {
         Some(c) if c == EXIT_SWITCH_FAILED as i32 => Some(SwitchCause::FilesBusy),
         Some(c) if c == EXIT_JOURNAL_DAMAGED as i32 => Some(SwitchCause::JournalDamaged),
         Some(c) if c == EXIT_FILES_LOCKED as i32 => Some(SwitchCause::StartupFiles),
+        Some(c) if c == EXIT_KEY_UNREADABLE as i32 => Some(SwitchCause::KeyUnreadable),
         _ => None,
     }
 }

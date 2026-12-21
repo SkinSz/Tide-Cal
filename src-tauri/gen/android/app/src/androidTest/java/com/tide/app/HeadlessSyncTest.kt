@@ -10,11 +10,11 @@ class HeadlessSyncTest {
     private class Fake(val answer: (JSONObject) -> String?) {
         val sent = CopyOnWriteArrayList<JSONObject>()
         lateinit var hs: HeadlessSync
-        fun make(discovery: PeerDiscovery? = null): HeadlessSync {
+        fun make(discovery: PeerDiscovery? = null, network: (() -> Wifi.State)? = null): HeadlessSync {
             hs = HeadlessSync({ b ->
                 val j = JSONObject(String(b)); sent.add(j)
                 if (j.has("op")) answer(j)?.let { hs.deliver(it.toByteArray()) }
-            }, discovery)
+            }, discovery, network)
             return hs
         }
     }
@@ -88,5 +88,20 @@ class HeadlessSyncTest {
         assertTrue("sync_now still sent: ${f.sent.map { it.optString("op") }}", f.sent.any { it.optString("op") == "sync_now" })
         assertEquals(1, r.synced)
         assertTrue("stop() must run so the multicast lock is released", d.stopped)
+    }
+
+    @Test fun networkStateGoesToTheCoreAfterPingAndBeforeAnythingThatCouldDial() {
+        val f = Fake { r -> ok(r.getLong("id"), if (r.getString("op") == "list_paired_devices") oneDevice else "{}") }
+        f.make(network = { Wifi.State(true, "192.168.1.20") }).run(5)
+        assertEquals(listOf("ping", "network_state", "list_paired_devices", "sync_now"), f.sent.map { it.getString("op") })
+        val a = f.sent[1].getJSONObject("args")
+        assertTrue(a.getBoolean("wifi")); assertEquals("192.168.1.20", a.getString("ipv4"))
+    }
+
+    @Test fun noWifiIsReportedAsFalseWithNullAddress() {
+        val f = Fake { r -> ok(r.getLong("id"), if (r.getString("op") == "list_paired_devices") """{"devices":[]}""" else "{}") }
+        f.make(network = { Wifi.State(false, null) }).run(5)
+        val a = f.sent[1].getJSONObject("args")
+        assertFalse(a.getBoolean("wifi")); assertTrue(a.isNull("ipv4"))
     }
 }

@@ -215,6 +215,12 @@ fn switch_failed_message(data_dir: &std::path::Path, cause: supervisor::SwitchCa
              Close other programs that use Tide's folder and start Tide again.",
             data_dir.display()
         ),
+        supervisor::SwitchCause::KeyUnreadable => format!(
+            "Tide cannot start because the file that identifies this device (device_identity.key in {}) cannot be read \
+             or is damaged. Nothing was changed and nothing was deleted, so your calendar and your pairings are still there. \
+             Do not delete the file. Restore it from a backup of this folder, or ask whoever set up this device for help.",
+            data_dir.display()
+        ),
     }
 }
 
@@ -1201,7 +1207,7 @@ async fn sync_op(
     op: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    const ALLOWED: [&str; 34] = [
+    const ALLOWED: [&str; 36] = [
         "device_info",
         // TD-104: which commit the backend was built from (About screen).
         "build_info",
@@ -1254,6 +1260,9 @@ async fn sync_op(
         // A2 (design 1.5): "Is this the same device starting fresh?" list + answer.
         "list_same_device_questions",
         "answer_same_device_question",
+        // TD-149 WP 4: reminders for a host that delivers them (Android), and the platform's Wi-Fi report.
+        "reminders_upcoming",
+        "network_state",
     ];
     if !ALLOWED.contains(&op.as_str()) {
         return Err(format!("op not allowed over this command: {op}"));
@@ -1799,6 +1808,10 @@ fn replay_after_restart(app: &AppHandle) {
     }
     let _ = push_saved_device_name(app, &sc);
     push_current_settings(app, &sc);
+    // TD-149 WP 4: the new core starts as "no Wi-Fi". This re-reads the phone's current state, which also covers a
+    // report that arrived while the old core was gone (push_latest_network drops those).
+    #[cfg(target_os = "android")]
+    android_host::push_current_network(app);
     if let Some(svc) = app.try_state::<mdns_service::BrowseService>() {
         svc.push_snapshot(Arc::new(mdns_service::PingSink { sc: Arc::clone(&sc) }));
     }
@@ -2441,6 +2454,9 @@ pub fn run() {
                                     let _ = tauri::async_runtime::spawn_blocking(move || {
                                         let _ = push_saved_device_name(&app2, &sc2);
                                         push_current_settings(&app2, &sc2);
+                                        // TD-149 WP 4: the core starts as "no Wi-Fi"; tell it what the phone has now.
+                                        #[cfg(target_os = "android")]
+                                        android_host::push_current_network(&app2);
                                     });
                                 }
 
@@ -3100,6 +3116,8 @@ mod stepa_review_fix_tests {
         assert!(replay.contains("bring_listener_back(&sc)"), "replay brings the listener back");
         assert!(replay.contains("push_saved_device_name(app, &sc)"), "replay pushes the device name");
         assert!(code_only(include_str!("lib.rs")).contains("push_current_settings(&app2, &sc2)"), "launch pushes settings");
+        assert!(replay.contains("android_host::push_current_network(app)"), "replay tells the new core the Wi-Fi state (TD-149 WP 4)");
+        assert!(code_only(include_str!("lib.rs")).contains("android_host::push_current_network(&app2)"), "launch tells the core the Wi-Fi state");
         assert!(fn_body("fn push_current_settings").contains("CONFIG_WRITE_LOCK"), "load+send under the config lock");
     }
 
@@ -3212,6 +3230,15 @@ mod stepa_review_fix_tests {
         assert!(switch_journal_pending(&p));
         assert!(paired_devices_from_db(&p).is_empty(), "journal pending: the database is not opened");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TD-149 WP 4: an unusable key file has its own plain sentence, names the folder, and says nothing was lost.
+    #[test]
+    fn wp4_key_unreadable_message_is_plain() {
+        let m = switch_failed_message(std::path::Path::new("/tmp/tide-data"), supervisor::SwitchCause::KeyUnreadable);
+        assert!(m.contains("/tmp/tide-data") && m.contains("device_identity.key"));
+        assert!(m.contains("Nothing was changed") && m.contains("Do not delete the file"));
+        assert!(!m.contains("sidecar") && !m.contains("DC-") && !m.contains("79"), "no internal jargon: {m}");
     }
 
     /// A2 (n6): the failure text is plain words, names the folder, and carries no internal jargon.
