@@ -3,6 +3,7 @@
 // (the shell reads the file, sidecar stays fs-free) -> ImportReport shown.
 import { open, message } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
+import { reportOutcome } from "./phone_io.ts";
 
 interface ImportReport {
   created: string[];
@@ -85,6 +86,15 @@ export function importSummary(r: ImportReport): string {
   return lines.join("\n");
 }
 
+/**
+ * A file another app handed to Tide (DC-29 4.16b). The address is a content:// address; reading it needs the
+ * Android file plumbing of the file-sharing work (WP 9), which the shell does not offer yet. Until then the answer
+ * is one plain sentence, and nothing is read or imported.
+ */
+export async function importFromUri(_uri: string): Promise<string> {
+  throw new Error("Adding a calendar file from another app is not available in this version yet.");
+}
+
 let inFlight = false;
 
 export async function importCalendar(): Promise<void> {
@@ -100,17 +110,21 @@ export async function importCalendar(): Promise<void> {
     if (!source || typeof source !== "string") return; // cancelled
     const res = await invoke<{ report: ImportReport }>("import_ics", { source_path: source });
     const r = res.report;
-    await message(importSummary(r), {
-      title: "Import complete",
-      kind: r.failed.length > 0 ? "warning" : "info",
-    });
+    await reportOutcome("Import complete", importSummary(r), false, () =>
+      message(importSummary(r), {
+        title: "Import complete",
+        kind: r.failed.length > 0 ? "warning" : "info",
+      }),
+    );
     // The calendar store refreshes on its own change events (sidecar push);
     // imported edits are normal local changes, so no special reload here.
   } catch (e) {
-    await message(`Import failed: ${String(e)}`, {
-      title: "Import failed",
-      kind: "error",
-    });
+    await reportOutcome("Import failed", `Import failed: ${String(e)}`, true, () =>
+      message(`Import failed: ${String(e)}`, {
+        title: "Import failed",
+        kind: "error",
+      }),
+    );
   } finally {
     inFlight = false;
   }

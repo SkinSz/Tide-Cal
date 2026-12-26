@@ -33,9 +33,30 @@ class CoreClient(private val ctx: Context, private val attach: (ParcelFileDescri
             Log.i(tag, "core process gone, last core_exit code $code")
             // After a fatal code the next start would only repeat it; Android would restart :core in a loop.
             if (code != null && code in 76..79) stop()
+            synchronized(gone) { gone.notifyAll() } // restartAfterFatal waits for this
         }
         override fun onBindingDied(n: ComponentName) { Log.w(tag, "binding died"); stop(); start() }
         override fun onNullBinding(n: ComponentName) { Log.e(tag, "null binding"); stop() }
+    }
+
+    private val gone = Object()
+
+    /**
+     * The owner chose "Use a new identity" after a fatal exit. start() does nothing while the old
+     * binding still exists, so wait until onServiceDisconnected has unbound it, delete the old exit file (so a late
+     * callback of the old process cannot unbind the new binding), then bind again. Blocks: not for the main thread.
+     */
+    fun restartAfterFatal(timeoutMs: Long): Boolean {
+        val end = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        synchronized(gone) {
+            while (bound) {
+                val left = end - android.os.SystemClock.elapsedRealtime()
+                if (left <= 0) return false
+                gone.wait(left)
+            }
+        }
+        File(ctx.cacheDir, CoreService.EXIT_FILE).delete()
+        return start()
     }
 
     private fun lastExitCode(): Int? = try { File(ctx.cacheDir, CoreService.EXIT_FILE).readText().trim().toInt() } catch (_: Exception) { null }

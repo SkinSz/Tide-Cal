@@ -220,6 +220,16 @@ export interface OccurrenceMeta {
 
 const occurrenceMeta = new WeakMap<CalendarEvent, OccurrenceMeta>();
 
+/** The repeat info of an appointment, from the last draw (the row's repeat line). */
+export function seriesInfoFor(eventId: string): SeriesInfo | undefined {
+  return seriesLookup?.get(eventId);
+}
+
+/** The series row an appointment belongs to (a base event or one of its occurrences), from the last draw. */
+export function seriesRowFor(eventId: string): SeriesRow | undefined {
+  return seriesRowsCache.find((r) => r.baseEventId === eventId);
+}
+
 /** Occurrence metadata for a chip event, if it came from series expansion. */
 export function occurrenceOf(ev: CalendarEvent): OccurrenceMeta | undefined {
   return occurrenceMeta.get(ev);
@@ -1246,6 +1256,12 @@ export function returnFocusToGridIfLost(): void {
   const active = (document as Document).activeElement;
   if (active && active !== (document as Document).body) return;
   const root = document.getElementById("calendar-grid");
+  if (isPhone()) {
+    // Phone: the selected day's cell, else the period label (DC-29 4.21c).
+    const target = (root?.querySelector(".pday-selected") ?? document.getElementById("cal-label")) as HTMLElement | null;
+    target?.focus?.({ preventScroll: true });
+    return;
+  }
   if (root) findTabStopDay(root)?.focus({ preventScroll: true }); // r3 n1: keep the scroll position
 }
 
@@ -1342,7 +1358,8 @@ async function renderPhone(root: HTMLElement): Promise<void> {
     iconRepeat: ICON_REPEAT,
     iconEdited: ICON_EDITED,
     select: phoneSelect,
-    open: (ev) => onEventClick(ev),
+    // A tap opens the read-only details sheet (DC-29 4.9); its Edit button fires tide:eventclick.
+    open: (ev) => document.dispatchEvent(new CustomEvent("tide:eventdetails", { detail: ev })),
     newEvent: () => document.getElementById("btn-new")?.click(),
     showMore: () => {
       comingUpDays += COMING_UP_STEP_DAYS;

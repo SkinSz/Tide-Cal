@@ -30,6 +30,7 @@
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-dialog": "^2.7.3",
     "better-sqlite3": "^12.11.1",
+    "jsqr": "1.4.0",
     "noise-c.wasm": "^0.4.0"
   }
 }

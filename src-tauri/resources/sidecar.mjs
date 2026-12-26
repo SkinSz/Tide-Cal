@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.2.0",
-    commit: "2e4d904f80e2aa83ddadf964fa64a5d5cc657884",
+    commit: "4c6c77c84b1c0b5b146e7ad7263266411b5b8e83",
     dirty: !0,
-    label: "2e4d904f80e2-dirty"
+    label: "4c6c77c84b1c-dirty"
   };
 }
 
@@ -10526,7 +10526,7 @@ var REVOKED_REPAIR_MESSAGE = "This device was unpaired earlier. To pair it again
   constructor() {
     super(REVOKED_REPAIR_MESSAGE), this.name = "PairingRefusedError";
   }
-}, PAIRING_CODE_INVALID_MESSAGE = "This pairing code is no longer valid. Create a new one.", PAIRING_UNREACHABLE_MESSAGE = "The other device could not be reached. Check that both devices are on the same network, then try again.", PairingUnreachableError = class extends Error {
+}, PAIRING_CODE_INVALID_MESSAGE = "This pairing code is no longer valid. Open Devices & sync again on the other device.", PAIRING_UNREACHABLE_MESSAGE = "The other device could not be reached. Check that both devices are on the same network, then try again.", PairingUnreachableError = class extends Error {
   reason;
   constructor(reason) {
     super(PAIRING_UNREACHABLE_MESSAGE), this.name = "PairingUnreachableError", this.reason = reason;

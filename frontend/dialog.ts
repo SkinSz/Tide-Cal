@@ -35,7 +35,8 @@ import {
 } from "./recurrence_edit.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
 import { DEFAULT_ALL_DAY_REMINDER_TIME, reminderMinutesLabel } from "../src/application/reminder_engine.ts";
-import { occurrenceOf } from "./calendar.ts";
+import { occurrenceOf, seriesRowFor } from "./calendar.ts";
+import { isPhone } from "./phone.ts";
 
 const dlg = () => document.getElementById("event-dialog") as HTMLDialogElement;
 
@@ -54,6 +55,15 @@ function showInlineError(msg: string): void {
   div.className = "dialog-error";
   div.setAttribute("role", "alert");
   div.textContent = msg;
+  // Phone: the line sits directly under the field that has focus and is scrolled into view (DC-29 4.10g).
+  const focused = isPhone() ? (document.activeElement as HTMLElement | null) : null;
+  const label = focused?.closest?.("label");
+  const anchor = label && dlg().contains(label) ? (label.closest("#ev-time-row") ?? label) : null;
+  if (anchor?.parentElement) {
+    anchor.parentElement.insertBefore(div, anchor.nextSibling);
+    div.scrollIntoView?.({ block: "center" });
+    return;
+  }
   const menu = dlg().querySelector("menu");
   menu?.parentElement?.insertBefore(div, menu);
 }
@@ -95,7 +105,7 @@ function armDeleteConfirm(
   btn.dataset.revertTimer = window.setTimeout(() => clearDeleteArm(btn), 8000).toString();
 }
 
-function clearDeleteArm(btn: HTMLButtonElement): void {
+export function clearDeleteArm(btn: HTMLButtonElement): void {
   btn.dataset.armed = "";
   if (btn.dataset.revertTimer) {
     clearTimeout(Number(btn.dataset.revertTimer));
@@ -473,7 +483,8 @@ function trackDateField(id: string): void {
   inp.addEventListener("pointerdown", () => lastInputSource.set(id, "pointer"));
   inp.addEventListener("focus", () => lastDayOfMonth.set(id, day()));
   inp.addEventListener("click", (e) => {
-    const cy = clickedYear(inp, (e as MouseEvent).offsetX);
+    // Phone: a tap anywhere on the field opens the system date picker; the year-typing rule is for a desktop keyboard (TD-130).
+    const cy = !isPhone() && clickedYear(inp, (e as MouseEvent).offsetX);
     if (cy) e.preventDefault();
     else lastInputSource.set(id, "pointer");
   });
@@ -734,7 +745,9 @@ function openFor(date: Date, existing?: CalendarEvent): void {
         syncReminderNote();
       });
   }
+  const opener = document.activeElement as HTMLElement | null;
   dlg().showModal();
+  document.dispatchEvent?.(new CustomEvent("tide:editor-opened", { detail: { isNew: !existing, opener } }));
 }
 
 /**
@@ -747,10 +760,12 @@ function readInput(): EventInput | null {
   const day = field<HTMLInputElement>("ev-date").value;
   if (!title) {
     field<HTMLInputElement>("ev-title").focus();
+    if (isPhone()) showInlineError("Enter a title.");
     return null;
   }
   if (!day) {
     field<HTMLInputElement>("ev-date").focus();
+    if (isPhone()) showInlineError("Choose a day.");
     return null;
   }
 
@@ -793,6 +808,66 @@ function readInput(): EventInput | null {
     endMs,
     allDay: wholeDay(),
   };
+}
+
+/**
+ * The delete itself, shared by the editor and the phone's details sheet.
+ * DC-12 §4.1: cancelling ONE occurrence writes the override (series_id,
+ * "overrides.<rid>.cancelled"); the series and its other occurrences are
+ * untouched. Whole-series delete (or a single event): EventCore applies D7,
+ * the series tombstone structurally removes all overrides. TD-015: rid from the
+ * ORIGINAL occurrence (chip meta), not the moved start.
+ */
+async function runDelete(
+  id: string,
+  event: CalendarEvent | undefined,
+  series: SeriesRow | null,
+  occurrenceId: string | null,
+  scope: ScopeChoice | "single",
+): Promise<void> {
+  if (event && scope === "occurrence") {
+    const rid = occurrenceId ?? deriveRecurrenceId(event.startMs, event.allDay);
+    await updateOccurrence(series!.seriesId, rid, { cancelled: true });
+  } else {
+    await deleteEvent(id);
+  }
+}
+
+/**
+ * Phone details sheet (DC-29 4.9): the same delete as the editor's Delete button. A repeating appointment asks the
+ * scope question; a single one needs the two-step confirm on `btn`. `finish` gets an error text, or nothing on success.
+ */
+export async function requestDelete(ev: CalendarEvent, btn: HTMLButtonElement, finish: (error?: string) => void): Promise<void> {
+  if (isEditingOff()) return;
+  const occ = occurrenceOf(ev);
+  let series: SeriesRow | null;
+  try {
+    series = seriesRowFor(ev.id) ?? (await listSeries()).find((r) => r.baseEventId === ev.id) ?? null;
+  } catch {
+    finish("Could not read this appointment's repeat details. Try again in a moment.");
+    return;
+  }
+  if (occ && !series) {
+    // A rendered occurrence whose series cannot be read: a delete now could remove the whole series. Refuse.
+    finish("Could not read this appointment's repeat details. Try again in a moment.");
+    return;
+  }
+  const go = async (scope: ScopeChoice | "single"): Promise<void> => {
+    try {
+      await runDelete(ev.id, ev, series, occ?.recurrenceId ?? null, scope);
+      finish();
+      document.dispatchEvent(new CustomEvent("tide:refresh"));
+    } catch (err) {
+      finish(`Failed to delete event: ${String(err)}`);
+    }
+  };
+  if (series) {
+    void askScope("delete").then((choice) => {
+      if (choice !== null) void go(choice);
+    });
+    return;
+  }
+  armDeleteConfirm(btn, () => void go("single"));
 }
 
 export function initDialog(): void {
@@ -952,13 +1027,13 @@ export function initDialog(): void {
         const until = field<HTMLInputElement>("ev-until").value;
         const day = field<HTMLInputElement>("ev-date").value;
         if (!until) {
-          showInlineError("Choose an end date (Until) for the repeating event.");
           field<HTMLInputElement>("ev-until").focus();
+          showInlineError("Choose an end date (Until) for the repeating event.");
           return;
         }
         if (day && until < day) {
-          showInlineError("The end date must be on or after the event's own day.");
           field<HTMLInputElement>("ev-until").focus();
+          showInlineError("The end date must be on or after the event's own day.");
           return;
         }
       }
@@ -1145,23 +1220,7 @@ export function initDialog(): void {
       if (!id) return;
       const run = async (scope: ScopeChoice | "single"): Promise<void> => {
         try {
-          if (dialogEvent && scope === "occurrence") {
-            // DC-12 §4.1: cancelling ONE occurrence writes the override
-            // (series_id, "overrides.<rid>.cancelled") — the series and its
-            // other occurrences are untouched. Whole-series delete (below)
-            // is D7. TD-015: rid from the ORIGINAL occurrence (chip meta),
-            // not the moved start — same identity rule as the Save path.
-            const rid =
-              dialogOccurrenceId ??
-              deriveRecurrenceId(dialogEvent.startMs, dialogEvent.allDay);
-            await updateOccurrence(currentSeries!.seriesId, rid, {
-              cancelled: true,
-            });
-          } else {
-            // Whole-series delete (or single event): EventCore applies D7 —
-            // the series tombstone structurally removes all overrides.
-            await deleteEvent(id);
-          }
+          await runDelete(id, dialogEvent, currentSeries, dialogOccurrenceId, scope);
           dlg().close();
           document.dispatchEvent(new CustomEvent("tide:refresh"));
         } catch (err) {

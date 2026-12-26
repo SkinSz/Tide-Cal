@@ -38,8 +38,20 @@ class DomEl {
     if (!byId.has(id)) byId.set(id, new DomEl());
     return byId.get(id)!;
   }
-  showModal() {}
+  open = false;
+  dataset: Record<string, string> = {};
+  attrs = new Map<string, string>();
+  setAttribute(n: string, v: string): void {
+    this.attrs.set(n, v);
+  }
+  removeAttribute(n: string): void {
+    this.attrs.delete(n);
+  }
+  showModal() {
+    this.open = true;
+  }
   close() {
+    this.open = false;
     this.dispatch("close");
   }
 }
@@ -58,7 +70,7 @@ function installDom(): void {
 const { invoke } = await import("@tauri-apps/api/core");
 const mockInvoke = vi.mocked(invoke);
 const prevDoc = (globalThis as { document?: unknown }).document;
-const P13 = "This pairing code is no longer valid. Create a new one.";
+const P13 = "This pairing code is no longer valid. Open Devices & sync again on the other device.";
 
 beforeEach(() => {
   installDom();
@@ -71,7 +83,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const logLines = () => byId.get("devices-log")!.children.map((c) => c.textContent);
+const logLines = () => (byId.get("devices-log")?.children ?? []).map((c) => c.textContent);
 type Args = { op: string };
 function route(table: Record<string, unknown | (() => unknown)>): void {
   mockInvoke.mockImplementation(async (_cmd: string, a?: unknown) => {
@@ -94,49 +106,51 @@ describe("DC-05 B.10 P13 in the pairing UI", () => {
     expect(logLines().some((l) => l.startsWith("pairing failed"))).toBe(false);
   });
 
-  test("P7/P8 displayer side: an ended offer clears the code and shows the single text", async () => {
+  test("P7/P8 displayer side (reworked 2026-12-25): an ended offer is replaced by a new one, silently", async () => {
     vi.useFakeTimers();
     const mod = await import("../frontend/devices.ts");
     mod.initDevices();
-    (byId.get("devices-dialog") as unknown as { open: boolean }).open = true;
     let status = "open";
-    route({ pairing_offer: { qr_text: "CODE-WITH-SECRET" }, pairing_offer_status: () => ({ status }) });
-    byId.get("btn-pairing-show")!.dispatch("click");
-    await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("CODE-WITH-SECRET"));
+    let n = 0;
+    route({ pairing_offer: () => ({ qr_text: `CODE-${++n}` }), pairing_offer_status: () => ({ status }) });
+    byId.get("btn-devices")!.dispatch("click");
+    await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("CODE-1"));
     await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS);
-    expect(byId.get("pairing-code-out")!.value).toBe("CODE-WITH-SECRET"); // still open
+    expect(byId.get("pairing-code-out")!.value).toBe("CODE-1"); // still open
     status = "ended";
     await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS);
-    expect(byId.get("pairing-code-out")!.value).toBe("");
-    expect(byId.get("btn-pairing-cancel")!.hidden).toBe(true);
-    expect(logLines()[0]).toBe(P13);
-    const polls = mockInvoke.mock.calls.filter((c) => (c[1] as Args | undefined)?.op === "pairing_offer_status").length;
-    await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS * 3);
-    expect(mockInvoke.mock.calls.filter((c) => (c[1] as Args | undefined)?.op === "pairing_offer_status").length).toBe(polls); // polling stopped
+    status = "open";
+    await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("CODE-2"));
+    expect(logLines()).toEqual([]); // no error line, no banner
+    expect(byId.get("pairing-offer-note")!.hidden).toBe(true);
   });
 
-  test("TD-043: a refused offer clears the code and says why", async () => {
+  test("TD-043: a refused offer says why in the log and is replaced by a new one", async () => {
     vi.useFakeTimers();
     const mod = await import("../frontend/devices.ts");
     mod.initDevices();
-    (byId.get("devices-dialog") as unknown as { open: boolean }).open = true;
-    route({ pairing_offer: { qr_text: "C" }, pairing_offer_status: { status: "refused" } });
-    byId.get("btn-pairing-show")!.dispatch("click");
-    await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("C"));
+    let n = 0;
+    route({ pairing_offer: () => ({ qr_text: `C${++n}` }), pairing_offer_status: { status: "refused" } });
+    byId.get("btn-devices")!.dispatch("click");
+    await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("C1"));
     await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS);
-    expect(byId.get("pairing-code-out")!.value).toBe("");
+    await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("C2"));
     expect(logLines()[0]).toBe(mod.REFUSED_OFFER_TEXT);
   });
 
-  test("polling runs only while the dialog is open", async () => {
+  test("polling runs only while the screen is open: after leaving it, no more status checks", async () => {
     vi.useFakeTimers();
     const mod = await import("../frontend/devices.ts");
     mod.initDevices();
-    route({ pairing_offer: { qr_text: "C" }, pairing_offer_status: { status: "ended" } });
-    byId.get("btn-pairing-show")!.dispatch("click");
+    route({ pairing_offer: { qr_text: "C" }, pairing_offer_status: { status: "open" } });
+    byId.get("btn-devices")!.dispatch("click");
     await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("C"));
-    await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS * 2); // dialog not open
-    expect(mockInvoke.mock.calls.some((c) => (c[1] as Args | undefined)?.op === "pairing_offer_status")).toBe(false);
+    const polls = () => mockInvoke.mock.calls.filter((c) => (c[1] as Args | undefined)?.op === "pairing_offer_status").length;
+    await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS);
+    expect(polls()).toBe(1);
+    byId.get("devices-dialog")!.close();
+    await vi.advanceTimersByTimeAsync(mod.OFFER_POLL_MS * 5);
+    expect(polls()).toBe(1);
   });
 
   test("the UI texts equal the backend constants", async () => {

@@ -57,7 +57,10 @@
         <button id="btn-menu-close" title="Close menu" aria-label="Close menu">✕</button>
       </div>
       <!-- Phone only: filled and shown by phone.ts. -->
-      <div id="drawer-status" class="menu-status" hidden></div>
+      <div id="drawer-status" class="menu-status" hidden>
+        <p class="muted sync-detail" id="sync-detail-menu"></p>
+        <button type="button" id="btn-sync-now-menu" class="sync-now">Sync now</button>
+      </div>
       <div id="menu-view" class="menu-section" role="radiogroup" aria-labelledby="menu-view-title" hidden>
         <h3 id="menu-view-title">View</h3>
         <button type="button" id="view-month" role="radio" aria-checked="true">Month</button>
@@ -83,7 +86,7 @@
 
     <main id="calendar-grid" aria-label="Calendar"></main>
 
-    <dialog id="event-dialog">
+    <dialog id="event-dialog" aria-modal="true">
       <div class="dlg-body">
         <h2 id="dialog-title">New event</h2>
         <label>Title
@@ -108,8 +111,8 @@
           </select>
           <span class="time-wrap" id="ev-remind-time-wrap" style="display:none">
             <input type="text" id="ev-remind-time" inputmode="numeric" maxlength="5" placeholder="20:00" autocomplete="off" style="display:none" />
-            <button type="button" class="time-arrow" data-for="ev-remind-time" title="Choose time">▾</button>
-            <button type="button" class="ampm-toggle" data-for="ev-remind-time" title="Switch AM/PM" hidden>AM</button>
+            <button type="button" class="time-arrow" data-for="ev-remind-time" title="Choose time" aria-label="Choose time">▾</button>
+            <button type="button" class="ampm-toggle" data-for="ev-remind-time" title="Switch AM/PM" aria-label="Switch AM or PM" hidden>AM</button>
           </span>
         </label>
         <p id="ev-remind-note" class="muted" hidden></p>
@@ -125,15 +128,15 @@
                    read/save/dropdown logic is untouched; validity is
                    enforced in dialog.ts readInput/normalizeTime. -->
               <input type="text" id="ev-start-t" inputmode="numeric" maxlength="5" placeholder="09:00" autocomplete="off" />
-              <button type="button" class="time-arrow" data-for="ev-start-t" title="Choose time">▾</button>
-              <button type="button" class="ampm-toggle" data-for="ev-start-t" title="Switch AM/PM" hidden>AM</button>
+              <button type="button" class="time-arrow" data-for="ev-start-t" title="Choose time" aria-label="Choose time">▾</button>
+              <button type="button" class="ampm-toggle" data-for="ev-start-t" title="Switch AM/PM" aria-label="Switch AM or PM" hidden>AM</button>
             </span>
           </label>
           <label>End
             <span class="time-wrap">
               <input type="text" id="ev-end-t" inputmode="numeric" maxlength="5" placeholder="10:00" autocomplete="off" />
-              <button type="button" class="time-arrow" data-for="ev-end-t" title="Choose time">▾</button>
-              <button type="button" class="ampm-toggle" data-for="ev-end-t" title="Switch AM/PM" hidden>PM</button>
+              <button type="button" class="time-arrow" data-for="ev-end-t" title="Choose time" aria-label="Choose time">▾</button>
+              <button type="button" class="ampm-toggle" data-for="ev-end-t" title="Switch AM/PM" aria-label="Switch AM or PM" hidden>PM</button>
             </span>
           </label>
         </div>
@@ -182,9 +185,33 @@
           <button type="button" id="ev-save" class="primary">Save</button>
         </menu>
       </div>
+      <!-- Phone only (DC-29 4.10h): asked inside the sheet when the form was changed. Never shown on desktop. -->
+      <div id="ev-discard" role="alertdialog" aria-labelledby="ev-discard-text" hidden>
+        <p id="ev-discard-text">Discard changes?</p>
+        <button type="button" id="ev-keep" class="primary">Keep editing</button>
+        <button type="button" id="ev-discard-yes" class="danger">Discard</button>
+      </div>
     </dialog>
 
-    <dialog id="scope-dialog" aria-labelledby="scope-question">
+    <!-- Phone only (DC-29 4.9): the read-only card a tap on an appointment opens. -->
+    <dialog id="details-dialog" aria-modal="true" aria-labelledby="details-title">
+      <div class="dlg-body">
+        <h2 id="details-title" tabindex="-1"></h2>
+        <p id="details-when"></p>
+        <p id="details-repeat" class="muted" hidden></p>
+        <p id="details-reminder" class="muted" hidden></p>
+        <p id="details-desc" hidden></p>
+        <p id="details-note" class="muted" role="status" hidden></p>
+        <button type="button" id="details-edit" class="primary">Edit</button>
+        <div class="sheet-actions">
+          <button type="button" id="details-delete" class="danger">Delete</button>
+          <span class="spacer"></span>
+          <button type="button" id="details-close">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="scope-dialog" aria-modal="true" aria-labelledby="scope-question">
       <div class="dlg-body">
         <h2 id="scope-question"></h2>
         <menu>
@@ -198,7 +225,7 @@
 
     <dialog id="conflict-dialog">
       <div class="dlg-body conflicts-dlg">
-        <h2>Conflicts</h2>
+        <h2 id="conflict-title">Conflicts</h2>
         <div class="conflicts-layout">
           <div id="conflict-list"></div>
           <div id="conflict-detail"></div>
@@ -212,7 +239,13 @@
 
     <dialog id="devices-dialog">
       <div class="dlg-body devices-dlg">
-        <h2>Devices &amp; sync</h2>
+        <h2 id="devices-title">Devices &amp; sync</h2>
+        <!-- Phone only (DC-29 4.14a): the status text, its detail line and Sync now. -->
+        <div id="devices-status" class="devices-status" hidden>
+          <p id="devices-status-text" class="devices-status-text"></p>
+          <p class="muted sync-detail" id="sync-detail-devices"></p>
+          <button type="button" id="btn-sync-now-devices" class="sync-now">Sync now</button>
+        </div>
         <div class="devices-self">
           <span class="devices-self-line">This device: <strong id="self-device-name">…</strong>
             <button type="button" id="btn-rename-self">Rename</button>
@@ -225,28 +258,36 @@
         <h3>Pair another device</h3>
         <div class="pairing-grid">
           <fieldset>
-            <legend>Start here…</legend>
-            <ol class="pairing-steps">
-              <li>Create a code on this device.</li>
-              <li>Copy it to the other device.</li>
-              <li>There, paste it under “…or enter a code”.</li>
-            </ol>
-            <button type="button" id="btn-pairing-show" class="primary">Create code</button>
-            <div id="pairing-step-show">
-              <textarea id="pairing-code-out" rows="5" readonly placeholder="The code appears here."></textarea>
-              <div class="pairing-code-actions">
-                <button type="button" id="btn-pairing-copy" hidden>Copy code</button>
-                <span id="pairing-copy-status" class="muted" role="status"></span>
-                <span class="spacer"></span>
-                <button type="button" id="btn-pairing-cancel" hidden>Cancel offer</button>
-              </div>
+            <!-- One area, one toggle (owner spec 2026-12-25). QR mode: this device's QR code and "Load QR image".
+                 Text mode: this device's code, the box for the other device's code, "Pair device". pairing_layout.ts paints it. -->
+            <p id="pairing-line" class="muted"></p>
+            <p id="pairing-message" role="status" hidden></p>
+            <p id="pairing-offer-note" class="muted" role="status" hidden></p>
+            <button type="button" id="btn-pairing-retry" hidden>Try again</button>
+            <div id="pairing-qr-slot" class="pairing-qr-slot" hidden>
+              <img id="pairing-qr" class="pairing-qr" alt="QR code for pairing">
             </div>
-          </fieldset>
-          <fieldset>
-            <legend>…or enter a code</legend>
-            <p class="muted pairing-in-help">Paste the code you created on your other device.</p>
-            <textarea id="pairing-code-in" rows="5" placeholder="Paste the code here."></textarea>
-            <button type="button" id="btn-pairing-accept">Pair device</button>
+            <button type="button" id="btn-pairing-load-qr">Load QR image</button>
+            <input type="file" id="pairing-qr-file" accept="image/png,image/jpeg,image/webp" hidden>
+            <div id="pairing-code-entry" hidden>
+              <div id="pairing-step-show" hidden>
+                <textarea id="pairing-code-out" rows="5" readonly aria-label="Pairing code of this device"></textarea>
+                <div class="pairing-code-actions">
+                  <button type="button" id="btn-pairing-copy">Copy code</button>
+                  <span id="pairing-copy-status" class="muted" role="status"></span>
+                </div>
+              </div>
+              <textarea id="pairing-code-in" rows="5" placeholder="Paste the code of the other device here." aria-label="Pairing code of the other device" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+              <button type="button" id="btn-pairing-paste" hidden>Paste from clipboard</button>
+              <button type="button" id="btn-pairing-accept">Pair device</button>
+            </div>
+            <button type="button" id="btn-pairing-input-toggle" aria-expanded="false" aria-controls="pairing-code-entry">Use a pairing code instead</button>
+            <!-- Phone only (DC-29 4.14): the result of a pairing as a card, with the safety number. -->
+            <div id="pairing-result" class="pairing-result" role="status" hidden>
+              <p id="pairing-result-title"></p>
+              <p id="pairing-result-number"></p>
+              <button type="button" id="btn-pairing-done" class="primary">Done</button>
+            </div>
           </fieldset>
         </div>
         <h3>Paired devices</h3>
@@ -271,7 +312,7 @@
 
     <dialog id="sync-errors-dialog">
       <div class="dlg-body devices-dlg">
-        <h2>Sync errors</h2>
+        <h2 id="sync-errors-title">Sync errors</h2>
         <p class="muted">
           Occasionally, an update from one of your devices can't be applied
           automatically — for example if it conflicts with a change made here.
@@ -289,7 +330,7 @@
 
     <dialog id="paired-devices-dialog">
       <div class="dlg-body devices-dlg">
-        <h2>Paired devices</h2>
+        <h2 id="paired-devices-title">Paired devices</h2>
         <p class="muted">
           The devices this one syncs with, and how their last sync went.
         </p>
@@ -305,6 +346,40 @@
         </menu>
       </div>
     </dialog>
+
+    <!-- Phone only (DC-29 4.17): Options as a screen inside the app; filled by options_phone.ts. -->
+    <dialog id="options-dialog" aria-modal="true" aria-labelledby="options-title">
+      <div class="dlg-body options-dlg">
+        <h2 id="options-title">Options</h2>
+        <div id="options-body"></div>
+        <menu>
+          <span class="spacer"></span>
+          <button type="button" id="options-close">Close</button>
+        </menu>
+      </div>
+    </dialog>
+
+    <!-- Phone only (DC-29 4.16): the result of an import or export, and the question before a file from another app is added. -->
+    <dialog id="result-dialog" aria-modal="true" aria-labelledby="result-title">
+      <div class="dlg-body">
+        <h2 id="result-title" tabindex="-1"></h2>
+        <div id="result-text" class="result-text"></div>
+        <button type="button" id="result-ok" class="primary">OK</button>
+      </div>
+    </dialog>
+    <dialog id="share-dialog" aria-modal="true" aria-labelledby="share-title">
+      <div class="dlg-body">
+        <h2 id="share-title" tabindex="-1"></h2>
+        <p id="share-note" class="muted">Only add appointments from a file you trust.</p>
+        <button type="button" id="share-import" class="primary">Import</button>
+        <button type="button" id="share-cancel">Cancel</button>
+      </div>
+    </dialog>
+    <div id="snackbar" class="snackbar" role="status" aria-live="polite" hidden></div>
+    <div id="pull-indicator" class="pull-indicator" role="status" aria-live="polite" hidden>
+      <svg class="pull-ring" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9" /></svg>
+      <span id="pull-text" class="pull-text"></span>
+    </div>
 
     <script type="module" src="./main.ts"></script>
   </body>

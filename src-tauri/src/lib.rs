@@ -42,6 +42,7 @@ mod core_backend;
 mod android_host;
 mod sidecar;
 mod supervisor;
+mod key_reset;
 // Step A (TD-113) test wiring only: compiled just with --features supervision_tests.
 #[cfg(all(test, feature = "supervision_tests"))]
 mod supervisor_tests;
@@ -215,12 +216,55 @@ fn switch_failed_message(data_dir: &std::path::Path, cause: supervisor::SwitchCa
              Close other programs that use Tide's folder and start Tide again.",
             data_dir.display()
         ),
-        supervisor::SwitchCause::KeyUnreadable => format!(
-            "Tide cannot start because the file that identifies this device (device_identity.key in {}) cannot be read \
-             or is damaged. Nothing was changed and nothing was deleted, so your calendar and your pairings are still there. \
-             Do not delete the file. Restore it from a backup of this folder, or ask whoever set up this device for help.",
-            data_dir.display()
-        ),
+        supervisor::SwitchCause::KeyUnreadable => key_unreadable_message(data_dir, cfg!(target_os = "android")),
+    }
+}
+
+/// Label of the button that sets an unusable key file aside (both platforms).
+const KEY_RESET_BUTTON: &str = "Use a new identity";
+
+/// An unusable key file. The phone text has no folder to name; the desktop text names the folder and a backup.
+/// Both point to the button KEY_RESET_BUTTON.
+fn key_unreadable_message(data_dir: &std::path::Path, android: bool) -> String {
+    if android {
+        return format!(
+            "Tide cannot start because the file that identifies this phone is damaged. \
+             Nothing was changed and nothing was deleted, so your calendar is still on this phone. \
+             Tap \u{201c}{KEY_RESET_BUTTON}\u{201d} to continue: Tide sets the damaged file aside and keeps your calendar. \
+             If this phone was paired with other devices, Tide then offers Start fresh; choose it to get your calendar back from them."
+        );
+    }
+    format!(
+        "Tide cannot start because the file that identifies this device (device_identity.key in {}) cannot be read \
+         or is damaged. Nothing was changed and nothing was deleted, so your calendar and your pairings are still there. \
+         You can do one of two things. Copy only this one file back from a backup and leave the other files in the folder as they are; Tide then starts as before. \
+         Or choose \u{201c}{KEY_RESET_BUTTON}\u{201d}: Tide sets the damaged file aside and starts again; if it then offers Start fresh, choose it.",
+        data_dir.display()
+    )
+}
+
+/// The owner pressed the button: set the file aside and start the service again. Tells the owner the result in plain words.
+fn run_key_reset(app: &AppHandle, data_dir: &std::path::Path) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    let say = |text: &str, kind| app.dialog().message(text).kind(kind).title("Tide").show(|_| {});
+    let Some(sup) = app.try_state::<SidecarState>().and_then(|s| s.0.lock().unwrap().clone()) else {
+        return say("Tide could not start again. Nothing was changed. Close Tide and open it again.", MessageDialogKind::Error);
+    };
+    #[cfg(target_os = "android")]
+    let before = || android_host::restart_after_fatal(app).and_then(|ok| if ok { Ok(()) } else { Err("core service could not be bound".to_string()) });
+    #[cfg(not(target_os = "android"))]
+    let before = || Ok(());
+    match key_reset::start_with_new_identity(data_dir, &sup, before) {
+        Ok(Some(to)) => log::warn!("device identity key set aside as {}; starting again", to.display()),
+        Ok(None) => log::warn!("key reset: the key file needed no move; starting again"),
+        Err(key_reset::ResetError::NotMoved(e)) => {
+            log::error!("key reset: could not move the key file: {e}");
+            say("Tide could not move the damaged file, so nothing was changed.", MessageDialogKind::Error)
+        }
+        Err(key_reset::ResetError::NotRestarted(e)) => {
+            log::error!("key reset: moved, but the service did not start: {e}");
+            say("The damaged file was set aside, but Tide could not start again. Close Tide and open it again.", MessageDialogKind::Error)
+        }
     }
 }
 
@@ -2486,8 +2530,8 @@ pub fn run() {
                     let switch_data_dir = data_dir.clone();
                     let events: Arc<dyn Fn(supervisor::SupervisorEvent) + Send + Sync> =
                         Arc::new(move |ev| match ev {
-                            supervisor::SupervisorEvent::Restarted { count } => {
-                                let _ = events_app.emit("tide://service-restarted", json!({ "count": count }));
+                            supervisor::SupervisorEvent::Restarted { count, by_owner } => {
+                                let _ = events_app.emit("tide://service-restarted", json!({ "count": count, "by_owner": by_owner }));
                                 let app3 = events_app.clone();
                                 let _ = std::thread::Builder::new()
                                     .name("tide-service-replay".into())
@@ -2506,12 +2550,24 @@ pub fn run() {
                                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                                 let text = switch_failed_message(&switch_data_dir, cause);
                                 log::error!("{text}");
-                                events_app
-                                    .dialog()
-                                    .message(text)
-                                    .kind(MessageDialogKind::Error)
-                                    .title("Tide")
-                                    .show(|_| {});
+                                let dlg = events_app.dialog().message(text).kind(MessageDialogKind::Error).title("Tide");
+                                if cause == supervisor::SwitchCause::KeyUnreadable {
+                                    // Only this button press moves the file; closing the dialog changes nothing.
+                                    let (app4, dir4) = (events_app.clone(), switch_data_dir.clone());
+                                    dlg.buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+                                        KEY_RESET_BUTTON.into(),
+                                        "Close".into(),
+                                    ))
+                                    .show(move |pressed| {
+                                        if pressed {
+                                            let _ = std::thread::Builder::new()
+                                                .name("tide-key-reset".into())
+                                                .spawn(move || run_key_reset(&app4, &dir4));
+                                        }
+                                    });
+                                } else {
+                                    dlg.show(|_| {});
+                                }
                             }
                         });
                     let cfg = supervisor::SupervisorConfig {
@@ -3367,8 +3423,27 @@ mod stepa_review_fix_tests {
     fn wp4_key_unreadable_message_is_plain() {
         let m = switch_failed_message(std::path::Path::new("/tmp/tide-data"), supervisor::SwitchCause::KeyUnreadable);
         assert!(m.contains("/tmp/tide-data") && m.contains("device_identity.key"));
-        assert!(m.contains("Nothing was changed") && m.contains("Do not delete the file"));
+        assert!(m.contains("Nothing was changed") && m.contains("only this one file"));
+        assert!(m.contains("\u{201c}Use a new identity\u{201d}") && m.contains("Start fresh"), "{m}");
+        assert!(!m.to_lowercase().contains("help"), "no one to ask for help: {m}");
         assert!(!m.contains("sidecar") && !m.contains("DC-") && !m.contains("79"), "no internal jargon: {m}");
+    }
+
+    /// The phone's own sentence for an unusable key file: no folder, no backup, a way out the user can reach.
+    #[test]
+    fn android_key_unreadable_message_gives_a_phone_way_out() {
+        let dir = std::path::Path::new("/data/user/0/com.tide.app/files");
+        let phone = key_unreadable_message(dir, true);
+        assert!(phone.contains("Nothing was changed and nothing was deleted"), "{phone}");
+        assert!(!phone.contains("Clearing") && !phone.contains("app data") && !phone.contains("deletes"), "no advice to clear data: {phone}");
+        assert!(phone.contains("Tap \u{201c}Use a new identity\u{201d}") && phone.contains("Start fresh"), "the button and the next step: {phone}");
+        assert!(!phone.contains("backup") && !phone.contains("folder") && !phone.contains("device_identity.key") && !phone.contains("/data/"), "nothing a phone user cannot reach: {phone}");
+        assert!(!phone.contains("sidecar") && !phone.contains("DC-") && !phone.contains("79"), "no internal jargon: {phone}");
+        assert!(!phone.to_lowercase().contains("help"), "no one to ask for help: {phone}");
+        let desk = key_unreadable_message(dir, false);
+        assert!(!desk.to_lowercase().contains("help"), "no one to ask for help: {desk}");
+        assert!(desk.contains("only this one file") && desk.contains("Start fresh") && desk.contains("device_identity.key"), "desktop text: {desk}");
+        assert_eq!(desk, switch_failed_message(dir, supervisor::SwitchCause::KeyUnreadable), "on this build the shell uses the desktop text");
     }
 
     /// A2 (n6): the failure text is plain words, names the folder, and carries no internal jargon.

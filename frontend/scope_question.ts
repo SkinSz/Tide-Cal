@@ -27,6 +27,7 @@ function settle(choice: ScopeChoice | null): void {
   pending = null;
   const d = el<HTMLDialogElement>("scope-dialog");
   if (d.open !== false) d.close();
+  document.dispatchEvent?.(new CustomEvent("tide:sheets-changed")); // lift inert before focusing (the close event is async)
   const back = returnTo;
   returnTo = null;
   back?.focus?.();
@@ -56,6 +57,7 @@ export function askScope(kind: ScopeKind): Promise<ScopeChoice | null> {
   return new Promise((resolve) => {
     pending = resolve;
     d.showModal();
+    document.dispatchEvent?.(new CustomEvent("tide:sheets-changed"));
     el(end ? "scope-cancel" : "scope-one").focus();
   });
 }

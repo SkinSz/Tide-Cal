@@ -404,7 +404,7 @@ function initNav(): void {
 }
 
 /** TD-104: fill the About section (sidecar build + shell build). */
-async function loadAbout(): Promise<void> {
+export async function loadAbout(): Promise<void> {
   const set = (id: string, text: string): void => {
     const el = document.getElementById(id);
     if (el) el.textContent = text;
@@ -443,4 +443,40 @@ async function init(): Promise<void> {
   document.getElementById("options-cancel")?.addEventListener("click", () => void cancelEdits());
 }
 
-void init();
+/** What the General choices are now, read from the shell (the phone's Options screen shows them). */
+export type GeneralKey = "general_theme" | "general_time_format" | "general_locale" | "general_notify_attention";
+export async function readGeneralChoices(): Promise<Pick<TideSettings, GeneralKey>> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  const cur = { ...DEFAULTS, ...settingsFromShell(await invoke<ShellSettings>("get_settings")) };
+  return {
+    general_theme: cur.general_theme === "light" ? "light" : "dark",
+    general_time_format: cur.general_time_format === "12h" ? "12h" : "24h",
+    general_locale: ["de", "en-GB", "en-US"].includes(cur.general_locale) ? cur.general_locale : "system",
+    general_notify_attention: cur.general_notify_attention !== false,
+  };
+}
+
+/**
+ * DC-29 4.17d: one choice is stored at once. The shell takes the whole settings record, so the saved record is read,
+ * the one key is changed, and the record goes back (the sync numbers and the rest stay as they were). The look and the
+ * clock style are applied the way the desktop applies them after Save.
+ */
+let saveChain: Promise<unknown> = Promise.resolve();
+export function saveGeneralChoice(key: GeneralKey, value: string | boolean): Promise<void> {
+  // One at a time: each save reads the stored record and writes it back, so two quick taps must not interleave.
+  const run = saveChain.then(() => saveGeneralChoiceNow(key, value));
+  saveChain = run.catch(() => {});
+  return run;
+}
+
+async function saveGeneralChoiceNow(key: GeneralKey, value: string | boolean): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  const saved = await invoke<ShellSettings>("get_settings");
+  const dotted = FLAT_TO_SHELL[key]!;
+  await invoke("set_settings", { settings: { ...saved, [dotted]: value } });
+  const pending = { ...DEFAULTS, ...settingsFromShell({ ...saved, [dotted]: value }) };
+  await applyGeneralLive(pending);
+}
+
+// The calendar window loads this file too (for the phone's Options screen); only the options window runs the page.
+if (document.getElementById("options-content")) void init();

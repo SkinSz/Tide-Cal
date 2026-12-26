@@ -240,12 +240,15 @@ describe("TR-6: day list rows", () => {
     expect(rows[0]!.classList.contains("day-row-allday")).toBe(true);
     expect(rows[1]!.classList.contains("day-row-allday")).toBe(false);
   });
-  test("TR-6 a tap on a row opens the appointment through the existing desktop dialog event (details sheet comes with slice 6b)", async () => {
+  test("TR-6 a tap on a row asks for the details sheet (the editor opens from its Edit button)", async () => {
     await boot({ events });
     const got: string[] = [];
-    env.doc.addEventListener("tide:eventclick", (e) => got.push(((e as FEvent).detail as Ev).title));
+    const editor: string[] = [];
+    env.doc.addEventListener("tide:eventdetails", (e) => got.push(((e as FEvent).detail as Ev).title));
+    env.doc.addEventListener("tide:eventclick", () => editor.push("x"));
     env.doc.querySelectorAll(".day-row")[1]!.click();
     expect(got).toEqual(["Market"]);
+    expect(editor).toEqual([]);
   });
 });
 

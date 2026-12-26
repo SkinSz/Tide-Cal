@@ -201,21 +201,24 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-165 | Android: `can_ask` is false after the first notification dialog was dismissed without a refusal | OPEN | TD-149 |
 | TD-166 | Android: many due reminders are posted in a tight loop; the system may drop notifications over its rate limit | OPEN | TD-149 |
 | TD-167 | Android: after a rare failure of the alarm receiver itself, a due reminder waits for the next trigger instead of retrying | OPEN | TD-149 |
+| TD-170 | Phone export is not the share sheet of DC-29 4.16d (a snackbar after a file save) | OPEN | TD-149 |
+| TD-171 | Pull to sync shows a text pill, not the round indicator of DC-29 4.15g | FIXED | TD-149 |
+| TD-172 | Tide's main app was stopped by Android's low-memory killer on a 2 GB emulator | CLOSED BY DECISION | TD-149 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 83 |
+| FIXED | 84 |
 | FIXED (reduced form) | 3 |
-| OPEN | 52 |
+| OPEN | 53 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
-| CLOSED BY DECISION | 12 |
+| CLOSED BY DECISION | 13 |
 | MERGED | 2 |
-| **Total** | **166** |
+| **Total** | **169** |
 
 ---
 
@@ -1516,3 +1519,21 @@ Count per status:
 - **Title:** While a pairing code is shown on a phone (as a QR code or as text), screenshots and screen recording are not blocked, and the screen may dim and lock before the other device has taken the code. The code lives at most 10 minutes and works once (DC-05 Appendix B), which limits the exposure. Possible later work: block screenshots (the platform's secure-window flag) and keep the screen awake while a code is shown, both ending with the offer.
 - **Priority:** 2/10 — LOW
 - **Status:** OPEN. Deferred by the project owner on 2026-12-25 (not needed for the first Android version).
+
+## TD-170 — Phone export is not the share sheet of DC-29 4.16d
+- **ID:** TD-170
+- **Title:** On a phone, "Share calendar file" still uses the desktop save dialog and then shows a short "Calendar file ready." line. DC-29 4.16d wants the Android share sheet, with that line only when the share sheet reports it was used. Found by the WP 6c review.
+- **Priority:** 4/10 — MEDIUM (the phone cannot hand the file to a mail app until WP 9)
+- **Status:** OPEN. Belongs to WP 9 (`writeUri`, `shareFile`, `FileProvider`).
+
+## TD-171 — Pull to sync shows a text pill, not the round indicator
+- **ID:** TD-171
+- **Title:** DC-29 4.15g describes a small round indicator that follows the finger and spins until the sync ends. The built version shows a text pill ("Pull down to sync", "Release to sync", "Syncing…"). Behaviour (threshold, sideways rule, one run at a time, snackbar with the status text) is as specified. Found by the WP 6c review.
+- **Priority:** 1/10 — LOW (look only)
+- **Status:** FIXED 2026-12-26. The text pill is now a round indicator: it follows the pull (arc fills, circle slides down), turns solid at 64 dp, spins after release until the sync ends, then disappears and the snackbar shows the status text. Screen readers get the words "Pull down to sync", "Release to sync", "Syncing…". Tests: `tests/dc29_screens_dom.test.ts`, TR-26.
+
+## TD-172 — Tide's main app was stopped by the low-memory killer on a 2 GB emulator
+- **ID:** TD-172
+- **Title:** On a 2 GB RAM emulator Android stopped Tide's main app (about 250 MB resident: the web view plus the core). The minimum RAM a phone needs is not stated anywhere yet.
+- **Priority:** 4/10 — MEDIUM (unknown until measured)
+- **Status:** CLOSED BY DECISION (owner, 2026-12-26): phones with less than 4 GB RAM are not supported. No minimum-RAM measurement is planned.

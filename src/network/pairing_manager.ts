@@ -74,7 +74,7 @@ export class PairingRefusedError extends Error {
  * bad proofs or by its lifetime, malformed).
  */
 export const PAIRING_CODE_INVALID_MESSAGE =
-  "This pairing code is no longer valid. Create a new one.";
+  "This pairing code is no longer valid. Open Devices & sync again on the other device.";
 
 /**
  * A refused code. The message is always the single P13 text; `reason` is a

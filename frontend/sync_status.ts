@@ -122,6 +122,16 @@ export async function refreshSyncStatus(): Promise<void> {
     btn.textContent = view.text;
     btn.title = view.detail;
     btn.dataset.tone = view.tone;
+    // Phone (DC-29 4.15a): the former tooltip is a visible second line, next to the text in the drawer and in Devices & sync.
+    for (const id of ["sync-detail-menu", "sync-detail-devices"]) {
+      const line = document.getElementById(id);
+      if (line) line.textContent = view.detail;
+    }
+    const big = document.getElementById("devices-status-text");
+    if (big) {
+      big.textContent = view.text;
+      big.dataset.tone = view.tone;
+    }
     clickTarget =
       view.opens === "conflicts"
         ? "btn-conflicts"

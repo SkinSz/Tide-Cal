@@ -102,6 +102,13 @@ pub fn start_core(app: &AppHandle) -> Result<bool, String> {
     Ok(r.ok)
 }
 
+/// After a core that ended with a fatal code (76 to 79): waits until the client has unbound it, clears the old exit
+/// file, binds again. Blocks (up to about 10 s); never call it from the main thread.
+pub fn restart_after_fatal(app: &AppHandle) -> Result<bool, String> {
+    let r: StartCore = host(app)?.0.run_mobile_plugin("restartAfterFatal", ()).map_err(|e| e.to_string())?;
+    Ok(r.ok)
+}
+
 /// `getNoBackupFilesDir()`, where the core keeps its data.
 pub fn data_dir(app: &AppHandle) -> Result<String, String> {
     host(app)?.0.run_mobile_plugin("dataDir", ()).map_err(|e| e.to_string())

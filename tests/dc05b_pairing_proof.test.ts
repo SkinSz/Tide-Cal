@@ -59,7 +59,7 @@ import { EndpointCache } from "../src/network/endpoint_bridge.ts";
 type Id = ReturnType<typeof generateIdentity>;
 const b64 = (u: Uint8Array) => Buffer.from(u).toString("base64");
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const P13 = "This pairing code is no longer valid. Create a new one.";
+const P13 = "This pairing code is no longer valid. Open Devices & sync again on the other device.";
 
 const offers: PairingOffer[] = [];
 const servers: Array<{ close(): void }> = [];

@@ -27,6 +27,17 @@ export function swipeStep(sx: number, sy: number, ex: number, ey: number, screen
   return 0;
 }
 
+// --- pull down to sync (4.15g) ---------------------------------------------
+
+export const PULL_MIN_DP = 64;
+
+/** A downward pull of at least 64 dp that is clearly more vertical than sideways (a sideways swipe never counts). */
+export function isPull(sx: number, sy: number, ex: number, ey: number): boolean {
+  const dx = ex - sx;
+  const dy = ey - sy;
+  return dy >= PULL_MIN_DP && dy >= SWIPE_RATIO * Math.abs(dx);
+}
+
 interface TouchLike {
   clientX: number;
   clientY: number;
@@ -60,7 +71,7 @@ export function applyChrome(on: boolean): void {
   if (on) {
     bar.append(...els(PHONE_BAR), ...tail(spacer, seg));
     $("attention-row")?.append(...els(["btn-conflicts", "btn-sync-errors", "editing-off-line"]));
-    $("drawer-status")?.append(...els(["sync-status"]));
+    $("drawer-status")?.prepend(...els(["sync-status"])); // text first, then its detail line and Sync now (4.15a, 4.15b)
     const main = $("calendar-grid");
     if (main && newBtn) main.parentElement?.insertBefore(newBtn, main.nextSibling);
     if (newBtn) {
@@ -68,6 +79,7 @@ export function applyChrome(on: boolean): void {
       newBtn.setAttribute("aria-label", "New event");
     }
     label?.setAttribute("aria-live", "polite");
+    label?.setAttribute("tabindex", "-1"); // focus lands here when the control that opened a sheet is gone (4.21c)
     const exp = $("menu-export");
     if (exp) exp.textContent = "Share calendar file…";
     for (const id of SUB_LINES) {
@@ -84,6 +96,7 @@ export function applyChrome(on: boolean): void {
     $("btn-next")?.setAttribute("aria-label", "Next");
     label?.removeAttribute("aria-live");
     label?.removeAttribute("aria-label");
+    label?.removeAttribute("tabindex");
     if (newBtn) {
       newBtn.textContent = "+ New event";
       newBtn.removeAttribute("aria-label");
@@ -132,6 +145,10 @@ export interface PhoneHooks {
   navigate: (dir: -1 | 1) => void;
   closeDrawer: () => void;
   render: () => void;
+  /** Pull down to sync: starts Sync now (or joins the run that is going) and resolves with the status text afterwards. */
+  syncNow?: () => Promise<string>;
+  /** Shows a short line at the bottom. */
+  notify?: (text: string) => void;
 }
 
 /** Wire the phone-only behaviour. Safe to call on any window: everything is gated by isPhone(). */
@@ -180,6 +197,53 @@ export function initPhone(hooks: PhoneHooks): void {
     start = null;
   });
 
+  // Pull down to sync: only on the calendar, only when the body is scrolled to its very top (4.15g).
+  let pull: TouchLike | null = null;
+  const indicator = $("pull-indicator");
+  const field = (t: HTMLElement | null): boolean => !t?.closest || Boolean(t.closest("input, select, textarea, [contenteditable]"));
+  // The round indicator: data-state is pulling / ready / refreshing; --pull (0..1) turns the arc and slides the circle with the finger.
+  const say = (state: "pulling" | "ready" | "refreshing" | null, text = "", progress = 1): void => {
+    if (!indicator) return;
+    indicator.hidden = state === null;
+    if (state === null) return;
+    indicator.setAttribute("data-state", state);
+    if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) indicator.setAttribute("data-still", "");
+    indicator.style.setProperty("--pull", String(Math.min(1, Math.max(0, progress))));
+    const label = $("pull-text");
+    if (label) label.textContent = text;
+  };
+  root?.addEventListener("touchstart", (e) => {
+    pull = null;
+    if (!isPhone() || !hooks.syncNow || field(e.target as HTMLElement | null)) return;
+    if (document.querySelector("dialog[open]") || $("menu-drawer")?.hidden === false) return;
+    if ((root.scrollTop ?? 0) > 0) return;
+    pull = firstTouch(e, "touches") ?? null;
+  });
+  root?.addEventListener("touchmove", (e) => {
+    const t = firstTouch(e, "touches");
+    if (!pull || !t) return;
+    const dy = t.clientY - pull.clientY;
+    if (dy >= PULL_MIN_DP && isPull(pull.clientX, pull.clientY, t.clientX, t.clientY)) say("ready", "Release to sync");
+    else if (dy > 16) say("pulling", "Pull down to sync", dy / PULL_MIN_DP);
+    else say(null);
+  });
+  root?.addEventListener("touchend", (e) => {
+    const s = pull;
+    pull = null;
+    const end = firstTouch(e, "changedTouches");
+    if (!s || !end || !hooks.syncNow) return say(null);
+    if (!isPull(s.clientX, s.clientY, end.clientX, end.clientY)) return say(null);
+    say("refreshing", "Syncing…");
+    void hooks.syncNow().then((text) => {
+      say(null);
+      if (text) hooks.notify?.(text);
+    });
+  });
+  root?.addEventListener("touchcancel", () => {
+    pull = null;
+    say(null);
+  });
+
   // The attention row and the menu dot follow the badges, which change after the page has drawn.
   document.addEventListener("tide:rendered", refreshAttention);
   if (typeof MutationObserver === "function") {
@@ -210,6 +274,7 @@ export function applyInsets(i: Partial<Insets>): void {
   s.setProperty("--inset-left", px(i.left));
   s.setProperty("--inset-right", px(i.right));
   s.setProperty("--inset-ime", px(i.ime));
+  document.dispatchEvent?.(new CustomEvent("tide:insets")); // an open sheet scrolls its focused field into view
 }
 
 /** Phone only, inside the shell: take the current sizes, then follow the shell's events. */

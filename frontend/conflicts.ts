@@ -28,6 +28,7 @@ import type {
 } from "../src/application/conflicts_ui.ts";
 import { disambiguateLabels, shortId } from "../src/domain/device_names.ts";
 import { syncOp } from "./devices.ts";
+import { isPhone } from "./phone.ts";
 import { formatTimeLabel, getTimeFormat, type TimeFormat } from "./theme.ts";
 
 /**
@@ -900,7 +901,22 @@ function el<T extends HTMLElement>(id: string): T {
   return dlg().querySelector(`#${id}`) as T;
 }
 
+/** DC-29 4.13a: on a phone the dialog shows the list or one conflict, by this attribute (the desktop shows both). */
+function setPane(pane: "list" | "detail"): void {
+  dlg().dataset.pane = pane;
+  if (isPhone()) el<HTMLElement>("conflict-title").textContent = pane === "detail" ? "Conflict" : "Conflicts"; // the app bar names the pane (4.13a)
+}
+
+/** DC-29 4.13e: a conflict is marked by a word and a glyph as well as by colour (phone only). */
+function conflictMark(): HTMLElement {
+  const m = document.createElement("span");
+  m.className = "conflict-mark";
+  m.textContent = "⚠ Conflict";
+  return m;
+}
+
 async function renderList(): Promise<void> {
+  setPane("list");
   const listEl = el<HTMLDivElement>("conflict-list");
   const detailEl = el<HTMLDivElement>("conflict-detail");
   detailEl.replaceChildren(emptyNote("Select a conflict to compare the versions."));
@@ -944,6 +960,7 @@ async function renderList(): Promise<void> {
         /* keep the neutral fallback */
       });
     row.append(titleSpan, subSpan);
+    if (isPhone()) row.append(conflictMark());
     row.addEventListener("click", () => void selectConflict(item.conflict_id));
     listEl.appendChild(row);
   }
@@ -997,6 +1014,7 @@ async function selectConflict(conflictId: string): Promise<void> {
 
   const detailEl = el<HTMLDivElement>("conflict-detail");
   detailEl.replaceChildren();
+  setPane("detail");
   if (detail === null || view === null) {
     detailEl.appendChild(emptyNote("This conflict can't be shown right now."));
     return;
@@ -1009,6 +1027,7 @@ async function selectConflict(conflictId: string): Promise<void> {
   headerLine.className = "conflict-header";
   headerLine.textContent = view.header;
   detailEl.append(heading, headerLine);
+  if (isPhone()) heading.after(conflictMark());
 
   // A.1: the versions side by side, one column per device.
   const sides = document.createElement("div");
@@ -1036,18 +1055,21 @@ async function selectConflict(conflictId: string): Promise<void> {
   detailEl.appendChild(sides);
 
   // P1: "Show all details" expands whole-record sub-fields that are equal.
+  // Phone (DC-29 4.13b): it comes after the Keep and Decide later buttons, so it is added after them below.
+  let more: HTMLButtonElement | null = null;
   if (view.hasHidden) {
-    const more = document.createElement("button");
+    more = document.createElement("button");
     more.type = "button";
     more.className = "conflict-show-all";
     more.textContent = "Show all details";
     let all = false;
-    more.addEventListener("click", () => {
+    const btn = more;
+    btn.addEventListener("click", () => {
       all = !all;
-      more.textContent = all ? "Show only differences" : "Show all details";
+      btn.textContent = all ? "Show only differences" : "Show all details";
       for (const { box, cp } of valueBoxes) fillLines(box, all ? cp.allLines : cp.lines);
     });
-    detailEl.appendChild(more);
+    if (!isPhone()) detailEl.appendChild(btn);
   }
 
   // A.6: buttons name the side; §4 mapping unchanged.
@@ -1067,6 +1089,7 @@ async function selectConflict(conflictId: string): Promise<void> {
   later.addEventListener("click", () => void actDecideLater(d));
   actions.appendChild(later);
   detailEl.appendChild(actions);
+  if (more && isPhone()) detailEl.appendChild(more);
 
   // P3: raw values only inside a collapsed disclosure (never open by default).
   const tech = document.createElement("details");
@@ -1088,6 +1111,11 @@ async function selectConflict(conflictId: string): Promise<void> {
     tech.append(label, pre);
   }
   detailEl.appendChild(tech);
+  if (isPhone()) {
+    // The pane changed under the user: the conflict's title takes the focus (DC-29 4.21c).
+    heading.setAttribute("tabindex", "-1");
+    heading.focus?.({ preventScroll: true });
+  }
 }
 
 function fillLines(box: HTMLElement, lines: ValueLine[]): void {
@@ -1135,8 +1163,15 @@ async function actResolve(
     showError(`Couldn't save your choice: ${String(err)}`);
     return;
   }
+  const before = [...dlg().querySelectorAll<HTMLElement>(".conflict-row")].findIndex((r) => r.dataset.conflictId === detail.conflict_id);
   await renderList(); // re-renders empty detail
   await refreshBadge();
+  // DC-14 owner amendment, DC-29 4.13c: the next unresolved conflict opens at once; none left shows the list's empty text.
+  if (isPhone()) {
+    const rows = [...dlg().querySelectorAll<HTMLElement>(".conflict-row")];
+    const next = rows[Math.max(before, 0)] ?? rows[0];
+    if (next?.dataset.conflictId) await selectConflict(next.dataset.conflictId);
+  }
 }
 
 /** "Decide later" = §4 skip: writes nothing (TR-2); moves to the next one. */

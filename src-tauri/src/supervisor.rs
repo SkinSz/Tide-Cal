@@ -72,7 +72,8 @@ pub struct SupervisorConfig {
 
 #[derive(Clone, Debug)]
 pub enum SupervisorEvent {
-    Restarted { count: u32 },
+    /// `by_owner`: the owner pressed "Use a new identity"; the window shows no "stopped" banner then.
+    Restarted { count: u32, by_owner: bool },
     RestartsExhausted,
     /// A2: the service exited with EXIT_SWITCH_FAILED; no restart.
     SwitchFailed(SwitchCause),
@@ -92,6 +93,8 @@ struct Shared {
     /// Lock order: spawn_gate, then `current`. `current` is never held while spawn_gate is taken, and callers
     /// (`current()`) never touch spawn_gate, so they cannot wait behind a slow factory.
     spawn_gate: Mutex<()>,
+    /// Set when supervision ended with a SwitchFailed event; `start_again` is allowed only then.
+    ended_switch_failed: AtomicBool,
 }
 
 pub struct Supervisor {
@@ -116,13 +119,40 @@ impl Supervisor {
             journal: Mutex::new(None),
             fresh_exemption_used: AtomicBool::new(false),
             spawn_gate: Mutex::new(()),
+            ended_switch_failed: AtomicBool::new(false),
         });
-        let monitor = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("tide-supervisor".into())
-            .spawn(move || monitor_loop(monitor))
-            .map_err(|e| format!("spawn supervisor thread: {e}"))?;
+        spawn_monitor(&shared)?;
         Ok(Arc::new(Supervisor { shared }))
+    }
+
+    /// True after a SwitchFailed exit until `start_again` has started the service.
+    pub fn waiting_for_restart(&self) -> bool {
+        self.shared.ended_switch_failed.load(Ordering::SeqCst)
+    }
+
+    /// After a SwitchFailed exit (supervision ended, no service): start the service once more, the same way a
+    /// restart does, and supervise it again. The caller has fixed the cause first (only the owner's button press).
+    /// Err when supervision did not end that way, or the service cannot be started (nothing is retried).
+    pub fn start_again(&self) -> Result<(), String> {
+        let sh = &self.shared;
+        let gate = sh.spawn_gate.lock().unwrap();
+        if sh.shutdown.load(Ordering::SeqCst) {
+            return Err("shutting down".into());
+        }
+        if !sh.ended_switch_failed.swap(false, Ordering::SeqCst) {
+            return Err("the service is not waiting for a restart".into());
+        }
+        match (sh.cfg.spawn)(Arc::clone(&sh.notices)) {
+            Ok(new) => *sh.current.lock().unwrap() = Some(Arc::new(new)),
+            Err(e) => {
+                sh.ended_switch_failed.store(true, Ordering::SeqCst); // the owner may try again
+                return Err(e);
+            }
+        }
+        drop(gate);
+        spawn_monitor(sh)?;
+        (sh.events)(SupervisorEvent::Restarted { count: 0, by_owner: true });
+        Ok(())
     }
 
     /// A2: tell the supervisor where the identity-switch journal lives, so the restart exemption of
@@ -221,6 +251,15 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn spawn_monitor(sh: &Arc<Shared>) -> Result<(), String> {
+    let monitor = Arc::clone(sh);
+    std::thread::Builder::new()
+        .name("tide-supervisor".into())
+        .spawn(move || monitor_loop(monitor))
+        .map(|_| ())
+        .map_err(|e| format!("spawn supervisor thread: {e}"))
 }
 
 fn monitor_loop(sh: Arc<Shared>) {
@@ -336,6 +375,7 @@ fn handle_death(
         if let Some(cause_kind) = switch_cause(exit_code) {
             // A2: the identity switch could not finish. A restart would fail the same way: no loop, the shell tells the user.
             log::error!("background service could not finish starting fresh ({cause}); not restarting");
+            sh.ended_switch_failed.store(true, Ordering::SeqCst);
             (sh.events)(SupervisorEvent::SwitchFailed(cause_kind));
             return false;
         }
@@ -362,8 +402,9 @@ fn handle_death(
         }
         // The factory runs under `spawn_gate` but WITHOUT the `current` lock: on Android it waits for the new
         // core's descriptor with no time limit, and `current` stays None meanwhile, so callers get
-        // NOT_RESPONDING at once. Only this function installs a service (Supervisor::start does it once, before
-        // the monitor thread exists), so two services can never be installed. shutdown() sets the flag, cancels
+        // NOT_RESPONDING at once. Only this function installs a service (Supervisor::start does it once before the
+        // monitor thread exists; start_again does it under spawn_gate after supervision ended, when no monitor
+        // runs), so two services can never be installed. shutdown() sets the flag, cancels
         // the factory's wait, then takes spawn_gate: it either sees the flag here (nothing is started) or waits
         // until the install below and then shuts the new service down itself.
         let gate = sh.spawn_gate.lock().unwrap();
@@ -376,7 +417,7 @@ fn handle_death(
         drop(gate);
         match spawned {
             Ok(_) => {
-                (sh.events)(SupervisorEvent::Restarted { count: restarts.len() as u32 });
+                (sh.events)(SupervisorEvent::Restarted { count: restarts.len() as u32, by_owner: false });
                 return true;
             }
             Err(e) => {
@@ -390,7 +431,7 @@ fn handle_death(
 }
 
 /// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-fn utc_stamp(secs: u64) -> (String, String) {
+pub(crate) fn utc_stamp(secs: u64) -> (String, String) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let z = days + 719_468;
