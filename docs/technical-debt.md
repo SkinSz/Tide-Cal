@@ -192,6 +192,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-156 | Android: no signal re-arms the reminder alarm after the core rewrites the fire list | FIXED | TD-149 |
 | TD-157 | Android host reminder mode never clears old delivered-reminder records | FIXED | TD-149 |
 | TD-158 | Android: a reminder the phone could not show is not remembered, so the calendar cannot list it as missed | OPEN | TD-149 |
+| TD-159 | Android: a shown pairing code is not protected from screenshots, and the screen may dim | OPEN | TD-149 |
 | TD-160 | Android: the fire list holds 64 reminders and the core may not run for weeks, so reminders stop silently | OPEN | TD-149 |
 | TD-161 | Android: all-day reminder times may be stale after a time-zone change until the core next starts | OPEN | TD-149 |
 | TD-162 | Android: requesting the notification permission holds a worker thread while the dialog is open | OPEN | TD-149 |
@@ -207,14 +208,14 @@ Count per status:
 |---|---|
 | FIXED | 83 |
 | FIXED (reduced form) | 3 |
-| OPEN | 51 |
+| OPEN | 52 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **165** |
+| **Total** | **166** |
 
 ---
 
@@ -1509,3 +1510,9 @@ Count per status:
 - **Title:** If `fireDue` fails in `AlarmReceiver` (only `locked()` itself can throw: opening or locking `no_backup/alarm.lock`), the catch block re-arms with `after = now`. The due reminder that failed is not posted and waits for the next core notice, the next reminder's alarm or a boot; if none comes before its event ends, it is discarded unseen. Rare (an I/O failure on the app's own private folder). Fix if seen: re-arm with no lower bound in the catch block, after checking that a lock that keeps failing cannot cause a tight loop. Found by the round-3 review of WP 7 (F2).
 - **Priority:** 2/10 — LOW
 - **Status:** OPEN.
+
+## TD-159 — Android: a shown pairing code is not protected from screenshots, and the screen may dim
+- **ID:** TD-159
+- **Title:** While a pairing code is shown on a phone (as a QR code or as text), screenshots and screen recording are not blocked, and the screen may dim and lock before the other device has taken the code. The code lives at most 10 minutes and works once (DC-05 Appendix B), which limits the exposure. Possible later work: block screenshots (the platform's secure-window flag) and keep the screen awake while a code is shown, both ending with the offer.
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN. Deferred by the project owner on 2026-12-25 (not needed for the first Android version).

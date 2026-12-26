@@ -150,6 +150,17 @@ The exact Windows process model is an implementation decision.
 The architectural requirement is that synchronization can operate without
 the main calendar window remaining open.
 
+[AMENDMENT 2026-12-25, authorized by project owner: the phone version
+(Android) is an installed phone application, not a desktop application,
+and its background operation is limited by the operating system. On
+Android, synchronization runs while the application is open and in short
+background windows about once an hour on Wi-Fi; the phone is not promised
+to be reachable at other times, and it dials out to its desktop peers.
+This amendment changes ONLY these two statements for Android (section 3,
+"Tide MUST behave as a normal installed desktop application", and this
+section's window-independent synchronization); all other frozen decisions
+remain in force. Details: DC-30.]
+
 
 ==================================================
 5. LOCAL PERSISTENCE

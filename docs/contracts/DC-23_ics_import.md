@@ -601,3 +601,10 @@ A.11 DECISIONS
     in the file keeps Tide's (A.3); derived id (A.2).
     Approved by the owner 2026-12-16: the whole appendix, with the place
     visible in the description of the opened appointment (A.8).
+
+AMENDMENT 2026-12-25 (Android; not built yet, WP 9): On Android the file
+comes from the system file picker or from "open with / share to Tide" as
+a content address. The shell reads it as text (at most 8 MiB, as
+import_ics) and passes it to the unchanged core operation. A file that
+arrives from outside the app is imported only after the user confirms
+(DC-29 §4.16b); its content is untrusted input as always (§3).

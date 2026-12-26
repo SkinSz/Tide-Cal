@@ -115,7 +115,9 @@ The desktop layout above the breakpoint is unchanged (D5).
       details" (conflicts.ts:1075).
   S11 Devices & sync: own name + Rename, a two-column pairing grid
       ("Create code" with a code text box and Copy; "enter a code" with
-      a paste box and "Pair device"), the paired list, "Manage paired
+      a paste box and "Pair device"; this is the original layout,
+      replaced on every platform by the 2026-12-25/26 amendment, see
+      4.14), the paired list, "Manage paired
       devices...", Recovery, minimum 620 px (index.html:203-259;
       style.css:579). The safety number after pairing appears only in a
       log line (devices.ts:331).
@@ -675,7 +677,9 @@ The desktop layout above the breakpoint is unchanged (D5).
           editor.ts). The suggestion for an unnamed phone is "Android
           phone" (DC-28 §4.2 already names it).
        c) "Pair another device": two stacked cards (not a two-column
-          grid, S11): [Show a code] and [Scan or enter a code].
+          grid, S11): [Show a code] and [Scan or enter a code]
+          (replaced by the 2026-12-25/26 amendment, see 4.14: one area,
+          QR first, one switch).
        d) "Paired devices": rows (name, sync line) and a 48 dp button
           "Manage paired devices..." (S11, index.html:254).
        e) "Recovery" block (Start fresh) as today, same text; the
@@ -684,7 +688,8 @@ The desktop layout above the breakpoint is unchanged (D5).
        f) The messages log (devices-log) becomes a list of muted lines
           under the cards, newest first, wrapping.
 
-     SHOW A CODE (card 1, QR with a code text, WP 13):
+     SHOW A CODE (card 1, QR with a code text, WP 13; replaced by the
+     2026-12-25/26 amendment below, see 4.14):
        - [Create code] (primary). The offer is the existing
          pairing_offer (devices.ts:304). Shown: the QR code, then the
          code text in a read-only box with [Copy code] and [Cancel
@@ -701,7 +706,9 @@ The desktop layout above the breakpoint is unchanged (D5).
        - Whether the screen stays awake and whether screenshots and
          the recent-apps thumbnail are blocked while a code is shown
          is open item OI-3 (verify V11).
-     SCAN OR ENTER A CODE (card 2):
+     SCAN OR ENTER A CODE (card 2; replaced by the 2026-12-25/26
+     amendment below, except the camera scan screen, which stays
+     planned for WP 13):
        - [Scan QR code] (primary) is present only where the scanner
          exists (Android; hidden on desktop, WP 13 step 3). First tap:
          the sentence "Tide uses the camera only to read the pairing
@@ -739,6 +746,45 @@ The desktop layout above the breakpoint is unchanged (D5).
        (paired_devices.ts:80-92). Unblock keeps its two-step
        confirmation. "Removed devices" section as today.
      Back: Paired devices -> Devices & sync -> calendar (4.19).
+
+     AMENDMENT 2026-12-25/26 (owner) - PAIRING: ONE AREA, QR FIRST, ONE SWITCH
+     (replaces the SHOW A CODE and SCAN OR ENTER A CODE rules above where
+     they differ; applies on every platform, Linux, Windows and Android, in
+     the same change (built in TD-149 WP 6c); DC-05 Appendix B.D P1 is
+     unchanged)
+       - One "Pair another device" area with two modes and one switch.
+         There is no [Create code] and no [Cancel offer] button.
+       - Opening the screen creates this device's offer at once. QR MODE
+         (default): one line "Show this code to your other device, or
+         load a picture of its code.", this device's QR code (size and
+         colours as above), then [Load QR image] (reads the OTHER
+         device's QR code from a picture file) and [Use a pairing code
+         instead].
+       - TEXT MODE (after [Use a pairing code instead]): the QR code and
+         [Load QR image] go away; this device's code shows as text with
+         [Copy code], and the box to paste the other device's code shows
+         with [Pair device] (and [Paste from clipboard] on the phone). The
+         switch then reads [Use a QR code instead]. The QR code and the
+         code text are never shown at the same time.
+       - Offer life: leaving the screen ends the offer; opening it again
+         starts a fresh one. The code is not treated as a secret beyond
+         that (owner 2026-12-26: pairing only happens when the user wants
+         it, so no extra guarding). An offer that
+         ends while the screen is open is replaced silently. If creating
+         it fails, the plain error text and [Try again] stand where the
+         QR code would be. Accepting the other device's code (text or
+         picture) first ends this device's own offer; on failure a fresh
+         offer starts, on success none until the screen is opened again.
+       - The text read from a picture goes through the same [Pair device]
+         path and the same refusal texts. A picture with no Tide pairing
+         QR code gives "No pairing QR code was found in that picture. Try
+         another picture, or use the pairing code instead." and sends
+         nothing. Pairing messages show inside the pairing area.
+       - The camera scan (Android, [Scan QR code], TD-149 WP 13) is not
+         built yet. The QR display and "Load QR image" are built on
+         Linux, Windows and Android (TD-149 WP 6c). Typing the code by hand is not offered: the box exists
+         for pasting.
+       - OI-11 is closed by this: "typed" means pasted.
 
 4.15 SYNC STATUS, SYNC NOW, SYNC ERRORS, QUARANTINE   (S12; DC-13; DC-16)
 
@@ -1110,15 +1156,26 @@ SK-7  Conflicts, list then detail                           [4.13]
 | > Technical details                  |
 +--------------------------------------+
 
-SK-8  Pairing: show a code                                  [4.14]
+SK-8  Pairing: one area, QR first (and text mode)           [4.14]
 +--------------------------------------+
-| [<] Show a code                      |
+| PAIR ANOTHER DEVICE                  |
+| Show this code to your other device, |
+| or load a picture of its code.       |
 |        +--------------+              |
 |        |  [ QR code ] |              |
 |        +--------------+              |
-| Scan this on your other device.      |
-| [ code text ......................]  |
-| [ Copy code ]    [ Cancel offer ]    |
+| [ Load QR image ]                    |
+| [ Use a pairing code instead ]       |
++--------------------------------------+
+After [Use a pairing code instead] (text mode):
++--------------------------------------+
+| PAIR ANOTHER DEVICE                  |
+| [ code text of this device ......]   |
+| [ Copy code ]                        |
+| [ paste box for the other code ..]   |
+| [ Paste from clipboard ]             |
+| [ Pair device ]                      |
+| [ Use a QR code instead ]            |
 +--------------------------------------+
 
 SK-9  Devices & sync                                        [4.14]
@@ -1128,8 +1185,8 @@ SK-9  Devices & sync                                        [4.14]
 | [ Sync now ]                         |
 | This device: Phone        [Rename]   |
 | PAIR ANOTHER DEVICE                  |
-| [ Show a code ]                      |
-| [ Scan or enter a code ]             |
+|  (one area: QR code, [Load QR image],|
+|   [Use a pairing code instead], SK-8)|
 | PAIRED DEVICES                       |
 |  Laptop    synced 18:02              |
 | [ Manage paired devices... ]         |
@@ -1137,7 +1194,7 @@ SK-9  Devices & sync                                        [4.14]
 |  Start fresh ...                     |
 +--------------------------------------+
 
-SK-10 Scan screen / typed code / result                     [4.14]
+SK-10 Scan screen (WP 13, not built) / pairing result       [4.14]
 +--------------------------------------+
 | [<] Scan code                        |
 |  (camera view fills the screen)      |
@@ -1329,13 +1386,14 @@ bounds and content descriptions.
         the two Keep buttons have the same class and neither has
         autofocus (DC-14 §4.2); after Keep the next conflict opens;
         the empty text appears when none is left.
-  TR-14 vitest. Devices & sync: the scan button exists only when the
-        scanner is reported present; the QR block exists only while an
-        offer is open and has a white background in both themes; after
-        the poll reports an ended offer the QR and the text are
-        removed and CODE_INVALID_TEXT is shown (reuse of the WP 13
-        test); a successful pairing renders the result card with the
-        safety number.
+  TR-14 vitest. Devices & sync (as amended 2026-12-25/26, see 4.14):
+        the scan button (WP 13, not built) exists only when the scanner
+        is reported present; the QR block exists only in QR mode while
+        an offer is open and has a white background in both themes;
+        there is no "Create code" and no "Cancel offer" button; an
+        offer that ends while the screen is open is replaced silently;
+        a successful pairing renders the result card with the safety
+        number.
   TR-15 vitest. Unpair: the panel text equals unpairPanelText (DC-27
         §4.1) and the two buttons are 48 dp class members.
   TR-16 vitest. Options: only Look, Time format, Date & number format,
@@ -1377,11 +1435,12 @@ bounds and content descriptions.
         shows the confirm sheet, then the result sheet; Cancel imports
         nothing (event count unchanged); sharing the export reaches
         the share sheet.
-  TR-24 emulator. Pairing: camera permission prompt appears only at
-        the first scan tap, never at start; scanning a QR that is not
-        a Tide code shows the existing refusal text; denying the
-        permission shows the typed-code hint; WP 13 device tests
-        otherwise unchanged.
+  TR-24 emulator (WP 13, not built). Pairing: camera permission
+        prompt appears only at the first scan tap, never at start;
+        scanning a QR that is not a Tide code shows the existing refusal
+        text; denying the permission shows the paste-code hint (the
+        code is pasted, never typed, see 4.14 amendment and DC-05 F.2);
+        WP 13 device tests otherwise unchanged.
   TR-25 emulator. Swipe and scroll: a vertical fling in the day list
         never changes the period; a horizontal swipe on the grid does.
   TR-26 vitest. Pull to sync: synthetic touch at scrollTop 0 with dy
@@ -1423,8 +1482,10 @@ bounds and content descriptions.
   OI-2  DC-19: amend: no tray on Android; "Sync now" is an in-app
         control (4.15b).
   OI-3  DC-05 / the Devices contract: whether a displayed pairing code
-        sets FLAG_SECURE and keeps the screen awake (V11); the
-        scanner dependency decision (TD-149 WP 13 step 5).
+        sets FLAG_SECURE and keeps the screen awake (V11). The 2026-12-26
+        amendment of 4.14 says the code is not treated as a secret
+        beyond the offer's life, so no extra guarding is built. The
+        scanner dependency decision (TD-149 WP 13 step 5) is open.
   OI-4  DC-13: wording "Please restart Tide" (main.ts:95) for a phone;
         process model and core_exit event (WP 3).
   OI-5  DC-18 / DC-23: content URIs, share, "Share calendar file"
@@ -1494,7 +1555,9 @@ DECIDED (project owner, binding):
 
   D1  Version 1 is phone only (no tablet, no widgets); portrait-first.
   D2  Minimum Android version is 12 (API 31).
-  D3  Pairing works by QR code AND by typed code.
+  D3  Pairing works by QR code AND by pasted code (original wording:
+      "typed code"; the code is never typed, see the 2026-12-25/26
+      amendment of 4.14 and OI-11).
   D4  Background sync about hourly on Wi-Fi, plus on open and on
       change; no permanent notification.
   D5  The desktop layout above the breakpoint stays unchanged.

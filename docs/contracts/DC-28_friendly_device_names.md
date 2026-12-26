@@ -119,7 +119,7 @@ never lets anyone choose a name. This contract defines:
           until the user renames it; little gain over the short id.
        c) NO name until the user sets one; the rename field is
           pre-filled with a SUGGESTION from the OS family only
-          ("Linux PC", "Windows PC", later "Android phone") that the
+          ("Linux PC", "Windows PC", "Android phone") that the
           user must save explicitly.
      Recommended: c). Until a name is saved, nothing is sent and
      peers show "Device <short id>".
@@ -358,8 +358,9 @@ labels; its "told" list and the disambiguation of that list (P7) are removed.
   T1  Own-name updates via an optional HELLO field (DC-08
       amendment). TRIGGER: a third paired device, or the owner
       reports that a renamed device shows its old name on peers.
-  T2  Own-name suggestion for Android ("Android phone"). TRIGGER:
-      Android port starts.
+  T2  Own-name suggestion for Android ("Android phone"). CLOSED
+      2026-12-25: now part of §4.2 c). Built (branch feat/android-wp8,
+      commit 76cd9a8): the shell suggests "Android phone" on Android.
 
 ==================================================================
 9. OPEN ITEMS OWNED ELSEWHERE
