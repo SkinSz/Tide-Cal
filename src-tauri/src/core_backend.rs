@@ -676,7 +676,7 @@ mod tests {
         set_pending_fd(echo_core());
         wait_for("answer from the new core", || sup.ping().is_ok());
         let ev = events.lock().unwrap();
-        assert!(matches!(ev.as_slice(), [SupervisorEvent::Restarted { count: 1 }]), "{ev:?}");
+        assert!(matches!(ev.as_slice(), [SupervisorEvent::Restarted { count: 1, .. }]), "{ev:?}");
         drop(ev);
         sup.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

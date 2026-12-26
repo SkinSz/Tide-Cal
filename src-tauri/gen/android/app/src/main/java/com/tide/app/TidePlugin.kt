@@ -169,6 +169,14 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().put("ok", ok))
     }
 
+    /** After a fatal core exit, the owner's "Use a new identity": rebinds once the old binding is gone. */
+    @Command
+    fun restartAfterFatal(invoke: Invoke) {
+        val c = client(activity)
+        // Worker thread: the disconnect callback it waits for arrives on the main thread.
+        Thread { invoke.resolve(JSObject().put("ok", c.restartAfterFatal(10_000))) }.start()
+    }
+
     /** Unbinds without rebinding (restart budget used up, or the shell refuses this core). */
     @Command
     fun stopCore(invoke: Invoke) {

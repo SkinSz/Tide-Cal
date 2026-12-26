@@ -94,8 +94,9 @@ if ("__TAURI_INTERNALS__" in globalThis) {
   if ("__TAURI_INTERNALS__" in globalThis) {
     void import("@tauri-apps/api/event")
       .then(({ listen }) => {
-        void listen("tide://service-restarted", () => {
-          show("Tide's background service stopped and was restarted.", true);
+        void listen<{ by_owner?: boolean }>("tide://service-restarted", (ev) => {
+          // Not after the owner's own "Use a new identity": nothing crashed then.
+          if (!ev.payload?.by_owner) show("Tide's background service stopped and was restarted.", true);
           // A render during the restart showed an empty calendar (a failed list); reload it from the new service.
           document.dispatchEvent(new Event("tide:data-changed"));
         });
