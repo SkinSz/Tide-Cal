@@ -22,3 +22,8 @@ CLAUDE.local.md
 # is zero-byte and MUST NOT be bundled (Linux builds use system node).
 src-tauri/resources/runtime-node/
 diagnostics/
+
+# Android release key (WP 10): never in the repository
+*.jks
+*.keystore
+keystore.properties

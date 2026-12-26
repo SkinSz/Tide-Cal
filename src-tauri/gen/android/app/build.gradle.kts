@@ -13,6 +13,17 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// TD-149 WP 10: release signing key. keystore.properties (keys: password, keyAlias, storeFile) is read from
+// $TIDE_KEYSTORE_PROPERTIES or src-tauri/gen/android/keystore.properties. Absent file = UNSIGNED release build (CI, agents).
+val keystorePropsFile = System.getenv("TIDE_KEYSTORE_PROPERTIES")?.let { File(it) } ?: rootProject.file("keystore.properties")
+// A path that was given but does not exist is a mistake, not a request for an unsigned build.
+if (System.getenv("TIDE_KEYSTORE_PROPERTIES") != null && !keystorePropsFile.exists()) {
+    throw GradleException("TIDE_KEYSTORE_PROPERTIES points to ${keystorePropsFile.path}, which does not exist")
+}
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+}
+
 android {
     compileSdk = 36
     namespace = "com.tide.app"
@@ -30,6 +41,16 @@ android {
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     // libnode.so and libbetter_sqlite3.so are loaded by path from nativeLibraryDir: they must exist as files (P1 decision).
     packaging { jniLibs { useLegacyPackaging = true } }
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            create("release") {
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("password")
+                storeFile = file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("password")
+            }
+        }
+    }
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
@@ -44,6 +65,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             isMinifyEnabled = true
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }

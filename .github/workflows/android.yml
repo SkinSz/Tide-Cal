@@ -1,7 +1,7 @@
 name: android
 
 # TD-149 WP 1: build-only check that the Android shell compiles and packages.
-# Debug APKs for the emulator (x86_64) and the phone (aarch64). No signing, no publishing.
+# Debug APKs for the emulator (x86_64) and the phone (aarch64), plus an unsigned release build check. No signing, no publishing.
 
 on:
   workflow_dispatch:
@@ -51,6 +51,15 @@ jobs:
       - run: echo "::warning::APK built without libnode.so, libbetter_sqlite3.so and the core bundle (scripts/android_prepare_native.sh needs the local WP 0 build output)"
 
       - run: npx tauri android build --debug --target x86_64 --target aarch64 --apk
+
+      # TD-149 WP 10: proves an UNSIGNED release build still compiles (no keystore.properties here, no secrets).
+      - run: npx tauri android build --target aarch64 --apk
+
+      - name: Unsigned release APK exists and is not signed
+        run: |
+          apk=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk | head -1)
+          echo "$apk"
+          if "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"; then echo "::error::release APK is signed in CI"; exit 1; fi
 
       - uses: actions/upload-artifact@v4
         with:
