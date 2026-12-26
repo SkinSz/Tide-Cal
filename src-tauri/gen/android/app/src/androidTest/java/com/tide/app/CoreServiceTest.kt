@@ -567,6 +567,30 @@ class CoreServiceTest {
         assertTrue("USE_EXACT_ALARM granted", Regex("android.permission.USE_EXACT_ALARM: granted=true").containsMatchIn(dump))
     }
 
+    @Test fun multicastLockIsHeldWhileTheActivityIsResumedAndDroppedWhenItPauses() {
+        val p = TidePlugin(fakeActivity())
+        p.paused()
+        assertFalse(p.multicastHeld())
+        p.resumed()
+        assertTrue(p.multicastHeld())
+        assertTrue(shell("dumpsys wifi").contains("Multicaster{tide uid="))
+        p.paused()
+        assertFalse(p.multicastHeld())
+        assertFalse(shell("dumpsys wifi").contains("Multicaster{tide uid="))
+    }
+
+    @Test fun aPauseBeforeThePluginLoadsDoesNotLeaveTheLockHeld() {
+        val p = TidePlugin(fakeActivity())
+        try {
+            TidePlugin.foreground = false // Home pressed during a cold start, before load()
+            p.lockFollowsForeground()
+            assertFalse(p.multicastHeld())
+            TidePlugin.foreground = true
+            p.lockFollowsForeground()
+            assertTrue(p.multicastHeld())
+        } finally { TidePlugin.foreground = false; p.paused() }
+    }
+
     @Test fun schedulePeriodicSyncEnqueuesUniqueWorkWithTheFifteenMinuteFloorAndCancelRemovesIt() {
         val p = TidePlugin(fakeActivity())
         val wm = androidx.work.WorkManager.getInstance(ctx)

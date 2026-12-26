@@ -121,6 +121,36 @@ describe("network_state (real services)", () => {
     }
   }, 120_000);
 
+  test("debug_dial_count: unknown without TIDE_DEBUG_OPS; with it, counts real outgoing sockets (TD-149 WP 8)", async () => {
+    const bundle = buildSidecar("wp8dbg");
+    const a = new RealSidecar("Alpha", bundle, 0, {});
+    const b = new RealSidecar("Bravo", bundle, 0, {});
+    let r: Awaited<ReturnType<typeof relay>> | undefined;
+    try {
+      a.start(); b.start(); await a.ready(); await b.ready();
+      await pairDevices(a, b);
+      r = await relay(b.port);
+      await seed(a, b, r.port);
+      await a.rpc("sync_now", { device_id: b.deviceId }); // A learns this address
+      await expect(a.rpc("debug_dial_count", {})).rejects.toThrow(/unknown op/);
+      const before = r.count();
+      await a.restart({ TIDE_DEBUG_OPS: "1", TIDE_NETWORK_INITIAL: "none" });
+      expect(await a.rpc("debug_dial_count", {})).toEqual({ sockets: 0, wifi: false });
+      await expect(a.rpc("sync_now", { device_id: b.deviceId })).rejects.toThrow();
+      expect(await a.rpc("debug_dial_count", {})).toEqual({ sockets: 0, wifi: false });
+      await a.rpc("network_state", { wifi: true, ipv4: "127.0.0.1" });
+      await a.rpc("sync_now", { device_id: b.deviceId });
+      const c = (await a.rpc("debug_dial_count", {})) as { sockets: number; wifi: boolean };
+      expect(c.wifi).toBe(true);
+      expect(c.sockets).toBeGreaterThan(0);
+      expect(c.sockets).toBe(r.count() - before);
+    } finally {
+      r?.server.close();
+      for (const d of [a, b]) { try { await d.stop(); } catch { /* best effort */ } }
+      removeBuild("wp8dbg");
+    }
+  }, 120_000);
+
   test("Wi-Fi coming back (false -> true) starts a sync by itself", async () => {
     const bundle = buildSidecar("wp4netc");
     const a = new RealSidecar("Alpha", bundle, 0, {});

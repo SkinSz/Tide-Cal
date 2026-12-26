@@ -711,6 +711,12 @@ fn config_text_with_device_name(existing: Option<&str>, name: Option<&str>) -> R
     toml::to_string_pretty(&table).map_err(|e| format!("toml serialize: {e}"))
 }
 
+/// True when the answer of `list_paired_devices` holds at least one device that is still paired.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn any_paired(list: &serde_json::Value) -> bool {
+    list["devices"].as_array().is_some_and(|d| d.iter().any(|x| x["paired"].as_bool().unwrap_or(true)))
+}
+
 /// DC-28 P2 / V3: the rename field's SUGGESTION, from the OS family only
 /// (compile-time target). Never the hostname. Saved only on the user's Save.
 fn os_family_suggestion() -> &'static str {
@@ -720,6 +726,8 @@ fn os_family_suggestion() -> &'static str {
         "Mac"
     } else if cfg!(target_os = "linux") {
         "Linux PC"
+    } else if cfg!(target_os = "android") {
+        "Android phone" // DC-28 §4.2
     } else {
         ""
     }
@@ -1203,6 +1211,7 @@ async fn import_ics(
 
 #[tauri::command]
 async fn sync_op(
+    #[allow(unused_variables)] app: AppHandle,
     sc: State<'_, SidecarState>,
     op: String,
     args: serde_json::Value,
@@ -1268,9 +1277,21 @@ async fn sync_op(
         return Err(format!("op not allowed over this command: {op}"));
     }
     let handle = sidecar_handle(&sc)?;
-    tauri::async_runtime::spawn_blocking(move || proxy(&handle, &op, args))
+    #[cfg(target_os = "android")]
+    let (paired_may_have_changed, is_list) = (matches!(op.as_str(), "pairing_accept" | "unpair_device" | "list_paired_devices"), op == "list_paired_devices");
+    let r = tauri::async_runtime::spawn_blocking(move || proxy(&handle, &op, args))
         .await
-        .map_err(|e| format!("join sidecar task: {e}"))?
+        .map_err(|e| format!("join sidecar task: {e}"))?;
+    // TD-149 WP 8: the hourly background job exists while at least one device is paired.
+    #[cfg(target_os = "android")]
+    if paired_may_have_changed {
+        if let Ok(v) = &r {
+            // The window's own list answers the question; the other two ops ask the core again.
+            let list = is_list.then(|| v.clone());
+            let _ = std::thread::Builder::new().name("tide-periodic-sync".into()).spawn(move || android_host::reconcile_periodic_sync(&app, list.as_ref()));
+        }
+    }
+    r
 }
 
 // NOTE (DC-24 §6.2/§6.4, 2026-10-11): the sync-op firewall gate is NOT
@@ -1811,7 +1832,10 @@ fn replay_after_restart(app: &AppHandle) {
     // TD-149 WP 4: the new core starts as "no Wi-Fi". This re-reads the phone's current state, which also covers a
     // report that arrived while the old core was gone (push_latest_network drops those).
     #[cfg(target_os = "android")]
-    android_host::push_current_network(app);
+    {
+        android_host::push_current_network(app);
+        android_host::reconcile_periodic_sync(app, None);
+    }
     if let Some(svc) = app.try_state::<mdns_service::BrowseService>() {
         svc.push_snapshot(Arc::new(mdns_service::PingSink { sc: Arc::clone(&sc) }));
     }
@@ -2480,7 +2504,10 @@ pub fn run() {
                                         push_current_settings(&app2, &sc2);
                                         // TD-149 WP 4: the core starts as "no Wi-Fi"; tell it what the phone has now.
                                         #[cfg(target_os = "android")]
-                                        android_host::push_current_network(&app2);
+                                        {
+                                            android_host::push_current_network(&app2);
+                                            android_host::reconcile_periodic_sync(&app2, None);
+                                        }
                                     });
                                 }
 
@@ -2971,6 +2998,15 @@ mod dc28_device_name_config_tests {
     }
 
     #[test]
+    fn periodic_job_wanted_only_with_a_paired_device() {
+        assert!(!any_paired(&json!({ "devices": [] })));
+        assert!(!any_paired(&json!({ "devices": [{ "paired": false }] })));
+        assert!(any_paired(&json!({ "devices": [{ "paired": false }, { "device_id": "x" }] })));
+        assert!(any_paired(&json!({ "devices": [{ "paired": true }] })));
+        assert!(!any_paired(&json!({})));
+    }
+
+    #[test]
     fn v3_suggestion_is_the_os_family_only() {
         let s = os_family_suggestion();
         if cfg!(target_os = "linux") {
@@ -2978,6 +3014,9 @@ mod dc28_device_name_config_tests {
         }
         if cfg!(target_os = "windows") {
             assert_eq!(s, "Windows PC");
+        }
+        if cfg!(target_os = "android") {
+            assert_eq!(s, "Android phone");
         }
     }
 

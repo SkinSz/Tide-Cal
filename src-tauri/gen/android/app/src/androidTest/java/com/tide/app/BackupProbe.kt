@@ -12,9 +12,12 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Driver for scripts/android/check_backup.sh (TD-149 WP 5), not a test: it does nothing unless the script passes
- * `-e probe <start|seed|pair|sync>`. It starts the real core (never wipes anything), speaks the same NDJSON ops the
+ * `-e probe <start|seed|pair|sync|events|change|offline|unpair>`. It starts the real core (never wipes anything), speaks the same NDJSON ops the
  * shell would, and writes one JSON result to cache/probe_out.json (read by the script with run-as).
  * Args: n (seed count), qr (pair), peer_id + instance + host + port (sync). Emulator only, app not running.
+ * WP 8 (check_sync.sh): events = dump list_events and the dial counter; change = tell the core the phone's REAL Wi-Fi
+ * state, add one event (title) and wait up to `wait` seconds for the core's own change trigger to dial (nothing calls
+ * sync_now); offline = real Wi-Fi state, then sync_now for peer_id (the gate decides).
  */
 class BackupProbe {
     private val inst = InstrumentationRegistry.getInstrumentation()
@@ -66,6 +69,26 @@ class BackupProbe {
                     val end = System.currentTimeMillis() + 20_000
                     while (System.currentTimeMillis() < end && call("device_info").getJSONObject("result").isNull("restore_warning")) Thread.sleep(500)
                 }
+                "events", "change", "offline" -> {
+                    if (mode != "events") { // the phone's real state, as the shell would report it
+                        val w = Wifi.state(ctx)
+                        call("network_state", JSONObject().put("wifi", w.connected).put("ipv4", w.ipv4 ?: JSONObject.NULL).toString())
+                    }
+                    if (mode == "change") {
+                        Thread.sleep(8000) // the first Wi-Fi report runs the start-up pass; that dial is not the one under test
+                        fun sockets() = call("debug_dial_count").getJSONObject("result").getInt("sockets")
+                        val base = sockets()
+                        call("create_event", JSONObject().put("input", JSONObject().put("title", args.getString("title")).put("description", "")
+                            .put("startMs", 1_800_000_000_000L).put("endMs", 1_800_003_600_000L).put("allDay", false)).toString())
+                        val end = System.currentTimeMillis() + args.getString("wait", "30").toLong() * 1000
+                        while (System.currentTimeMillis() < end && sockets() == base) Thread.sleep(500)
+                        Thread.sleep(6000) // let the session that was just started finish
+                    }
+                    if (mode == "offline") out.put("sync_now", call("sync_now", JSONObject().put("device_id", args.getString("peer_id")).toString()))
+                    out.put("events", call("list_events"))
+                    out.put("dials", call("debug_dial_count"))
+                }
+                "unpair" -> out.put("unpair", call("unpair_device", JSONObject().put("device_id", args.getString("peer_id")).put("confirm", true).toString()))
                 "start" -> {}
                 else -> throw AssertionError("unknown probe $mode")
             }

@@ -36,6 +36,7 @@ import {
   loadOrCreateIdentity,
   serveSync,
   connectSync,
+  dialSocketCount,
   networkAllowsDial,
   setNetworkState,
   SYNC_DEFAULT_PORT,
@@ -1482,6 +1483,11 @@ export function makeDispatcher(core: EventCore, sync?: SyncManager): Dispatcher 
     // the implementation do not exist in anything that ships. It is never listed in the Rust sync_op ALLOWED list.
     if (typeof __TIDE_DEBUG_SEAMS__ !== "undefined" && __TIDE_DEBUG_SEAMS__ === true && op === "debug_set_calendar") {
       return debugSetCalendar(core, args);
+    }
+    // TD-149 WP 8: test-only read of the dial counter. The Android service sets TIDE_DEBUG_OPS only in debug builds
+    // (like TIDE_DEBUG_EXIT); never in the Rust sync_op ALLOWED list, so the UI cannot reach it.
+    if (op === "debug_dial_count" && process.env.TIDE_DEBUG_OPS === "1") {
+      return { sockets: dialSocketCount(), wifi: networkAllowsDial() };
     }
     switch (op) {
       case "ping":

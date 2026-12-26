@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.2.0",
-    commit: "8030948512669feeb4929b806f39f89d4dd93b3b",
+    commit: "1681955ae255ce810ba14cb56730aaaf08e4fb78",
     dirty: !0,
-    label: "803094851266-dirty"
+    label: "1681955ae255-dirty"
   };
 }
 
@@ -842,6 +842,10 @@ function wallMs(wall) {
 function computeDueReminders(db, nowMs, lastTickMs, delivered, onProblem, onTimeFromMs) {
   let schedule = buildTickSchedule(db, nowMs, lastTickMs, onProblem, onTimeFromMs);
   return filterDelivered(schedule, delivered).filter((f) => f.fire_at_ms <= nowMs);
+}
+function computeUpcomingReminders(db, nowMs, delivered, limit, onProblem, onTimeFromMs) {
+  let schedule = buildTickSchedule(db, nowMs, null, onProblem, onTimeFromMs);
+  return filterDelivered(schedule, delivered).sort((a, b) => a.fire_at_ms - b.fire_at_ms || (a.key < b.key ? -1 : 1)).slice(0, limit);
 }
 
 // src/persistence/reminder_first_seen.ts
@@ -2142,8 +2146,14 @@ function neededRanges(k, advertised, selfDeviceId) {
 }
 
 // src/persistence/database.ts
+function sqliteBindingOption() {
+  if (process.env.TIDE_SQLITE_BINDING !== "1") return;
+  let nativeBinding = globalThis.__tideSqliteBinding;
+  if (!nativeBinding) throw new Error("TIDE_SQLITE_BINDING=1 but globalThis.__tideSqliteBinding is not set");
+  return { nativeBinding };
+}
 function openDatabase(opts) {
-  let db = new Database(opts.path);
+  let db = new Database(opts.path, sqliteBindingOption());
   return db.pragma("journal_mode = WAL"), db.pragma("synchronous = FULL"), db.pragma("foreign_keys = ON"), initializeSchema(db, opts.selfDeviceId), db;
 }
 function initializeSchema(db, selfDeviceId) {
@@ -5683,8 +5693,8 @@ function byStart(a, b) {
 
 // src/network/sync_runtime.ts
 import { createServer, connect } from "node:net";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync as readFileSync3 } from "node:fs";
+import { join as join3 } from "node:path";
 import { networkInterfaces } from "node:os";
 
 // src/security/identity.ts
@@ -8129,15 +8139,335 @@ var FramingError = class extends Error {
   "__TIDE_CARRIER_FAILED__"
 );
 
-// src/network/sync_runtime.ts
-var KEY_FILE = "device_identity.key", SYNC_DEFAULT_PORT = 47471, MAX_FRAME = 65535, MAX_UNAUTHENTICATED = 16, MAX_FINISHED_WAITING = 32, MAX_LISTENER_CONNECTIONS = MAX_UNAUTHENTICATED + 16 + MAX_FINISHED_WAITING, PRE_AUTH_MAX_FRAME = 4 * 1024, HANDSHAKE_FRAMES_INITIATOR = 1, HANDSHAKE_FRAMES_RESPONDER = 2;
-function loadOrCreateIdentity(dataDir) {
-  let path = join(dataDir, KEY_FILE);
-  if (existsSync(path))
-    return identityFromPrivateKey(new Uint8Array(readFileSync(path)));
-  let id = generateIdentity();
-  return writeFileSync(path, Buffer.from(id.privateKey), { mode: 384 }), id;
+// src/persistence/identity_switch.ts
+import {
+  accessSync,
+  constants,
+  existsSync as existsSync2,
+  mkdirSync,
+  readFileSync as readFileSync2,
+  renameSync as renameSync2,
+  statSync,
+  statfsSync,
+  unlinkSync as unlinkSync2
+} from "node:fs";
+import { basename, dirname, join as join2 } from "node:path";
+
+// src/persistence/restore_state.ts
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+var MARKER_FILE = "restore_warning.json", SENT_MARK_FILE = "sent_mark", EDITING_OFF_TEXT = "Editing is off until you Start fresh.", SYNC_PAUSED_TEXT = "Syncing is paused on this device until you Start fresh.";
+function writeFileAtomic(path, data, mode = 384) {
+  let tmp = `${path}.tmp`;
+  try {
+    unlinkSync(tmp);
+  } catch {
+  }
+  let fd = openSync(tmp, "w", mode);
+  try {
+    writeFileSync(fd, data), fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, path);
 }
+function fsyncDir(dir) {
+  if (process.platform !== "win32")
+    try {
+      let fd = openSync(dir, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+    }
+}
+function parseSentMark(text) {
+  let t = text.trim();
+  return /^\d{1,15}$/.test(t) ? Number(t) : 0;
+}
+var RestoreState = class {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.marker = this.readMarkerFile();
+  }
+  dataDir;
+  marker;
+  /** Set when the identity record does not match the key and trusted peers exist (design 2.7 a). */
+  mismatch = null;
+  /** True for this run when the identity record was re-bound because the key file had gone (zero trusted peers). */
+  identityRebound = !1;
+  /** True once Start fresh has been journalled: nothing may start again in this process. */
+  switching = !1;
+  /** An own change was made inside a larger transaction: the high-water file is settled after it ended. */
+  highWaterDirty = !1;
+  /** The highest own change number known outside the database (the allocator never goes below it). */
+  highWater = 0;
+  get markerPath() {
+    return join(this.dataDir, MARKER_FILE);
+  }
+  get sentMarkPath() {
+    return join(this.dataDir, SENT_MARK_FILE);
+  }
+  readMarkerFile() {
+    if (!existsSync(this.markerPath)) return null;
+    try {
+      let m = JSON.parse(readFileSync(this.markerPath, "utf8"));
+      return {
+        peerId: typeof m.peerId == "string" ? m.peerId : null,
+        peerClaim: typeof m.peerClaim == "number" ? m.peerClaim : 0,
+        ownMax: typeof m.ownMax == "number" ? m.ownMax : 0,
+        source: m.source === "session" ? "session" : "startup",
+        at: typeof m.at == "number" ? m.at : 0
+      };
+    } catch {
+      return { peerId: null, peerClaim: 0, ownMax: 0, source: "startup", at: 0 };
+    }
+  }
+  warning() {
+    return this.marker;
+  }
+  /** Sync paused, editing off: a restore warning, an identity mismatch, or a switch in progress. */
+  paused() {
+    return this.marker !== null || this.mismatch !== null || this.switching;
+  }
+  /** Record a warning. The first one wins: a second witness leaves ONE warning (test 23). */
+  raise(m) {
+    return this.marker !== null ? !1 : (writeFileAtomic(this.markerPath, JSON.stringify(m)), fsyncDir(this.dataDir), this.marker = m, !0);
+  }
+  readSentMark() {
+    try {
+      return parseSentMark(readFileSync(this.sentMarkPath, "utf8"));
+    } catch {
+      return 0;
+    }
+  }
+  sentMarkExists() {
+    return existsSync(this.sentMarkPath);
+  }
+  /** Write the high-water number (temp + rename; the fsync happens at start and shutdown, see flushSentMark). */
+  writeSentMark(n2) {
+    let tmp = `${this.sentMarkPath}.tmp`;
+    writeFileSync(tmp, String(n2), { mode: 384 }), renameSync(tmp, this.sentMarkPath);
+  }
+  /**
+   * Settle the high-water file after a request ended: when an own change was made inside a larger transaction
+   * (conflict resolve, undo ...), read the COMMITTED highest own number back from the database (a rolled-back
+   * number never counts) and advance the file. Nothing to do when no such change happened.
+   */
+  settleHighWater(db, selfId) {
+    if (!this.highWaterDirty || db.inTransaction) return;
+    this.highWaterDirty = !1;
+    let own = db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?").get(selfId).m;
+    if (own > this.highWater) {
+      this.highWater = own;
+      try {
+        this.writeSentMark(own);
+      } catch {
+      }
+    }
+  }
+  /** fsync the high-water file (start and shutdown). */
+  flushSentMark() {
+    try {
+      let fd = openSync(this.sentMarkPath, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+    }
+  }
+  /** Remove the marker (Start fresh only, called by the identity-switch roll-forward through the file system). */
+  static removeMarkerFile(dataDir) {
+    try {
+      unlinkSync(join(dataDir, MARKER_FILE));
+    } catch {
+    }
+  }
+}, StartupFilesError = class extends Error {
+  constructor(file) {
+    super(`could not write ${file}; close other programs that use Tide's folder`);
+    this.file = file;
+    this.name = "StartupFilesError";
+  }
+  file;
+}, startupWaitLeftMs = 2e4;
+function startupWait(ms) {
+  return ms > startupWaitLeftMs ? !1 : (startupWaitLeftMs -= ms, ms > 0 && Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), !0);
+}
+function retryStartupWrite(file, fn, tries = 10, waitMs = 500) {
+  for (let i = 0; ; i++)
+    try {
+      return fn();
+    } catch (e) {
+      let code = e.code;
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
+      throw new StartupFilesError(file);
+    }
+}
+
+// src/persistence/identity_switch.ts
+var INTENT_FILE = "fresh_start.intent", KEY_FILE_NAME = "device_identity.key", EXIT_FRESH_START = 75, EXIT_SWITCH_FAILED = 76, EXIT_JOURNAL_DAMAGED = 77, EXIT_FILES_LOCKED = 78, EXIT_KEY_UNREADABLE = 79, JOURNAL_MISMATCH_TEXT = "identity switch journal does not match this installation", NO_PEER_TEXT = "Pair another device first. Start fresh gets your calendar back from your other devices.", SwitchError = class extends Error {
+  /** "journal": damaged/foreign journal (nothing moved). "files": a file could not be moved or written. */
+  constructor(message, kind = "refused") {
+    super(message);
+    this.kind = kind;
+    this.name = "SwitchError";
+  }
+  kind;
+}, KeyUnreadableError = class extends Error {
+  constructor(message) {
+    super(message), this.name = "KeyUnreadableError";
+  }
+};
+function exitCodeFor(e) {
+  return e instanceof KeyUnreadableError ? EXIT_KEY_UNREADABLE : e instanceof SwitchError && e.kind === "journal" ? EXIT_JOURNAL_DAMAGED : EXIT_SWITCH_FAILED;
+}
+function installationFiles({ dbPath, dataDir }) {
+  return [
+    dbPath,
+    `${dbPath}-wal`,
+    `${dbPath}-shm`,
+    `${dbPath}.device_id`,
+    // legacy marker (event_core.ts)
+    join2(dataDir, KEY_FILE_NAME),
+    join2(dataDir, SENT_MARK_FILE)
+  ];
+}
+function stamp(d) {
+  let p = (n2) => String(n2).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function upFrontChecks(paths) {
+  let intent = join2(paths.dataDir, INTENT_FILE);
+  if (existsSync2(intent)) throw new SwitchError("A fresh start is already under way.");
+  let cannotMove = "Tide cannot move its files on this disk. Nothing was changed.";
+  try {
+    let dataDev = statSync(paths.dataDir).dev;
+    if (statSync(dirname(paths.dbPath)).dev !== dataDev) throw new SwitchError(cannotMove);
+    accessSync(paths.dataDir, constants.W_OK), accessSync(dirname(paths.dbPath), constants.W_OK);
+    let free = statfsSync(paths.dataDir);
+    if (free.bavail * free.bsize < 1024 * 1024) throw new SwitchError(cannotMove);
+  } catch (e) {
+    throw e instanceof SwitchError ? e : new SwitchError(cannotMove);
+  }
+}
+function writeIntent(paths, oldId, now = /* @__PURE__ */ new Date()) {
+  let next = generateIdentity(), intent = {
+    v: 1,
+    old_id: oldId,
+    new_id: next.deviceId,
+    new_seed: Buffer.from(next.privateKey).toString("hex"),
+    previous: `previous-${stamp(now)}`,
+    files: installationFiles(paths)
+  };
+  if (existsSync2(join2(paths.dataDir, intent.previous)))
+    throw new SwitchError("Tide already started fresh a moment ago. Nothing was changed; wait a few seconds and press Start fresh again.");
+  try {
+    writeFileAtomic(join2(paths.dataDir, INTENT_FILE), JSON.stringify(intent)), fsyncDir(paths.dataDir);
+  } catch {
+    try {
+      unlinkSync2(join2(paths.dataDir, `${INTENT_FILE}.tmp`));
+    } catch {
+    }
+    throw new SwitchError("Tide could not write its notes for starting fresh. Nothing was changed.");
+  }
+  return { newId: next.deviceId };
+}
+function renameBounded(src, dst, tries = 10, waitMs = 500) {
+  for (let i = 0; ; i++)
+    try {
+      renameSync2(src, dst);
+      return;
+    } catch (e) {
+      let code = e.code;
+      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
+      throw new SwitchError(`could not move ${basename(src)}; close other programs that use Tide's folder`, "files");
+    }
+}
+function readIntent(dataDir) {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync2(join2(dataDir, INTENT_FILE), "utf8"));
+  } catch {
+    throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  }
+  let i = raw;
+  if (!(typeof raw == "object" && raw !== null && i.v === 1 && typeof i.old_id == "string" && typeof i.new_id == "string" && typeof i.new_seed == "string" && /^[0-9a-f]{64}$/.test(i.new_seed) && typeof i.previous == "string" && /^previous-[0-9-]+$/.test(i.previous) && Array.isArray(i.files) && i.files.every((f) => typeof f == "string"))) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  return i;
+}
+function rollForward(paths) {
+  let { dataDir } = paths;
+  try {
+    unlinkSync2(join2(dataDir, `${INTENT_FILE}.tmp`));
+  } catch {
+  }
+  if (!existsSync2(join2(dataDir, INTENT_FILE))) return !1;
+  let intent = readIntent(dataDir), mine = installationFiles(paths);
+  if (intent.files.length !== mine.length || intent.files.some((f, i) => f !== mine[i]))
+    throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  let seed = Buffer.from(intent.new_seed, "hex");
+  if (identityFromPrivateKey(new Uint8Array(seed)).deviceId !== intent.new_id) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  let keyPath = join2(dataDir, KEY_FILE_NAME);
+  if (existsSync2(keyPath)) {
+    let keyId;
+    try {
+      keyId = identityFromPrivateKey(new Uint8Array(readFileSync2(keyPath))).deviceId;
+    } catch {
+      throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+    }
+    if (keyId !== intent.old_id && keyId !== intent.new_id) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
+  }
+  let prev = join2(dataDir, intent.previous);
+  mkdirSync(prev, { recursive: !0 });
+  let keyBefore = existsSync2(keyPath);
+  for (let f of intent.files)
+    existsSync2(f) && (f === keyPath && keyBefore && identityFromPrivateKey(new Uint8Array(readFileSync2(f))).deviceId === intent.new_id || renameBounded(f, join2(prev, basename(f))));
+  fsyncDir(dataDir), fsyncDir(prev), existsSync2(keyPath) || (writeFileAtomic(keyPath, seed, 384), fsyncDir(dataDir));
+  try {
+    unlinkSync2(join2(dataDir, MARKER_FILE));
+  } catch {
+  }
+  return unlinkSync2(join2(dataDir, INTENT_FILE)), fsyncDir(dataDir), !0;
+}
+
+// src/network/sync_runtime.ts
+var KEY_FILE = "device_identity.key", SYNC_DEFAULT_PORT = 47471, MAX_FRAME = 65535, MAX_UNAUTHENTICATED = 16, MAX_FINISHED_WAITING = 32, MAX_LISTENER_CONNECTIONS = MAX_UNAUTHENTICATED + 16 + MAX_FINISHED_WAITING, PRE_AUTH_MAX_FRAME = 4 * 1024, HANDSHAKE_FRAMES_INITIATOR = 1, HANDSHAKE_FRAMES_RESPONDER = 2, KEY_PERMANENT_READ_ERRORS = /* @__PURE__ */ new Set(["EACCES", "EISDIR", "ELOOP", "ENOTDIR"]);
+function loadOrCreateIdentity(dataDir) {
+  let path = join3(dataDir, KEY_FILE), bytes = null;
+  try {
+    bytes = readFileSync3(path);
+  } catch (e) {
+    let code = e.code;
+    if (code !== "ENOENT")
+      throw code !== void 0 && KEY_PERMANENT_READ_ERRORS.has(code) ? new KeyUnreadableError(`The key file ${path} cannot be read (${code}). Nothing was changed.`) : e;
+  }
+  if (bytes !== null) {
+    if (bytes.length !== 32)
+      throw new KeyUnreadableError(`The key file ${path} is damaged (${bytes.length} bytes instead of 32). Nothing was changed.`);
+    return identityFromPrivateKey(new Uint8Array(bytes));
+  }
+  let id = generateIdentity();
+  return writeFileAtomic(path, id.privateKey, 384), fsyncDir(dataDir), id;
+}
+var network = initialNetwork(), dialSockets = 0;
+function initialNetwork() {
+  return { wifi: process.env.TIDE_NETWORK_INITIAL !== "none", ipv4: null };
+}
+function setNetworkState(wifi, ipv4) {
+  let before = network.wifi;
+  return network = { wifi, ipv4 }, before;
+}
+function networkAllowsDial() {
+  return network.wifi;
+}
+function dialSocketCount() {
+  return dialSockets;
+}
+var NO_NETWORK_TEXT = "No Wi-Fi connection, so Tide did not try to reach the other device.";
 function socketFraming(sock, preAuthFrames) {
   let buffer = Buffer.alloc(0), notify = null, closed = !1, paused = !1, failed = !1, wake = () => {
     if (notify) {
@@ -8320,7 +8650,8 @@ function serveSync(identitySeed, port, onSession) {
   });
 }
 async function connectSync(identitySeed, host, port, signal) {
-  signal?.throwIfAborted();
+  if (signal?.throwIfAborted(), !network.wifi) throw new Error(NO_NETWORK_TEXT);
+  dialSockets++;
   let sock = await new Promise((resolve, reject) => {
     let s = connect({ host, port }, () => resolve(s));
     s.once("error", reject), signal?.addEventListener("abort", () => s.destroy(new Error("connection attempt given up")), { once: !0 });
@@ -8417,7 +8748,7 @@ function makePairingPayload(identity, port) {
     v: 2,
     device_id: identity.deviceId,
     public_key: Buffer.from(identity.publicKey).toString("base64"),
-    connect: { ip: localIpHint(), port }
+    connect: { ip: network.ipv4 ?? localIpHint(), port }
     // DC-28 P5: no "name" — the code travels through screens/clipboards.
   };
 }
@@ -10730,6 +11061,10 @@ var SchedulerRuntime = class {
   onStartup() {
     this.consume(this.scheduler.onStartup(), { manual: !1 });
   }
+  /** DC-13 §3.4 Wi-Fi came back (TD-149 WP 4, from network_state): immediate attempt, backoff-bounded. */
+  onNetworkChange() {
+    this.consume(this.scheduler.onNetworkChange(), { manual: !1 });
+  }
   /** DC-21 peer discovery: a trusted peer appeared; sync that peer only (per-peer lock/backoff/cap coalesce). */
   onPeerDiscovered(deviceId) {
     this.stopped || this.inflight.has(deviceId) || this.enqueue([deviceId]);
@@ -10803,6 +11138,7 @@ function startSchedulerRuntime(deps) {
     manualSyncNow: () => runtime.manualSyncNow(),
     onLocalChange: () => runtime.onLocalChange(),
     onStartup: () => runtime.onStartup(),
+    onNetworkChange: () => runtime.onNetworkChange(),
     runExclusive: (id, fn) => runtime.runExclusive(id, fn),
     onPeerDiscovered: (id) => runtime.onPeerDiscovered(id),
     stop: () => runtime.stop(),
@@ -10823,6 +11159,14 @@ function startSchedulerRuntime(deps) {
 
 // src/application/reminder_runtime.ts
 var REMINDER_CHECK_INTERVAL_MS = 3e4;
+function removeObsoleteDelivered(db, nowMs) {
+  let rows = db.prepare("SELECT schedule_key, event_id, ends_at_ms FROM delivered_reminders").all(), exists = db.prepare("SELECT 1 FROM events WHERE event_id = ?"), del = db.prepare("DELETE FROM delivered_reminders WHERE schedule_key = ?"), removed = [];
+  for (let r of rows)
+    (r.ends_at_ms <= nowMs || exists.get(r.event_id) === void 0) && (del.run(r.schedule_key), removed.push(r.schedule_key));
+  return db.prepare(
+    "DELETE FROM reminder_first_seen WHERE ends_at_ms <= ? OR event_id NOT IN (SELECT event_id FROM events)"
+  ).run(nowMs), removed;
+}
 function createReminderRuntime(deps) {
   let { db, now } = deps, log = deps.log ?? ((line) => console.error(line)), startedAtMs = now(), guard = new Set(
     db.prepare("SELECT schedule_key FROM delivered_reminders").all().map(
@@ -10831,12 +11175,7 @@ function createReminderRuntime(deps) {
   ), inFlight = /* @__PURE__ */ new Set(), reportedProblems = /* @__PURE__ */ new Set(), insert = db.prepare(
     "INSERT OR REPLACE INTO delivered_reminders (schedule_key, event_id, ends_at_ms, delivered_at_ms) VALUES (?,?,?,?)"
   ), removeObsolete = (nowMs) => {
-    let rows = db.prepare("SELECT schedule_key, event_id, ends_at_ms FROM delivered_reminders").all(), exists = db.prepare("SELECT 1 FROM events WHERE event_id = ?"), del = db.prepare("DELETE FROM delivered_reminders WHERE schedule_key = ?");
-    for (let r of rows)
-      (r.ends_at_ms <= nowMs || exists.get(r.event_id) === void 0) && (del.run(r.schedule_key), guard.delete(r.schedule_key));
-    db.prepare(
-      "DELETE FROM reminder_first_seen WHERE ends_at_ms <= ? OR event_id NOT IN (SELECT event_id FROM events)"
-    ).run(nowMs);
+    for (let key2 of removeObsoleteDelivered(db, nowMs)) guard.delete(key2);
   };
   return { tick: () => {
     try {
@@ -10970,6 +11309,10 @@ function deliverMessage(summary, body, onResult, opts = {}) {
     }
     return;
   }
+  if (process.env.TIDE_PLATFORM === "android") {
+    onResult(!1);
+    return;
+  }
   let settled = !1, settle = (ok) => {
     settled || (settled = !0, onResult(ok));
   }, attempt = (index) => {
@@ -11008,6 +11351,92 @@ function deliverMessage(summary, body, onResult, opts = {}) {
     }
   };
   attempt(0);
+}
+
+// src/persistence/bridges/sidecar_server.ts
+import { isIPv4 } from "node:net";
+
+// src/application/reminder_host.ts
+import { createHash as createHash6 } from "node:crypto";
+import { readFileSync as readFileSync4, readdirSync, unlinkSync as unlinkSync3 } from "node:fs";
+import { join as join4 } from "node:path";
+var FIRES_FILE = "reminder_fires.json", DELIVERED_DIR = "delivered", FIRES_DEFAULT_LIMIT = 64, realIo = {
+  list: (dir) => {
+    try {
+      return readdirSync(dir);
+    } catch (e) {
+      if (e.code === "ENOENT") return [];
+      throw e;
+    }
+  },
+  read: (p) => readFileSync4(p, "utf8"),
+  writeFires: (p, data) => {
+    writeFileAtomic(p, data, 384), fsyncDir(join4(p, ".."));
+  },
+  remove: (p) => unlinkSync3(p)
+}, sha2562 = (s) => createHash6("sha256").update(s).digest("hex");
+function upcomingFires(db, nowMs, limit = FIRES_DEFAULT_LIMIT) {
+  let delivered = new Set(
+    db.prepare("SELECT schedule_key FROM delivered_reminders").all().map((r) => r.schedule_key)
+  ), seen = /* @__PURE__ */ new Set();
+  return computeUpcomingReminders(
+    db,
+    nowMs,
+    delivered,
+    limit,
+    (p) => {
+      seen.has(p.seriesId) || (seen.add(p.seriesId), console.error(formatTickProblem(p)));
+    },
+    nowMs - REMINDER_CHECK_INTERVAL_MS
+  ).map((f) => {
+    let { summary, body } = renderNotification(f);
+    return {
+      at_ms: f.fire_at_ms,
+      schedule_key: f.key,
+      event_id: f.entity_id.split("#")[0],
+      ends_at_ms: f.event_end_ms ?? f.fire_at_ms,
+      summary,
+      body,
+      missed: f.missed
+    };
+  });
+}
+function readDelivered(dir, names, io) {
+  let out = [];
+  for (let name of names)
+    if (name.endsWith(".json"))
+      try {
+        let j = JSON.parse(io.read(join4(dir, name))), key2 = j.schedule_key, eventId = j.event_id, ends = j.ends_at_ms, at = j.delivered_at_ms;
+        if (typeof key2 != "string" || typeof eventId != "string" || typeof ends != "number" || typeof at != "number" || !Number.isFinite(ends) || !Number.isFinite(at) || sha2562(key2) + ".json" !== name)
+          throw new Error("not a delivered marker");
+        out.push({ file: name, key: key2, eventId, endsAtMs: ends, deliveredAtMs: at, posted: j.posted !== !1 });
+      } catch (e) {
+        console.error(`[tide] delivered marker ${name} ignored: ${e instanceof Error ? e.message : "unreadable"}`);
+      }
+  return out;
+}
+function refreshReminderHost(db, dataDir, nowMs, limit = FIRES_DEFAULT_LIMIT, io = realIo) {
+  let dir = join4(dataDir, DELIVERED_DIR), files = readDelivered(dir, io.list(dir), io);
+  if (files.length > 0) {
+    let insert = db.prepare(
+      "INSERT OR IGNORE INTO delivered_reminders (schedule_key, event_id, ends_at_ms, delivered_at_ms) VALUES (?,?,?,?)"
+    );
+    db.transaction(() => {
+      for (let f of files) insert.run(f.key, f.eventId, f.endsAtMs, f.deliveredAtMs);
+    })(), db.pragma("wal_checkpoint(PASSIVE)");
+    let unposted = files.filter((f) => !f.posted).length;
+    console.error(`[tide] reminders: imported ${files.length} delivered key(s)${unposted > 0 ? `, ${unposted} not posted by the host` : ""}`);
+  }
+  removeObsoleteDelivered(db, nowMs);
+  let fires = upcomingFires(db, nowMs, limit);
+  io.writeFires(join4(dataDir, FIRES_FILE), JSON.stringify({ fires }));
+  for (let f of files)
+    try {
+      io.remove(join4(dir, f.file));
+    } catch (e) {
+      console.error(`[tide] delivered marker ${f.file} not removed: ${e instanceof Error ? e.message : "error"}`);
+    }
+  return fires;
 }
 
 // src/application/attention_notifier.ts
@@ -11413,168 +11842,17 @@ function canSynchronize(trustStore, peerId, claimedPublicKey) {
   return entry === void 0 ? "DENY_UNPAIRED" : claimedPublicKey !== void 0 && (deriveDeviceId(claimedPublicKey) !== peerId || !keysEqual(entry.publicKey, claimedPublicKey)) ? "DENY_KEY_MISMATCH" : entry.status === "revoked" ? "DENY_REVOKED" : "ALLOW";
 }
 
-// src/persistence/restore_state.ts
-import { closeSync, existsSync as existsSync2, fsyncSync, openSync, readFileSync as readFileSync2, renameSync, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join2 } from "node:path";
-var MARKER_FILE = "restore_warning.json", SENT_MARK_FILE = "sent_mark", EDITING_OFF_TEXT = "Editing is off until you Start fresh.", SYNC_PAUSED_TEXT = "Syncing is paused on this device until you Start fresh.";
-function writeFileAtomic(path, data, mode = 384) {
-  let tmp = `${path}.tmp`, fd = openSync(tmp, "w", mode);
-  try {
-    writeFileSync2(fd, data), fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, path);
-}
-function fsyncDir(dir) {
-  if (process.platform !== "win32")
-    try {
-      let fd = openSync(dir, "r");
-      try {
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-    }
-}
-function parseSentMark(text) {
-  let t = text.trim();
-  return /^\d{1,15}$/.test(t) ? Number(t) : 0;
-}
-var RestoreState = class {
-  constructor(dataDir) {
-    this.dataDir = dataDir;
-    this.marker = this.readMarkerFile();
-  }
-  dataDir;
-  marker;
-  /** Set when the identity record does not match the key and trusted peers exist (design 2.7 a). */
-  mismatch = null;
-  /** True for this run when the identity record was re-bound because the key file had gone (zero trusted peers). */
-  identityRebound = !1;
-  /** True once Start fresh has been journalled: nothing may start again in this process. */
-  switching = !1;
-  /** An own change was made inside a larger transaction: the high-water file is settled after it ended. */
-  highWaterDirty = !1;
-  /** The highest own change number known outside the database (the allocator never goes below it). */
-  highWater = 0;
-  get markerPath() {
-    return join2(this.dataDir, MARKER_FILE);
-  }
-  get sentMarkPath() {
-    return join2(this.dataDir, SENT_MARK_FILE);
-  }
-  readMarkerFile() {
-    if (!existsSync2(this.markerPath)) return null;
-    try {
-      let m = JSON.parse(readFileSync2(this.markerPath, "utf8"));
-      return {
-        peerId: typeof m.peerId == "string" ? m.peerId : null,
-        peerClaim: typeof m.peerClaim == "number" ? m.peerClaim : 0,
-        ownMax: typeof m.ownMax == "number" ? m.ownMax : 0,
-        source: m.source === "session" ? "session" : "startup",
-        at: typeof m.at == "number" ? m.at : 0
-      };
-    } catch {
-      return { peerId: null, peerClaim: 0, ownMax: 0, source: "startup", at: 0 };
-    }
-  }
-  warning() {
-    return this.marker;
-  }
-  /** Sync paused, editing off: a restore warning, an identity mismatch, or a switch in progress. */
-  paused() {
-    return this.marker !== null || this.mismatch !== null || this.switching;
-  }
-  /** Record a warning. The first one wins: a second witness leaves ONE warning (test 23). */
-  raise(m) {
-    return this.marker !== null ? !1 : (writeFileAtomic(this.markerPath, JSON.stringify(m)), fsyncDir(this.dataDir), this.marker = m, !0);
-  }
-  readSentMark() {
-    try {
-      return parseSentMark(readFileSync2(this.sentMarkPath, "utf8"));
-    } catch {
-      return 0;
-    }
-  }
-  sentMarkExists() {
-    return existsSync2(this.sentMarkPath);
-  }
-  /** Write the high-water number (temp + rename; the fsync happens at start and shutdown, see flushSentMark). */
-  writeSentMark(n2) {
-    let tmp = `${this.sentMarkPath}.tmp`;
-    writeFileSync2(tmp, String(n2), { mode: 384 }), renameSync(tmp, this.sentMarkPath);
-  }
-  /**
-   * Settle the high-water file after a request ended: when an own change was made inside a larger transaction
-   * (conflict resolve, undo ...), read the COMMITTED highest own number back from the database (a rolled-back
-   * number never counts) and advance the file. Nothing to do when no such change happened.
-   */
-  settleHighWater(db, selfId) {
-    if (!this.highWaterDirty || db.inTransaction) return;
-    this.highWaterDirty = !1;
-    let own = db.prepare("SELECT COALESCE(MAX(local_seq), 0) AS m FROM changes WHERE device_id = ?").get(selfId).m;
-    if (own > this.highWater) {
-      this.highWater = own;
-      try {
-        this.writeSentMark(own);
-      } catch {
-      }
-    }
-  }
-  /** fsync the high-water file (start and shutdown). */
-  flushSentMark() {
-    try {
-      let fd = openSync(this.sentMarkPath, "r");
-      try {
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-    }
-  }
-  /** Remove the marker (Start fresh only, called by the identity-switch roll-forward through the file system). */
-  static removeMarkerFile(dataDir) {
-    try {
-      unlinkSync(join2(dataDir, MARKER_FILE));
-    } catch {
-    }
-  }
-}, StartupFilesError = class extends Error {
-  constructor(file) {
-    super(`could not write ${file}; close other programs that use Tide's folder`);
-    this.file = file;
-    this.name = "StartupFilesError";
-  }
-  file;
-}, startupWaitLeftMs = 2e4;
-function startupWait(ms) {
-  return ms > startupWaitLeftMs ? !1 : (startupWaitLeftMs -= ms, ms > 0 && Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), !0);
-}
-function retryStartupWrite(file, fn, tries = 10, waitMs = 500) {
-  for (let i = 0; ; i++)
-    try {
-      return fn();
-    } catch (e) {
-      let code = e.code;
-      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
-      throw new StartupFilesError(file);
-    }
-}
-
 // src/persistence/same_device_question.ts
-import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
-import { join as join3 } from "node:path";
+import { existsSync as existsSync3, readFileSync as readFileSync5 } from "node:fs";
+import { join as join5 } from "node:path";
 var ANSWERS_FILE = "same_device_answers.json", NOT_OPEN_TEXT = "That question is no longer open.", key = (o, n2) => `${o}|${n2}`, AnswerStore = class {
   constructor(dataDir) {
     this.dataDir = dataDir;
     if (dataDir !== void 0)
       try {
-        let p = join3(dataDir, ANSWERS_FILE);
+        let p = join5(dataDir, ANSWERS_FILE);
         if (existsSync3(p)) {
-          let list = JSON.parse(readFileSync3(p, "utf8"));
+          let list = JSON.parse(readFileSync5(p, "utf8"));
           if (Array.isArray(list)) for (let k of list) typeof k == "string" && this.answered.add(k);
         }
       } catch {
@@ -11586,7 +11864,7 @@ var ANSWERS_FILE = "same_device_answers.json", NOT_OPEN_TEXT = "That question is
     return this.answered.has(key(o, n2));
   }
   addNo(o, n2) {
-    this.answered.add(key(o, n2)), this.dataDir !== void 0 && writeFileAtomic(join3(this.dataDir, ANSWERS_FILE), JSON.stringify([...this.answered]));
+    this.answered.add(key(o, n2)), this.dataDir !== void 0 && writeFileAtomic(join5(this.dataDir, ANSWERS_FILE), JSON.stringify([...this.answered]));
   }
 };
 function openQuestions(db, answers) {
@@ -11601,139 +11879,6 @@ function openQuestions(db, answers) {
   ).all().filter(
     (q) => !isKnownRevoked(db, q.old_device_id) && !isKnownRevoked(db, q.new_device_id) && !answers.has(q.old_device_id, q.new_device_id)
   );
-}
-
-// src/persistence/identity_switch.ts
-import {
-  accessSync,
-  constants,
-  existsSync as existsSync4,
-  mkdirSync,
-  readFileSync as readFileSync4,
-  renameSync as renameSync2,
-  statSync,
-  statfsSync,
-  unlinkSync as unlinkSync2
-} from "node:fs";
-import { basename, dirname, join as join4 } from "node:path";
-var INTENT_FILE = "fresh_start.intent", KEY_FILE_NAME = "device_identity.key", EXIT_FRESH_START = 75, EXIT_SWITCH_FAILED = 76, EXIT_JOURNAL_DAMAGED = 77, EXIT_FILES_LOCKED = 78, JOURNAL_MISMATCH_TEXT = "identity switch journal does not match this installation", NO_PEER_TEXT = "Pair another device first. Start fresh gets your calendar back from your other devices.", SwitchError = class extends Error {
-  /** "journal": damaged/foreign journal (nothing moved). "files": a file could not be moved or written. */
-  constructor(message, kind = "refused") {
-    super(message);
-    this.kind = kind;
-    this.name = "SwitchError";
-  }
-  kind;
-};
-function exitCodeFor(e) {
-  return e instanceof SwitchError && e.kind === "journal" ? EXIT_JOURNAL_DAMAGED : EXIT_SWITCH_FAILED;
-}
-function installationFiles({ dbPath, dataDir }) {
-  return [
-    dbPath,
-    `${dbPath}-wal`,
-    `${dbPath}-shm`,
-    `${dbPath}.device_id`,
-    // legacy marker (event_core.ts)
-    join4(dataDir, KEY_FILE_NAME),
-    join4(dataDir, SENT_MARK_FILE)
-  ];
-}
-function stamp(d) {
-  let p = (n2) => String(n2).padStart(2, "0");
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-}
-function upFrontChecks(paths) {
-  let intent = join4(paths.dataDir, INTENT_FILE);
-  if (existsSync4(intent)) throw new SwitchError("A fresh start is already under way.");
-  let cannotMove = "Tide cannot move its files on this disk. Nothing was changed.";
-  try {
-    let dataDev = statSync(paths.dataDir).dev;
-    if (statSync(dirname(paths.dbPath)).dev !== dataDev) throw new SwitchError(cannotMove);
-    accessSync(paths.dataDir, constants.W_OK), accessSync(dirname(paths.dbPath), constants.W_OK);
-    let free = statfsSync(paths.dataDir);
-    if (free.bavail * free.bsize < 1024 * 1024) throw new SwitchError(cannotMove);
-  } catch (e) {
-    throw e instanceof SwitchError ? e : new SwitchError(cannotMove);
-  }
-}
-function writeIntent(paths, oldId, now = /* @__PURE__ */ new Date()) {
-  let next = generateIdentity(), intent = {
-    v: 1,
-    old_id: oldId,
-    new_id: next.deviceId,
-    new_seed: Buffer.from(next.privateKey).toString("hex"),
-    previous: `previous-${stamp(now)}`,
-    files: installationFiles(paths)
-  };
-  if (existsSync4(join4(paths.dataDir, intent.previous)))
-    throw new SwitchError("Tide already started fresh a moment ago. Nothing was changed; wait a few seconds and press Start fresh again.");
-  try {
-    writeFileAtomic(join4(paths.dataDir, INTENT_FILE), JSON.stringify(intent)), fsyncDir(paths.dataDir);
-  } catch {
-    try {
-      unlinkSync2(join4(paths.dataDir, `${INTENT_FILE}.tmp`));
-    } catch {
-    }
-    throw new SwitchError("Tide could not write its notes for starting fresh. Nothing was changed.");
-  }
-  return { newId: next.deviceId };
-}
-function renameBounded(src, dst, tries = 10, waitMs = 500) {
-  for (let i = 0; ; i++)
-    try {
-      renameSync2(src, dst);
-      return;
-    } catch (e) {
-      let code = e.code;
-      if ((code === "EBUSY" || code === "EPERM") && i + 1 < tries && startupWait(waitMs)) continue;
-      throw new SwitchError(`could not move ${basename(src)}; close other programs that use Tide's folder`, "files");
-    }
-}
-function readIntent(dataDir) {
-  let raw;
-  try {
-    raw = JSON.parse(readFileSync4(join4(dataDir, INTENT_FILE), "utf8"));
-  } catch {
-    throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
-  }
-  let i = raw;
-  if (!(typeof raw == "object" && raw !== null && i.v === 1 && typeof i.old_id == "string" && typeof i.new_id == "string" && typeof i.new_seed == "string" && /^[0-9a-f]{64}$/.test(i.new_seed) && typeof i.previous == "string" && /^previous-[0-9-]+$/.test(i.previous) && Array.isArray(i.files) && i.files.every((f) => typeof f == "string"))) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
-  return i;
-}
-function rollForward(paths) {
-  let { dataDir } = paths;
-  try {
-    unlinkSync2(join4(dataDir, `${INTENT_FILE}.tmp`));
-  } catch {
-  }
-  if (!existsSync4(join4(dataDir, INTENT_FILE))) return !1;
-  let intent = readIntent(dataDir), mine = installationFiles(paths);
-  if (intent.files.length !== mine.length || intent.files.some((f, i) => f !== mine[i]))
-    throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
-  let seed = Buffer.from(intent.new_seed, "hex");
-  if (identityFromPrivateKey(new Uint8Array(seed)).deviceId !== intent.new_id) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
-  let keyPath = join4(dataDir, KEY_FILE_NAME);
-  if (existsSync4(keyPath)) {
-    let keyId;
-    try {
-      keyId = identityFromPrivateKey(new Uint8Array(readFileSync4(keyPath))).deviceId;
-    } catch {
-      throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
-    }
-    if (keyId !== intent.old_id && keyId !== intent.new_id) throw new SwitchError(JOURNAL_MISMATCH_TEXT, "journal");
-  }
-  let prev = join4(dataDir, intent.previous);
-  mkdirSync(prev, { recursive: !0 });
-  let keyBefore = existsSync4(keyPath);
-  for (let f of intent.files)
-    existsSync4(f) && (f === keyPath && keyBefore && identityFromPrivateKey(new Uint8Array(readFileSync4(f))).deviceId === intent.new_id || renameBounded(f, join4(prev, basename(f))));
-  fsyncDir(dataDir), fsyncDir(prev), existsSync4(keyPath) || (writeFileAtomic(keyPath, seed, 384), fsyncDir(dataDir));
-  try {
-    unlinkSync2(join4(dataDir, MARKER_FILE));
-  } catch {
-  }
-  return unlinkSync2(join4(dataDir, INTENT_FILE)), fsyncDir(dataDir), !0;
 }
 
 // src/persistence/bridges/sidecar_server.ts
@@ -12449,6 +12594,9 @@ function validateEventInput(raw, op) {
 function requireEventId(raw, op) {
   return (typeof raw != "string" || raw.trim().length === 0) && fail(`${op}: args.id must be a non-empty string`), raw;
 }
+function dataDirOf(core) {
+  return process.env.TIDE_DATA_DIR ?? core.dbPath.replace(/[/\\][^/\\]+$/, "");
+}
 var LOCAL_WRITE_OPS = /* @__PURE__ */ new Set([
   "create_event",
   "update_event",
@@ -12463,9 +12611,18 @@ var LOCAL_WRITE_OPS = /* @__PURE__ */ new Set([
 ]);
 function makeDispatcher(core, sync) {
   return (op, args) => {
+    if (op === "debug_dial_count" && process.env.TIDE_DEBUG_OPS === "1")
+      return { sockets: dialSocketCount(), wifi: networkAllowsDial() };
     switch (op) {
       case "ping":
         return { pong: !0, device_id: core.selfDeviceId };
+      // TD-149 WP 4: the next fires for a host that delivers them itself (Android). Imports the delivered keys first,
+      // writes <dataDir>/reminder_fires.json, then answers with the same list.
+      case "reminders_upcoming": {
+        (typeof args.now_ms != "number" || !Number.isFinite(args.now_ms)) && fail("reminders_upcoming: args.now_ms must be a number");
+        let limit = args.limit === void 0 || args.limit === null ? FIRES_DEFAULT_LIMIT : args.limit;
+        return (typeof limit != "number" || !Number.isInteger(limit) || limit < 1 || limit > 1e3) && fail("reminders_upcoming: args.limit must be an integer from 1 to 1000"), { fires: refreshReminderHost(core.db, dataDirOf(core), Math.trunc(args.now_ms), limit) };
+      }
       // DC-18 §5: export_ics is its own typed surface op (NOT part of the
       // sync_op allow-list semantics — registered here and in lib.rs's
       // ALLOWED list for the passthrough, mirroring the event-CRUD pattern).
@@ -13007,7 +13164,12 @@ function main() {
     let msg = e instanceof Error ? e.message : String(e);
     console.error(`[tide] cannot start: ${msg}`), process.exit(exitCodeFor(e));
   }
-  let syncIdentity = loadOrCreateIdentity(dataDir);
+  let syncIdentity;
+  try {
+    syncIdentity = loadOrCreateIdentity(dataDir);
+  } catch (e) {
+    console.error(`[tide] cannot start: ${e instanceof Error ? e.message : String(e)}`), process.exit(e instanceof KeyUnreadableError ? EXIT_KEY_UNREADABLE : 1);
+  }
   console.error(`[tide] build ${getBuildInfo().label}`);
   let core = new EventCore(dbPath, syncIdentity.deviceId, { silentDefaultCalendar: switched }), restore = new RestoreState(dataDir);
   try {
@@ -13035,7 +13197,7 @@ function main() {
   let sync = new SyncManager(core, syncIdentity);
   sync.restore = restore, sync.switchPaths = switchPaths, sync.onRestoreWarning = () => process.stdout.write(restoreWarningNoticeLine() + `
 `), sync.onDataChanged = (applied) => {
-    process.stdout.write(dataChangedNoticeLine(applied) + `
+    refreshFires(), process.stdout.write(dataChangedNoticeLine(applied) + `
 `);
   };
   let notifyAttention = process.env.TIDE_NOTIFY_ATTENTION !== "0", attention = new AttentionNotifier({
@@ -13056,12 +13218,21 @@ function main() {
   };
   let attentionTimer = setInterval(() => attention.check(), 6e4);
   attentionTimer.unref();
-  let dispatch = makeDispatcher(core), endpointCache = new EndpointCache(), schedulerHandle = null, syncDispatch = makeSyncDispatcher(sync, core, {
+  let dispatch = makeDispatcher(core), hostReminders = process.env.TIDE_REMINDER_DELIVERY === "host", refreshFires = () => {
+    if (hostReminders)
+      try {
+        refreshReminderHost(core.db, dataDir, Date.now());
+      } catch (e) {
+        console.error("[tide] reminder fire list not written:", e instanceof Error ? e.message : String(e));
+      }
+  }, endpointCache = new EndpointCache(), schedulerHandle = null, onNetworkState = null, syncDispatch = makeSyncDispatcher(sync, core, {
     endpointCache,
     exclusive: (id, fn) => schedulerHandle ? schedulerHandle.runExclusive(id, fn) : fn()
   }), afterLocalWrite = (op, result) => {
     if (!LOCAL_WRITE_OPS.has(op)) return result;
-    let arm = () => schedulerHandle?.onLocalChange();
+    let arm = () => {
+      schedulerHandle?.onLocalChange(), refreshFires();
+    };
     return result instanceof Promise ? result.then((r) => (arm(), r)) : (arm(), result);
   }, combined = (op, args) => op === "update_settings" ? (() => {
     if (schedulerHandle === null)
@@ -13103,6 +13274,12 @@ function main() {
       let now = endpointCache.getForDevice(deviceId);
       return e.kind === "added" && now !== void 0 && (before === void 0 || before.port !== now.port || [...before.hosts].sort().join(",") !== [...now.hosts].sort().join(",")) && schedulerHandle?.onPeerDiscovered(deviceId), { applied: !0 };
     }
+    if (op === "network_state") {
+      let a = args;
+      typeof a.wifi != "boolean" && fail("network_state: args.wifi must be a boolean");
+      let ip = a.ipv4 === void 0 ? null : a.ipv4;
+      return ip !== null && (typeof ip != "string" || !isIPv4(ip)) && fail("network_state: args.ipv4 must be a dotted IPv4 address or null"), onNetworkState?.(a.wifi, ip), {};
+    }
     if (op === "mdns_snapshot") {
       let entries = args.entries;
       return Array.isArray(entries) ? { applied: endpointCache.applySnapshot(entries, expectedPrefixes()), available: !0 } : { applied: 0, available: !1 };
@@ -13124,16 +13301,23 @@ function main() {
 `, exitCode === null ? void 0 : leave) : exitCode !== null && leave();
     });
   });
-  let reminderRuntime = createReminderRuntime({
-    db: core.db,
-    now: Date.now,
-    deliver: deliverNotification
-  });
-  reminderRuntime.tick();
-  let tickOverride = Number(process.env.TIDE_REMINDER_TICK_MS), reminderTimer = setInterval(
-    () => reminderRuntime.tick(),
-    Number.isFinite(tickOverride) && tickOverride > 0 ? tickOverride : REMINDER_CHECK_INTERVAL_MS
-  ), schedulerRuntime = startSchedulerRuntime({
+  let reminderTimer;
+  if (hostReminders)
+    refreshFires();
+  else {
+    let reminderRuntime = createReminderRuntime({
+      db: core.db,
+      now: Date.now,
+      deliver: deliverNotification
+    });
+    reminderRuntime.tick();
+    let tickOverride = Number(process.env.TIDE_REMINDER_TICK_MS);
+    reminderTimer = setInterval(
+      () => reminderRuntime.tick(),
+      Number.isFinite(tickOverride) && tickOverride > 0 ? tickOverride : REMINDER_CHECK_INTERVAL_MS
+    );
+  }
+  let schedulerRuntime = startSchedulerRuntime({
     now: () => Date.now(),
     onPeerUnreachable: () => {
       process.stdout.write(discoveryKickNoticeLine() + `
@@ -13141,7 +13325,7 @@ function main() {
     },
     listPeers: () => {
       let peers = listTrustedPeers(core.db);
-      return sync.isPaused() ? [] : peers.map((p) => ({
+      return sync.isPaused() || !networkAllowsDial() ? [] : peers.map((p) => ({
         deviceId: p.device_id,
         candidates: candidatesForPeer(endpointCache, p)
       }));
@@ -13151,8 +13335,15 @@ function main() {
     }),
     log: (m) => console.error(`[tide] ${m}`)
   });
-  schedulerHandle = schedulerRuntime, schedulerRuntime.onStartup(), sync.quiesce = () => {
-    clearInterval(reminderTimer), clearInterval(attentionTimer), schedulerRuntime.stop();
+  schedulerHandle = schedulerRuntime;
+  let startupDone = !1, runStartupSync = () => {
+    startupDone || !networkAllowsDial() || (startupDone = !0, schedulerRuntime.onStartup());
+  };
+  onNetworkState = (wifi, ipv4) => {
+    let wasUp = setNetworkState(wifi, ipv4);
+    console.error(`[tide] network_state wifi=${wifi} ipv4=${ipv4 ?? "none"}`), startupDone ? wifi && !wasUp && schedulerRuntime.onNetworkChange() : runStartupSync();
+  }, runStartupSync(), sync.quiesce = () => {
+    reminderTimer !== void 0 && clearInterval(reminderTimer), clearInterval(attentionTimer), schedulerRuntime.stop();
   }, sync.requestExit = (code) => {
     pendingExit = code;
   }, rl.on("close", () => {

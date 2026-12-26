@@ -315,13 +315,14 @@ class CoreService : Service() {
      */
     private fun debugEnv(dataDir: File): Map<String, String> {
         if (!BuildConfig.DEBUG) return emptyMap()
+        val ops = mapOf("TIDE_DEBUG_OPS" to "1") // the core's test-only op debug_dial_count (WP 8)
         for (name in listOf("debug_exit", "debug_exit_always")) {
             val f = File(dataDir, name)
             val code = try { f.readText().trim().toInt() } catch (_: Exception) { continue }
             if (name == "debug_exit") f.delete()
-            return mapOf("TIDE_DEBUG_EXIT" to code.toString())
+            return ops + mapOf("TIDE_DEBUG_EXIT" to code.toString())
         }
-        return emptyMap()
+        return ops
     }
 
     /** Calls onLine for each newline-terminated line (without the newline); returns at EOF or read error. */

@@ -9,7 +9,14 @@ import androidx.core.view.WindowInsetsCompat
 class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
+    TidePlugin.foreground = true
     TidePlugin.instance?.resumed()
+  }
+
+  override fun onPause() {
+    TidePlugin.foreground = false
+    TidePlugin.instance?.paused()
+    super.onPause()
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {

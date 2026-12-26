@@ -41,6 +41,11 @@ describe("[A1-38] the debug calendar path cannot reach a release", () => {
     for (const n of NAMES) expect(lib.includes(n), `lib.rs mentions ${n}`).toBe(false);
   });
 
+  test("the product shell never lists the dial-counter op either (TD-149 WP 8: env-gated, reachable only from the Android service)", () => {
+    const lib = readFileSync(join(REPO_ROOT, "src-tauri", "src", "lib.rs"), "utf8");
+    expect(lib.includes("debug_dial_count")).toBe(false);
+  });
+
   test("in a release bundle the op is unknown and writes nothing", async () => {
     const bundle = join(REPO_ROOT, "dist", "a1rel", "sidecar.mjs");
     if (!existsSync(bundle)) buildSidecar("a1rel");

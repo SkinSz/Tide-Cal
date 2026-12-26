@@ -160,13 +160,54 @@ pub fn cancel_reminder_alarm(app: &AppHandle) -> Result<(), String> {
     call_unit(app, "cancelReminderAlarm", json!({}))
 }
 
+/// TD-149 owner decision 2 / section 6.1: "about every hour on Wi-Fi" (WorkManager's own floor is 15 minutes). The
+/// desktop sweep interval of DC-13 §3.1 does not apply to the phone.
+const PERIODIC_SYNC_MINUTES: i32 = 60;
+/// What the platform was last told: 0 = nothing yet, 1 = job scheduled, 2 = job cancelled. The lock is held across the
+/// decision and the platform call. A list read before the lock (the window's) is trusted only when it says "paired"; a
+/// "none" answer is asked again inside the lock, so an old poll cannot cancel a job that a pairing just scheduled.
+static PERIODIC_STATE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
+
+/// Keeps the hourly background job in step with the paired devices: scheduled while at least one is paired, cancelled
+/// when none is. `list` is an answer of `list_paired_devices` the caller already has; without one the core is asked
+/// (so call it off the main thread). Only talks to the platform when the answer changed.
+pub fn reconcile_periodic_sync(app: &AppHandle, list: Option<&serde_json::Value>) {
+    let mut state = PERIODIC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let asked;
+    let list = match list {
+        Some(l) if crate::any_paired(l) => l,
+        _ => {
+            let Some(sc) = app.try_state::<crate::SidecarState>() else { return };
+            let Ok(core) = crate::sidecar_handle(&sc) else { return };
+            asked = match core.call("list_paired_devices", json!({})) {
+                Ok(v) => v,
+                Err(e) => return log::warn!("periodic sync: cannot list the paired devices: {e}"),
+            };
+            &asked
+        }
+    };
+    let want = if crate::any_paired(list) { 1 } else { 2 };
+    if *state == want {
+        return;
+    }
+    let r = if want == 1 { schedule_periodic_sync(app, PERIODIC_SYNC_MINUTES) } else { cancel_periodic_sync(app) };
+    match r {
+        Ok(()) => {
+            *state = want;
+            log::info!("periodic sync job {}", if want == 1 { "scheduled (60 minutes)" } else { "cancelled (no paired device)" });
+        }
+        Err(e) => {
+            *state = 0; // try again at the next change
+            log::warn!("periodic sync job not updated: {e}");
+        }
+    }
+}
+
 /// WorkManager periodic work (at least 15 minutes); the worker syncs headless for up to 60 s.
-#[allow(dead_code)] // used from WP 6/7/8
 pub fn schedule_periodic_sync(app: &AppHandle, minutes: i32) -> Result<(), String> {
     call_unit(app, "schedulePeriodicSync", json!({ "minutes": minutes }))
 }
 
-#[allow(dead_code)] // used from WP 6/7/8
 pub fn cancel_periodic_sync(app: &AppHandle) -> Result<(), String> {
     call_unit(app, "cancelPeriodicSync", json!({}))
 }

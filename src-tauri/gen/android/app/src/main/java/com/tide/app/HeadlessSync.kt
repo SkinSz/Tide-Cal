@@ -106,6 +106,7 @@ class HeadlessSync(
         try {
             try { d.start { kind, name, hosts, port ->
                 if (kind == "added") found.incrementAndGet()
+                Log.i(TAG, "discovery $kind $name ${hosts.joinToString(",")}:$port")
                 val ev = JSONObject().put("kind", kind).put("instance_name", name).put("hosts", org.json.JSONArray(hosts))
                     .put("port", port).put("interface", "").put("observed_at", System.currentTimeMillis()).put("ttl_ms", 120_000)
                 send(JSONObject().put("id", JSONObject.NULL).put("notification", "mdns_event").put("args", ev).toString().toByteArray())

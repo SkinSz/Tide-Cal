@@ -44,6 +44,8 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
         @Synchronized private fun client(a: Activity): CoreClient =
             client ?: CoreClient(a.applicationContext) { pfd -> CoreBridge.nativeAttach(pfd.detachFd()) }.also { client = it }
         @Volatile var instance: TidePlugin? = null
+        /** True between MainActivity.onResume and onPause, also while the plugin object does not exist yet (cold start). */
+        @Volatile var foreground = false
         private var multicast: WifiManager.MulticastLock? = null
         // Tauri creates one plugin object per process (Rust setup runs once) and calls load() once; the guard keeps it that way.
         private val netCallbackRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -95,6 +97,7 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
         instance = this
         page = webView
+        lockFollowsForeground() // the first onResume of a cold start came before this plugin existed; a pause before this must not leave the lock held
         Notifications.ensureChannels(ctx)
         if (!netCallbackRegistered.compareAndSet(false, true)) return
         // Every network change: the shell is told (event "network-state"). WP 4 turns that into the core's network_state op.
@@ -123,7 +126,14 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
     /** The current Activity (the plugin object outlives an Activity that Android recreates). */
     fun attach(a: Activity) { activity = a }
     /** Called by MainActivity.onResume (the plugin hook of the same name did not fire on the emulator). */
-    fun resumed() { emit("android-resume", JSObject()) }
+    fun resumed() { holdMulticast(true); emit("android-resume", JSObject()) }
+    /**
+     * Called by MainActivity.onPause. The shell's mDNS (browse and announce) only matters while the calendar is on screen;
+     * in the background the lock is dropped (WP 8, section 6.3: it costs battery). The headless job holds its own.
+     */
+    fun paused() { holdMulticast(false) }
+    /** What load() does: the lock matches the activity, whatever happened before this object existed. */
+    fun lockFollowsForeground() { holdMulticast(foreground) }
     /** System bar and keyboard sizes in dp (DC-29 4.2b), as the page wants them. */
     @Volatile private var lastInsets = JSObject().put("top", 0).put("bottom", 0).put("left", 0).put("right", 0).put("ime", 0)
 
@@ -189,12 +199,19 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
     @Synchronized
     fun multicastLock(invoke: Invoke) {
         val a = invoke.parseArgs(MulticastArgs::class.java)
-        if (a.on) {
+        holdMulticast(a.on)
+        invoke.resolve()
+    }
+
+    @Synchronized private fun holdMulticast(on: Boolean) {
+        if (on) {
             if (multicast == null) multicast = ctx.getSystemService(WifiManager::class.java).createMulticastLock("tide").apply { setReferenceCounted(false) }
             multicast!!.acquire()
         } else multicast?.let { if (it.isHeld) it.release() }
-        invoke.resolve()
     }
+
+    /** True while the multicast lock is held (tests). */
+    @Synchronized fun multicastHeld(): Boolean = multicast?.isHeld == true
 
     @Command
     fun postNotification(invoke: Invoke) {
