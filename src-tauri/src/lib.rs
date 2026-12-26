@@ -215,13 +215,26 @@ fn switch_failed_message(data_dir: &std::path::Path, cause: supervisor::SwitchCa
              Close other programs that use Tide's folder and start Tide again.",
             data_dir.display()
         ),
-        supervisor::SwitchCause::KeyUnreadable => format!(
-            "Tide cannot start because the file that identifies this device (device_identity.key in {}) cannot be read \
-             or is damaged. Nothing was changed and nothing was deleted, so your calendar and your pairings are still there. \
-             Do not delete the file. Restore it from a backup of this folder, or ask whoever set up this device for help.",
-            data_dir.display()
-        ),
+        supervisor::SwitchCause::KeyUnreadable => key_unreadable_message(data_dir, cfg!(target_os = "android")),
     }
+}
+
+/// An unusable key file. A phone user cannot reach the app's folder, so on Android the text warns that clearing the app's
+/// data deletes phone-only appointments; the desktop text names the folder and a backup.
+fn key_unreadable_message(data_dir: &std::path::Path, android: bool) -> String {
+    if android {
+        return "Tide cannot start because the file that identifies this phone is damaged. \
+                Nothing was changed and nothing was deleted, so your calendar is still on this phone. \
+                Clearing Tide's app data in the phone's settings would let Tide start fresh, but it deletes every appointment that is only on this phone, including changes not yet synced to your other devices."
+            .to_string();
+    }
+    format!(
+        "Tide cannot start because the file that identifies this device (device_identity.key in {}) cannot be read \
+         or is damaged. Nothing was changed and nothing was deleted, so your calendar and your pairings are still there. \
+         You can do one of two things. Copy only this one file back from a backup and leave the other files in the folder as they are; Tide then starts as before. \
+         Or move the damaged file out of the folder and start Tide again; if Tide then offers Start fresh, choose it.",
+        data_dir.display()
+    )
 }
 
 /// (device_id, label) of every trusted paired device, read straight from the database file; used
@@ -3263,8 +3276,26 @@ mod stepa_review_fix_tests {
     fn wp4_key_unreadable_message_is_plain() {
         let m = switch_failed_message(std::path::Path::new("/tmp/tide-data"), supervisor::SwitchCause::KeyUnreadable);
         assert!(m.contains("/tmp/tide-data") && m.contains("device_identity.key"));
-        assert!(m.contains("Nothing was changed") && m.contains("Do not delete the file"));
+        assert!(m.contains("Nothing was changed") && m.contains("only this one file"));
+        assert!(!m.to_lowercase().contains("help"), "no one to ask for help: {m}");
         assert!(!m.contains("sidecar") && !m.contains("DC-") && !m.contains("79"), "no internal jargon: {m}");
+    }
+
+    /// The phone's own sentence for an unusable key file: no folder, no backup, a way out the user can reach.
+    #[test]
+    fn android_key_unreadable_message_gives_a_phone_way_out() {
+        let dir = std::path::Path::new("/data/user/0/com.tide.app/files");
+        let phone = key_unreadable_message(dir, true);
+        assert!(phone.contains("Nothing was changed and nothing was deleted"), "{phone}");
+        assert!(!phone.contains("clear the app's data"), "never advised: {phone}");
+        assert!(phone.contains("deletes every appointment that is only on this phone"), "the deletion warning: {phone}");
+        assert!(!phone.contains("backup") && !phone.contains("folder") && !phone.contains("device_identity.key") && !phone.contains("/data/"), "nothing a phone user cannot reach: {phone}");
+        assert!(!phone.contains("sidecar") && !phone.contains("DC-") && !phone.contains("79"), "no internal jargon: {phone}");
+        assert!(!phone.to_lowercase().contains("help"), "no one to ask for help: {phone}");
+        let desk = key_unreadable_message(dir, false);
+        assert!(!desk.to_lowercase().contains("help"), "no one to ask for help: {desk}");
+        assert!(desk.contains("only this one file") && desk.contains("Start fresh") && desk.contains("device_identity.key"), "desktop text: {desk}");
+        assert_eq!(desk, switch_failed_message(dir, supervisor::SwitchCause::KeyUnreadable), "on this build the shell uses the desktop text");
     }
 
     /// A2 (n6): the failure text is plain words, names the folder, and carries no internal jargon.

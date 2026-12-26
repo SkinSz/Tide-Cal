@@ -10,6 +10,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { shortId, type PairedDeviceEntry } from "./device-label.ts";
 import { createNameEditor } from "./name_editor.ts";
 import { manualSyncLine, type ManualSyncEntry } from "./sync_lines.ts";
+import { isPhone } from "./phone.ts";
+import { resetMode, setOfferCode, setOfferNote, setPairingMessage, toggleMode } from "./pairing_layout.ts";
+import { decodeQrPixels, looksLikePairingCode } from "./pairing_qr.ts";
+import { readImagePixels } from "./qr_image.ts";
 import { renderStartFreshBlock, startFreshRequest, type RestoreView } from "./restore_warning.ts";
 
 /** Tauri `sync_op` passthrough; shared by the Devices and Sync Errors views. */
@@ -106,15 +110,14 @@ function setBusy(b: boolean): void {
   el<HTMLButtonElement>("devices-busy").hidden = !b;
 }
 
-// TD-009: a pending offer (pairing-step-show showing a code) is cancellable.
-function setOfferPending(pending: boolean): void {
-  const btn = document.getElementById("btn-pairing-cancel");
-  if (btn) btn.hidden = !pending;
-  const copy = document.getElementById("btn-pairing-copy");
-  if (copy) copy.hidden = !pending;
-  const status = document.getElementById("pairing-copy-status");
-  if (status) status.textContent = "";
-}
+// The offer lifecycle (owner spec 2026-12-25): opening the screen creates an offer by itself and shows its QR code;
+// leaving the screen (close, Back on a phone) cancels it. An expired offer is replaced silently while the screen stays open.
+/** Bumped by every start and every end of an offer: an answer that arrives after that is stale and ignored. */
+let offerGen = 0;
+/** The core holds an offer of this device that this screen has not cancelled. */
+let offerLive = false;
+/** startOffer calls waiting for the core's answer. */
+let creating = 0;
 
 /** True while the clipboard may still hold the shown code (it carries a one-time secret). */
 let codeOnClipboard = false;
@@ -149,7 +152,7 @@ async function copyPairingCode(): Promise<void> {
  * expired, used up, ended after wrong attempts, malformed). Mirrors
  * PAIRING_CODE_INVALID_MESSAGE in the backend.
  */
-export const CODE_INVALID_TEXT = "This pairing code is no longer valid. Create a new one.";
+export const CODE_INVALID_TEXT = "This pairing code is no longer valid. Open Devices & sync again on the other device.";
 
 /** The other device could not be reached (mirrors PAIRING_UNREACHABLE_MESSAGE). */
 export const UNREACHABLE_TEXT =
@@ -169,64 +172,86 @@ function scheduleOfferPoll(): void {
   offerPoll = setTimeout(() => void pollOffer(), OFFER_POLL_MS);
 }
 
-/** The shown code is dead: remove it (it carries a one-time secret). */
-function clearShownCode(): void {
-  const out = el<HTMLTextAreaElement>("pairing-code-out");
-  if (out) out.value = "";
-  setOfferPending(false);
+/** Leaving the screen, or accepting another device's code: this device's own offer ends (cancel sent once). */
+async function endOffer(): Promise<void> {
+  offerGen++;
+  stopOfferPoll();
+  const wasLive = offerLive;
+  offerLive = false;
+  setOfferCode("");
+  const status = document.getElementById("pairing-copy-status");
+  if (status) status.textContent = "";
   forgetCopiedCode();
+  if (wasLive) await syncOp("cancel_pairing_offer", {}).catch(() => {});
 }
 
+/** Create this device's offer and show its code. A failure shows the plain text with "Try again". */
+async function startOffer(): Promise<void> {
+  const gen = ++offerGen;
+  stopOfferPoll();
+  setOfferNote("");
+  setOfferCode("");
+  setBusy(true);
+  creating++;
+  try {
+    const res = await syncOp<{ qr_text: string }>("pairing_offer", {});
+    if (!dlg().open) {
+      // The screen was left while the offer was being made: it must not outlive the screen.
+      await syncOp("cancel_pairing_offer", {}).catch(() => {});
+      return;
+    }
+    if (gen !== offerGen) {
+      // Stale answer (an accept or a pause ended this offer while it was made). Unless a newer offer owns the core's
+      // slot, it would stay open with nothing showing it.
+      if (creating === 1 && !offerLive) await syncOp("cancel_pairing_offer", {}).catch(() => {});
+      return;
+    }
+    offerLive = true;
+    setOfferCode(res.qr_text);
+    scheduleOfferPoll();
+  } catch (err) {
+    if (gen === offerGen) setOfferNote(`Couldn't create a pairing code: ${String(err)}`, true);
+  } finally {
+    creating--;
+    setBusy(false);
+  }
+}
+
+
 /**
- * Check the shown code once. An ended offer (too many wrong attempts, or
- * its lifetime ran out, or a failed pairing) replaces the code with the
- * single text; a completed pairing refreshes the list. Runs only while the
- * dialog is open.
+ * Check the shown code once. An offer that ended (lifetime ran out, too many wrong attempts, a refused or failed
+ * ceremony) is replaced by a new one, silently; a completed pairing refreshes the list and starts no new offer. Runs
+ * only while the dialog is open.
  */
 export async function pollOffer(): Promise<void> {
   offerPoll = null;
   if (!dlg()?.open) return;
+  const gen = offerGen;
   let status: unknown;
   try {
     status = (await syncOp<{ status?: unknown }>("pairing_offer_status")).status;
   } catch {
     status = undefined; // try again on the next tick
   }
-  if (status === "ended") {
-    clearShownCode();
-    log(CODE_INVALID_TEXT);
-    return;
-  }
-  if (status === "refused") {
-    clearShownCode();
-    log(REFUSED_OFFER_TEXT);
-    return;
-  }
+  if (gen !== offerGen) return; // the offer was ended or replaced while we asked
   if (status === "paired") {
-    clearShownCode();
+    await endOffer();
+    setOfferNote(PAIRED_NOTE);
     await renderDeviceInfo();
     return;
   }
-  if (status === "cancelled" || status === "none") {
-    clearShownCode();
+  if (status === "ended" || status === "refused" || status === "cancelled" || status === "none") {
+    if (status === "refused") log(REFUSED_OFFER_TEXT);
+    offerLive = false;
+    forgetCopiedCode();
+    await startOffer();
     return;
   }
   scheduleOfferPoll(); // open, pairing, or not readable right now
 }
 
-async function cancelPairingOffer(): Promise<void> {
-  setBusy(true);
-  try {
-    await syncOp("cancel_pairing_offer", {});
-    stopOfferPoll();
-    clearShownCode();
-    log("Pairing code withdrawn.");
-  } catch (err) {
-    log(`Couldn't withdraw the pairing code: ${String(err)}`);
-  } finally {
-    setBusy(false);
-  }
-}
+/** Shown in place of the QR code after a pairing: the next offer starts when the screen is opened again. */
+export const PAIRED_NOTE = "Paired. Open this screen again to pair another device.";
 
 async function renderDeviceInfo(): Promise<void> {
   try {
@@ -277,7 +302,7 @@ async function renderDeviceInfo(): Promise<void> {
       const p = document.createElement("p");
       p.className = "muted";
       p.textContent =
-        "No paired devices yet. Press “Create code” on one device and paste the code on the other.";
+        "No paired devices yet. Show the QR code on one device and load it on the other.";
       list.appendChild(p);
       return;
     }
@@ -298,29 +323,33 @@ async function renderDeviceInfo(): Promise<void> {
   }
 }
 
-async function showPairingCode(): Promise<void> {
-  setBusy(true);
-  try {
-    const res = await syncOp<{ qr_text: string }>("pairing_offer", {});
-    const out = el<HTMLTextAreaElement>("pairing-code-out");
-    out.value = res.qr_text;
-    setOfferPending(true); // supersede of an older offer keeps it visible
-    log("Pairing code created. Paste it on the other device.");
-    scheduleOfferPoll();
-  } catch (err) {
-    setOfferPending(false);
-    log(`Couldn't create a pairing code: ${String(err)}`);
-  } finally {
-    setBusy(false);
+/** True while an accept runs: a second tap must not send a second accept. */
+let accepting = false;
+
+function setAcceptControls(disabled: boolean): void {
+  for (const id of ["btn-pairing-accept", "btn-pairing-load-qr", "btn-pairing-paste"]) {
+    const b = document.getElementById(id) as HTMLButtonElement | null;
+    if (b) b.disabled = disabled;
   }
 }
 
-async function acceptPairing(): Promise<void> {
+/** A pairing message shows in the pairing area (a phone shows the log far below); the log keeps the line too. */
+function pairingMessage(text: string): void {
+  setPairingMessage(text);
+  log(text);
+}
+
+async function acceptPairing(fromQr?: string): Promise<void> {
+  if (accepting) return;
   const input = el<HTMLTextAreaElement>("pairing-code-in");
-  const text = input.value.trim();
+  const text = fromQr ?? input.value.trim();
   if (!text) return;
+  accepting = true;
+  setAcceptControls(true);
+  setPairingMessage("");
   setBusy(true);
   try {
+    await endOffer(); // this device's own offer ends before it pairs as the accepting side
     const res = await syncOp<{ peer_device_id: string; safety_number: string }>(
       "pairing_accept",
       { qr_text: text },
@@ -328,16 +357,20 @@ async function acceptPairing(): Promise<void> {
     // Same human sees both screens on one machine in practice; still verify
     // numbers match when both sides run locally. DC-28 §4.10: the label of
     // the new peer, never a truncated id.
-    log(`Pairing complete: paired with ${await peerLabel(res.peer_device_id)} (safety number ${res.safety_number}).`);
-    input.value = "";
-    setOfferPending(false); // successful pair closes the offer side too
+    const who = await peerLabel(res.peer_device_id);
+    log(`Pairing complete: paired with ${who} (safety number ${res.safety_number}).`);
+    if (isPhone()) showPairingResult(who, res.safety_number);
+    if (fromQr === undefined) input.value = "";
+    setOfferNote(PAIRED_NOTE); // no new offer until the screen is opened again
     await renderDeviceInfo();
   } catch (err) {
+    const card = document.getElementById("pairing-result");
+    if (card) card.hidden = true;
     // DC-27 P10: a refused re-pair of an unpaired device shows the exact
     // sentence; every refused code shows the single code text. Both are
     // own local texts, never peer-supplied.
     const text = String(err);
-    log(
+    pairingMessage(
       text.includes(REVOKED_REPAIR_TEXT)
         ? REVOKED_REPAIR_TEXT
         : text.includes(CODE_INVALID_TEXT)
@@ -346,8 +379,52 @@ async function acceptPairing(): Promise<void> {
             ? UNREACHABLE_TEXT
             : `Pairing didn't complete: ${text}`,
     );
+    if (dlg().open) void startOffer(); // this device's own offer was ended above: the QR code comes back
   } finally {
+    accepting = false;
+    setAcceptControls(false);
     setBusy(false);
+  }
+}
+
+/** DC-29 4.14: on a phone the end of a pairing is a card with the safety number, not only a log line. Text only. */
+function showPairingResult(who: string, safetyNumber: string): void {
+  const card = document.getElementById("pairing-result");
+  if (!card) return;
+  document.getElementById("pairing-result-title")!.textContent = `Paired with ${who}`;
+  document.getElementById("pairing-result-number")!.textContent =
+    `Safety number: ${safetyNumber}. Check that ${who} shows the same number.`;
+  card.hidden = false;
+  card.scrollIntoView?.({ block: "center" });
+}
+
+export const NO_QR_TEXT =
+  "No pairing QR code was found in that picture. Try another picture, or use the pairing code instead.";
+
+/** "Load QR image": read the picture, then pair exactly as "Pair device" does with the code found in it. */
+async function loadQrImage(file: File | undefined): Promise<void> {
+  if (!file || accepting) return;
+  let code: string | null = null;
+  try {
+    const px = await readImagePixels(file);
+    code = px ? decodeQrPixels(px.data, px.width, px.height) : null;
+  } catch {
+    code = null;
+  }
+  // A Wi-Fi or web-address QR code is not a pairing code: nothing is sent and this device's own offer stays.
+  if (!code || !looksLikePairingCode(code.trim())) {
+    pairingMessage(NO_QR_TEXT);
+    return;
+  }
+  await acceptPairing(code.trim());
+}
+
+/** The code is about 300 characters and is never typed (DC-05): the clipboard fills the box. */
+async function pasteCode(): Promise<void> {
+  try {
+    el<HTMLTextAreaElement>("pairing-code-in").value = (await navigator.clipboard.readText()).trim();
+  } catch {
+    log("The clipboard could not be read. Press and hold in the box, then choose Paste.");
   }
 }
 
@@ -448,48 +525,58 @@ function wireFirewallNotice(): void {
 }
 
 /** A2: the banner's "Start fresh..." opens Devices & sync, where the action and its confirmation live. */
-export function openDevicesDialog(): void {
+/** Opening the screen: the list is read, and this device's offer is created at once (its QR code shows first). */
+function openScreen(): void {
   dlg().showModal();
+  resetMode();
+  setPairingMessage("");
   void renderDeviceInfo();
+  void startOffer();
+}
+
+/** A2: the banner's "Start fresh..." opens Devices & sync, where the action and its confirmation live. */
+export function openDevicesDialog(): void {
+  openScreen();
 }
 
 export function initDevices(): void {
-  document
-    .getElementById("btn-devices")
-    ?.addEventListener("click", () => {
-      dlg().showModal();
-      void renderDeviceInfo();
-      // A code still shown from before: check whether it is still valid.
-      if (el<HTMLTextAreaElement>("pairing-code-out")?.value) {
-        setOfferPending(true); // Copy/Cancel return with the still-shown code; the poll clears a dead one
-        void pollOffer();
-      }
-    });
+  document.getElementById("btn-devices")?.addEventListener("click", openScreen);
   document
     .getElementById("devices-close")
     ?.addEventListener("click", () => dlg().close());
   document
-    .getElementById("btn-pairing-show")
-    ?.addEventListener("click", () => void showPairingCode());
-  document
     .getElementById("btn-pairing-accept")
     ?.addEventListener("click", () => void acceptPairing());
-  document
-    .getElementById("btn-pairing-cancel")
-    ?.addEventListener("click", () => void cancelPairingOffer());
+  document.getElementById("btn-pairing-retry")?.addEventListener("click", () => void startOffer());
   document
     .getElementById("btn-pairing-copy")
     ?.addEventListener("click", () => void copyPairingCode());
+  document.getElementById("btn-pairing-input-toggle")?.addEventListener("click", toggleMode);
+  document.getElementById("btn-pairing-load-qr")?.addEventListener("click", () => document.getElementById("pairing-qr-file")?.click());
+  document.getElementById("pairing-qr-file")?.addEventListener("change", (e) => {
+    const f = e.target as HTMLInputElement;
+    const file = f.files?.[0];
+    f.value = ""; // the same picture can be chosen again
+    void loadQrImage(file);
+  });
+  document.getElementById("btn-pairing-paste")?.addEventListener("click", () => void pasteCode());
+  document.getElementById("btn-pairing-done")?.addEventListener("click", () => {
+    document.getElementById("pairing-result")!.hidden = true;
+  });
   document
     .getElementById("btn-rename-self")
     ?.addEventListener("click", () => void openOwnNameEditor());
-  // Closing the dialog hides a pending offer's Cancel affordance; the offer
-  // itself is still torn down server-side (stdin-EOF shutdown).
+  // Leaving the screen cancels its offer (Back on a phone closes the dialog too). When the whole app closes, the
+  // sidecar closes the offer itself (stdin-EOF shutdown).
   dlg()?.addEventListener("close", () => {
-    stopOfferPoll();
-    setOfferPending(false);
+    void endOffer();
+    setOfferNote("");
+    setPairingMessage("");
+    resetMode();
     const host = document.getElementById("self-name-editor");
     if (host) host.textContent = ""; // an unsaved rename is discarded
+    const card = document.getElementById("pairing-result");
+    if (card) card.hidden = true;
   });
   wireFirewallNotice();
 }

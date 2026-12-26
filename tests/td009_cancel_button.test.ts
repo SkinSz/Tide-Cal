@@ -26,7 +26,6 @@ class DomEl {
   textContent = "";
   children: DomEl[] = [];
   listeners = new Map<string, Set<Listener>>();
-
   appendChild(child: DomEl): DomEl {
     this.children.push(child);
     return child;
@@ -46,8 +45,20 @@ class DomEl {
     if (!byId.has(id)) byId.set(id, new DomEl());
     return byId.get(id)!;
   }
-  showModal() {}
+  open = false;
+  dataset: Record<string, string> = {};
+  attrs = new Map<string, string>();
+  setAttribute(n: string, v: string): void {
+    this.attrs.set(n, v);
+  }
+  removeAttribute(n: string): void {
+    this.attrs.delete(n);
+  }
+  showModal() {
+    this.open = true;
+  }
   close() {
+    this.open = false;
     this.dispatch("close");
   }
 }
@@ -79,67 +90,57 @@ afterEach(() => {
   delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
 });
 
-async function initAndCreateOffer(): Promise<void> {
+async function openScreen(): Promise<void> {
   const { initDevices } = await import("../frontend/devices.ts");
   initDevices();
   mockInvoke.mockResolvedValue({ qr_text: "PAIR-CODE" });
-  byId.get("btn-pairing-show")!.dispatch("click");
-  await vi.waitFor(() => {
-    expect(mockInvoke).toHaveBeenCalledWith("sync_op", {
-      op: "pairing_offer",
-      args: {},
-    });
-  });
+  byId.get("btn-devices")!.dispatch("click"); // opening the screen creates the offer by itself
+  await vi.waitFor(() => expect(byId.get("pairing-code-out")!.value).toBe("PAIR-CODE"));
 }
 
-async function clickCancel(): Promise<void> {
-  byId.get("btn-pairing-cancel")!.dispatch("click");
-  await vi.waitFor(() => {
-    expect(mockInvoke).toHaveBeenCalledWith("sync_op", {
-      op: "cancel_pairing_offer",
-      args: {},
-    });
-  });
-}
+const opCalls = (op: string) => mockInvoke.mock.calls.filter((c) => (c[1] as { op?: string } | undefined)?.op === op).length;
 
-function logText(): string {
-  return byId
-    .get("devices-log")!
-    .children.map((c) => c.textContent)
-    .join("\n");
-}
-
-describe("TD-009: pairing offer cancel button", () => {
-  test("creating an offer shows the cancel button", async () => {
-    await initAndCreateOffer();
-    expect(byId.get("btn-pairing-cancel")!.hidden).toBe(false);
+describe("TD-009 (reworked 2026-12-25): leaving the screen cancels the offer", () => {
+  test("opening the screen creates exactly one offer and there is no Cancel offer button in the page", async () => {
+    await openScreen();
+    expect(opCalls("pairing_offer")).toBe(1);
+    expect(opCalls("cancel_pairing_offer")).toBe(0);
+    const html = (await import("node:fs")).readFileSync(new URL("../frontend/index.html", import.meta.url), "utf8");
+    expect(html).not.toContain("btn-pairing-cancel");
+    expect(html).not.toContain("btn-pairing-show");
   });
 
-  test("creating a second offer (supersede) keeps the cancel button", async () => {
-    await initAndCreateOffer();
-    byId.get("btn-pairing-show")!.dispatch("click");
-    await vi.waitFor(() => expect(mockInvoke).toHaveBeenCalledTimes(2));
-    expect(byId.get("btn-pairing-cancel")!.hidden).toBe(false);
+  test("closing the dialog sends cancel_pairing_offer exactly once and clears the code", async () => {
+    await openScreen();
+    byId.get("devices-dialog")!.close();
+    await vi.waitFor(() => expect(opCalls("cancel_pairing_offer")).toBe(1));
+    expect(byId.get("pairing-code-out")!.value).toBe("");
+    byId.get("devices-dialog")!.close(); // a second close event sends nothing more
+    await new Promise((r) => setTimeout(r, 20));
+    expect(opCalls("cancel_pairing_offer")).toBe(1);
   });
 
-  test("cancel click calls cancel_pairing_offer, hides button, logs", async () => {
-    await initAndCreateOffer();
-    await clickCancel();
-    expect(byId.get("btn-pairing-cancel")!.hidden).toBe(true);
-    expect(logText()).toContain("Pairing code withdrawn.");
-  });
-
-  test("cancel click with backend error keeps button and logs inline", async () => {
-    await initAndCreateOffer();
+  test("a backend error while cancelling does not keep the code on screen", async () => {
+    await openScreen();
     mockInvoke.mockRejectedValue(new Error("sidecar gone"));
-    await clickCancel();
-    expect(byId.get("btn-pairing-cancel")!.hidden).toBe(false);
-    expect(logText()).toContain("Couldn't withdraw the pairing code");
+    byId.get("devices-dialog")!.close();
+    await vi.waitFor(() => expect(opCalls("cancel_pairing_offer")).toBe(1));
+    expect(byId.get("pairing-code-out")!.value).toBe("");
   });
 
-  test("dialog close event hides the cancel button", async () => {
-    await initAndCreateOffer();
-    byId.get("devices-dialog")!.dispatch("close");
-    expect(byId.get("btn-pairing-cancel")!.hidden).toBe(true);
+  test("leaving while the offer is still being created cancels it as soon as it exists", async () => {
+    const { initDevices } = await import("../frontend/devices.ts");
+    initDevices();
+    let release!: () => void;
+    mockInvoke.mockImplementation(async (_c: string, a?: unknown) => {
+      if ((a as { op: string }).op === "pairing_offer") await new Promise<void>((r) => (release = r));
+      return { qr_text: "LATE" };
+    });
+    byId.get("btn-devices")!.dispatch("click");
+    await vi.waitFor(() => expect(opCalls("pairing_offer")).toBe(1));
+    byId.get("devices-dialog")!.close();
+    release();
+    await vi.waitFor(() => expect(opCalls("cancel_pairing_offer")).toBe(1));
+    expect(byId.get("pairing-code-out")!.value).toBe("");
   });
 });

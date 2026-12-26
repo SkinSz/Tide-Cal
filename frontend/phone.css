@@ -397,23 +397,890 @@
     white-space: normal;
   }
 
-  /* --- the desktop dialogs, until their phone sheets exist: they must at least fit the screen --- */
-  dialog {
-    min-width: 0;
-    width: calc(100vw - 16px);
-    max-width: none;
-    max-height: calc(100dvh - 16px);
-    overflow: auto;
-    padding: 16px;
-  }
-  #event-dialog {
-    max-width: none;
-  }
-  .conflicts-dlg,
-  .devices-dlg {
-    min-width: 0;
-  }
-  .conflicts-layout {
+  /* --- screens (3, 4.13 to 4.17): Conflicts, Devices & sync, Paired devices, Sync errors, Options as full sheets --- */
+  #conflict-dialog[open],
+  #devices-dialog[open],
+  #sync-errors-dialog[open],
+  #paired-devices-dialog[open],
+  #options-dialog[open] {
+    display: flex;
     flex-direction: column;
+    margin: 0;
+    inset: 0;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    height: 100dvh;
+    max-height: none;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    overflow: hidden;
+  }
+  #conflict-dialog .dlg-body,
+  #devices-dialog .dlg-body,
+  #sync-errors-dialog .dlg-body,
+  #paired-devices-dialog .dlg-body,
+  #options-dialog .dlg-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    max-height: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding: 12px 12px calc(24px + var(--safe-bottom) + var(--inset-ime));
+  }
+  /* The footer with Close is the desktop's; a phone has Back in the app bar. */
+  #conflict-dialog menu,
+  #devices-dialog menu,
+  #sync-errors-dialog menu,
+  #paired-devices-dialog menu,
+  #options-dialog menu {
+    display: none;
+  }
+  /* A title that takes focus when a screen opens (4.21c) needs no ring: it is not a control. */
+  [tabindex="-1"]:focus {
+    outline: none;
+  }
+  #options-dialog input[type="radio"] {
+    appearance: none;
+    -webkit-appearance: none;
+    flex: none;
+    position: relative;
+    margin: 0;
+    background: transparent;
+    border: 0;
+  }
+  #options-dialog input[type="radio"]::before {
+    content: "";
+    position: absolute;
+    top: 15px;
+    left: 15px;
+    width: 18px;
+    height: 18px;
+    box-sizing: border-box;
+    border: 2px solid var(--muted);
+    border-radius: 50%;
+  }
+  #options-dialog input[type="radio"]:checked::before {
+    border-color: var(--accent);
+    background: radial-gradient(var(--accent) 0 45%, transparent 50%);
+  }
+  .screen-back {
+    border-color: transparent;
+    background: transparent;
+    font-size: 1.4rem;
+  }
+  #conflict-dialog h3,
+  #devices-dialog h3,
+  #sync-errors-dialog h3,
+  #paired-devices-dialog h3,
+  #options-dialog h3 {
+    margin: 20px 0 8px;
+    font-size: 1.05rem;
+    overflow-wrap: anywhere;
+  }
+  #conflict-dialog .muted,
+  #devices-dialog .muted,
+  #sync-errors-dialog .muted,
+  #paired-devices-dialog .muted,
+  #options-dialog .muted {
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
+  }
+  .dlg-body button {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .dlg-body input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]),
+  .dlg-body textarea {
+    font-size: 1rem;
+    min-height: 48px;
+  }
+
+  /* --- Conflicts (4.13): the list or one conflict, by the data-pane attribute --- */
+  .conflicts-layout {
+    display: block;
+    max-height: none;
+  }
+  #conflict-dialog[data-pane="detail"] #conflict-list,
+  #conflict-dialog:not([data-pane="detail"]) #conflict-detail {
+    display: none;
+  }
+  #conflict-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: visible;
+  }
+  .conflict-row {
+    min-height: 48px;
+    padding: 10px 12px;
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .conflict-row .muted {
+    display: block;
+  }
+  .conflict-mark {
+    display: inline-block;
+    margin-top: 2px;
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--danger);
+  }
+  #conflict-detail {
+    overflow: visible;
+  }
+  #conflict-detail h3 {
+    margin: 0 0 4px;
+    font-size: 1.25rem;
+  }
+  #conflict-dialog .conflict-header {
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .conflict-sides {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .conflict-value {
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .conflict-actions {
+    flex-direction: column;
+    align-items: stretch;
+    margin-top: 16px;
+  }
+  .conflict-actions button,
+  .conflict-show-all {
+    width: 100%;
+    font-size: 1rem;
+  }
+  .conflict-show-all {
+    margin-top: 8px;
+    text-align: center;
+  }
+  .conflict-tech {
+    font-size: 0.9rem;
+  }
+  .conflict-tech summary {
+    min-height: 48px;
+    display: flex;
+    align-items: center;
+  }
+  .conflict-raw {
+    font-size: 0.85rem;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .dialog-error {
+    overflow-wrap: anywhere;
+  }
+
+  /* --- status block, Sync now, pull to sync, snackbar (4.15) --- */
+  .sync-detail {
+    margin: 4px 0;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+  }
+  .sync-now {
+    width: 100%;
+  }
+  .menu-status {
+    padding: 0 12px 8px;
+  }
+  .devices-status {
+    margin-bottom: 8px;
+  }
+  .devices-status-text {
+    margin: 0;
+    font-size: 1.1rem;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  #sync-status[data-tone="attention"]::before,
+  .devices-status-text[data-tone="attention"]::before {
+    content: "\26A0\FE0E  ";
+    color: var(--danger);
+  }
+  .snackbar {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(88px + var(--safe-bottom));
+    z-index: 90;
+    padding: 12px 16px;
+    background: var(--text);
+    color: var(--bg);
+    border-radius: 8px;
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .pull-indicator {
+    --pull: 1;
+    position: fixed;
+    top: calc(56px + var(--safe-top) + 16px * var(--pull));
+    left: 50%;
+    width: 40px;
+    height: 40px;
+    margin-left: -20px;
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 50%;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    opacity: calc(0.4 + 0.6 * var(--pull));
+  }
+  .pull-ring {
+    width: 24px;
+    height: 24px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.5;
+    stroke-linecap: round;
+    stroke-dasharray: 56.5;
+    stroke-dashoffset: calc(56.5 * (1 - 0.75 * var(--pull)));
+    transform: rotate(calc(270deg * var(--pull)));
+  }
+  .pull-indicator[data-state="ready"] .pull-ring {
+    stroke: var(--accent, currentColor);
+  }
+  .pull-indicator[data-state="refreshing"] .pull-ring {
+    stroke-dashoffset: 14;
+    animation-name: pull-spin;
+    animation-duration: 0.9s;
+    animation-timing-function: linear;
+    animation-iteration-count: infinite;
+  }
+  /* reduced motion: set from phone.ts, because phone.css may hold only the one media rule */
+  .pull-indicator[data-still] .pull-ring {
+    animation-name: none;
+  }
+  @keyframes pull-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  /* the words are for screen readers only */
+  .pull-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  /* --- Devices & sync (4.14): everything under each other --- */
+  .devices-self {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    font-size: 1rem;
+  }
+  .devices-self-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    overflow-wrap: anywhere;
+  }
+  .devices-self-line button {
+    margin-left: 0;
+  }
+  .name-editor {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .name-editor-input {
+    flex-basis: auto;
+    width: 100%;
+  }
+  .pairing-grid {
+    flex-direction: column;
+    gap: 12px;
+  }
+  .pairing-grid fieldset {
+    min-width: 0;
+    padding: 12px;
+  }
+  .pairing-grid p {
+    font-size: 0.95rem;
+  }
+  .pairing-grid textarea {
+    font-size: 0.85rem;
+    min-height: 8rem;
+    overflow-wrap: anywhere;
+  }
+  .pairing-code-actions {
+    flex-wrap: wrap;
+  }
+  .pairing-code-actions button,
+  .pairing-grid fieldset > button,
+  #pairing-code-entry > button,
+  #btn-pairing-retry {
+    width: 100%;
+  }
+  .pairing-qr-slot {
+    margin: 8px 0;
+  }
+  .pairing-result {
+    padding: 12px;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    background: var(--accent-soft);
+  }
+  .pairing-result p {
+    margin: 0 0 8px;
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .pairing-result button {
+    width: 100%;
+  }
+  .pairing-result p:first-child {
+    font-weight: 600;
+  }
+  #peers-list {
+    max-height: none;
+    overflow: visible;
+  }
+  .peer-row {
+    flex-wrap: wrap;
+    align-items: baseline;
+    font-size: 1rem;
+    padding: 10px 12px;
+    overflow-wrap: anywhere;
+  }
+  #btn-paired-devices {
+    width: 100%;
+  }
+  #devices-log {
+    max-height: none;
+    overflow: visible;
+    font-size: 0.9rem;
+    margin-top: 16px;
+  }
+  #devices-log div {
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+  }
+  #firewall-notice {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .start-fresh-panel {
+    overflow-wrap: anywhere;
+  }
+
+  /* --- Paired devices (4.14) --- */
+  .paired-device-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 12px;
+    margin-bottom: 8px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .paired-device-actions {
+    display: flex;
+    flex-wrap: wrap;
+    margin-left: 0;
+    gap: 8px;
+  }
+  .unpair-panel {
+    padding: 12px;
+    overflow-wrap: anywhere;
+  }
+  .unpair-panel ul {
+    padding-left: 1.2rem;
+  }
+  .unpair-panel-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .unpair-panel-actions button {
+    width: 100%;
+  }
+  .unpair-panel-actions button.danger,
+  .unpair-panel button.danger {
+    color: var(--danger);
+    border-color: var(--danger);
+  }
+  .removed-device-row {
+    padding: 12px 0;
+    overflow-wrap: anywhere;
+  }
+  .peer-state-row {
+    flex-direction: column;
+    align-items: stretch;
+    overflow-wrap: anywhere;
+  }
+
+  /* --- Sync errors (4.15c) --- */
+  #sync-errors-dialog .dlg-body {
+    max-width: none;
+    max-height: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding-right: 12px;
+    padding-bottom: calc(24px + var(--safe-bottom) + var(--inset-ime));
+  }
+  .sync-error-card {
+    padding: 12px;
+    margin: 0 0 12px;
+    overflow-wrap: anywhere;
+  }
+  .sync-error-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .sync-error-head .reason-human {
+    font-size: 1rem;
+  }
+  .sync-error-context {
+    font-size: 0.9rem;
+  }
+  .sync-error-ids {
+    font-size: 0.85rem;
+  }
+  .sync-error-details {
+    font-size: 0.9rem;
+  }
+  .sync-error-details summary {
+    min-height: 48px;
+    display: flex;
+    align-items: center;
+  }
+  .sync-error-details pre,
+  .sync-error-details code {
+    font-size: 0.85rem;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-wrap: anywhere;
+  }
+  .sync-error-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .sync-error-actions button {
+    width: 100%;
+    font-size: 1rem;
+    padding: 0 12px;
+  }
+  #sync-errors-list details > summary {
+    min-height: 48px;
+    display: flex;
+    align-items: center;
+  }
+
+  /* --- Options (4.17) --- */
+  .opt-section {
+    margin-bottom: 8px;
+  }
+  .opt-radios {
+    display: flex;
+    flex-direction: column;
+  }
+  #options-dialog .opt-radio {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 48px;
+    margin: 0;
+    font-size: 1rem;
+    color: var(--text);
+  }
+  #options-dialog .opt-radio input {
+    flex: none;
+    margin: 0;
+  }
+  .opt-hint {
+    margin: 4px 0 0;
+  }
+  .opt-about-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    min-height: 48px;
+    align-items: center;
+    overflow-wrap: anywhere;
+  }
+  .opt-label {
+    font-weight: 600;
+  }
+  /* --- sheets (3, 4.9, 4.10, 4.11): no animation anywhere (prefers-reduced-motion is not reliable in the WebView) --- */
+  #event-dialog,
+  #details-dialog,
+  #scope-dialog {
+    margin: 0;
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    inset: auto 0 0 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.45);
+  }
+  #details-dialog,
+  #scope-dialog {
+    max-height: 85dvh;
+    border-top: 1px solid var(--border);
+    border-radius: 12px 12px 0 0;
+  }
+  #details-dialog .dlg-body,
+  #scope-dialog .dlg-body {
+    padding: 0 16px calc(16px + var(--safe-bottom));
+  }
+  .sheet-handle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 48px;
+    touch-action: none;
+  }
+  .sheet-grip {
+    width: 32px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border);
+  }
+  #details-dialog h2,
+  #scope-dialog h2 {
+    margin: 0 0 8px;
+    font-size: 1.25rem;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+  #details-dialog p {
+    margin: 0 0 8px;
+    font-size: 1rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  #details-dialog #details-desc {
+    white-space: pre-wrap;
+  }
+  #details-edit,
+  #scope-dialog menu button {
+    width: 100%;
+    margin-top: 8px;
+  }
+  .sheet-actions,
+  #scope-dialog menu {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0 0;
+    padding: 0;
+  }
+  .sheet-actions .spacer {
+    flex: 1 1 auto;
+  }
+  .sheet-actions .delete-warning {
+    order: 5;
+    flex-basis: 100%;
+    font-size: 0.9rem;
+  }
+  #details-delete {
+    color: var(--danger);
+  }
+  #scope-dialog menu {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  #scope-dialog menu .spacer {
+    display: none;
+  }
+  #scope-dialog menu #scope-cancel {
+    order: 3;
+  }
+
+  /* --- the import result and the question before a file from another app (4.16) --- */
+  #result-dialog,
+  #share-dialog {
+    margin: 0;
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 12px 12px 0 0;
+    inset: auto 0 0 0;
+    max-height: 85dvh;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  #result-dialog .dlg-body,
+  #share-dialog .dlg-body {
+    padding: 0 16px calc(16px + var(--safe-bottom));
+  }
+  #result-dialog h2,
+  #share-dialog h2 {
+    margin: 0 0 8px;
+    font-size: 1.25rem;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+  #result-dialog[data-bad="1"] h2 {
+    color: var(--danger);
+  }
+  .result-text {
+    max-height: 50dvh;
+    margin: 0 0 8px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 1rem;
+    line-height: 1.4;
+    user-select: text;
+  }
+  #result-ok,
+  #share-import,
+  #share-cancel {
+    width: 100%;
+    margin-top: 8px;
+  }
+
+  /* --- the editor: a full sheet with an app bar (4.10) --- */
+  #event-dialog[open] {
+    display: flex;
+    flex-direction: column;
+    inset: 0;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+    overflow: hidden;
+  }
+  .sheet-bar {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: var(--safe-top) 4px 0;
+    min-height: calc(56px + var(--safe-top));
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .sheet-bar h2 {
+    flex: 1 1 0;
+    min-width: min-content;
+    margin: 0;
+    font-size: 1.25rem;
+    line-height: 1.2;
+  }
+  #ev-close {
+    border-color: transparent;
+    background: transparent;
+    font-size: 1.25rem;
+  }
+  #ev-save {
+    background: transparent;
+    border-color: transparent;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  #ev-cancel {
+    display: none;
+  }
+  #event-dialog .dlg-body {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: 12px 12px calc(24px + var(--safe-bottom) + var(--inset-ime));
+  }
+  #event-dialog label {
+    font-size: 0.9rem;
+    margin-bottom: 12px;
+  }
+  #event-dialog input:not([type="checkbox"]):not([type="hidden"]),
+  #event-dialog textarea,
+  #event-dialog select {
+    min-height: 48px;
+    font-size: 1rem;
+    padding: 8px 12px;
+  }
+  #event-dialog textarea {
+    min-height: 6rem;
+  }
+  #event-dialog label.check {
+    min-height: 48px;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 1rem;
+    color: var(--text);
+  }
+  #event-dialog label.check select {
+    order: 1;
+    flex: 1 1 10rem;
+    margin-top: 0;
+  }
+  #event-dialog label.check .time-wrap {
+    order: 1;
+    flex: 1 1 10rem;
+    margin-top: 0;
+  }
+  /* The checkbox is drawn as a switch; the box itself is 48 high (the system reports it as the target), the track is drawn inside. */
+  #event-dialog input[type="checkbox"] {
+    order: 2;
+    margin-left: auto;
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    flex: none;
+    width: 56px;
+    height: 48px;
+    min-width: 56px;
+    min-height: 48px;
+    margin-top: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  #event-dialog input[type="checkbox"]::before {
+    content: "";
+    position: absolute;
+    box-sizing: border-box;
+    left: 2px;
+    top: 8px;
+    width: 52px;
+    height: 32px;
+    border-radius: 16px;
+    border: 2px solid var(--border);
+    background: var(--bg);
+  }
+  #event-dialog input[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    left: 8px;
+    top: 14px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  #event-dialog input[type="checkbox"]:checked::before {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  #event-dialog input[type="checkbox"]:checked::after {
+    left: 30px;
+    background: var(--on-accent);
+  }
+  #ev-time-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  #ev-time-row label {
+    flex: 1 1 10rem;
+  }
+  .time-wrap input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .time-arrow,
+  .ampm-toggle {
+    min-width: 48px;
+    min-height: 48px;
+    font-size: 1rem;
+  }
+  #ev-repeat-row {
+    flex-wrap: wrap;
+  }
+  #ev-repeat-row label:first-child {
+    flex: 1 1 10rem;
+  }
+  #ev-until-wrap {
+    flex: 1 1 8rem;
+    min-width: 0;
+  }
+  #ev-until-wrap input {
+    width: 100%;
+    min-width: 0;
+  }
+  .byday-buttons {
+    flex-wrap: wrap;
+    gap: 0;
+    justify-content: space-between;
+  }
+  .byday-toggle {
+    min-width: 48px;
+    min-height: 48px;
+    padding: 0;
+    border-radius: 50%;
+    font-size: 1rem;
+  }
+  #event-dialog menu {
+    margin: 16px 0 0;
+  }
+  #ev-delete {
+    width: 100%;
+  }
+  #event-dialog menu .delete-warning {
+    font-size: 0.9rem;
+  }
+  .dialog-error {
+    font-size: 0.9rem;
+    margin: -4px 0 12px;
+  }
+  /* The time list opens as a bottom list inside the sheet (4.10b). */
+  #time-menu {
+    position: fixed !important;
+    inset: auto 0 0 0 !important;
+    width: auto;
+    max-height: 50dvh;
+    z-index: 60;
+    border-radius: 12px 12px 0 0;
+    padding: 0 0 calc(var(--safe-bottom) + var(--inset-ime));
+  }
+  .time-option {
+    min-height: 48px;
+    padding: 0 16px;
+    font-size: 1rem;
+  }
+  /* The discard question sits over the lower edge of the sheet (4.10h). */
+  #ev-discard:not([hidden]) {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 70;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 16px 16px calc(16px + var(--safe-bottom));
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    border-radius: 12px 12px 0 0;
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.45);
+  }
+  #ev-discard p {
+    margin: 0;
+    font-size: 1.1rem;
+    font-weight: 600;
   }
 }

@@ -845,12 +845,12 @@ body.editing-off .chip { cursor: default; }
 .start-fresh-panel ul { margin: 6px 0 6px 18px; padding: 0; }
 
 /* Devices & sync: pairing as numbered steps, copy action, recovery section */
-.pairing-grid legend { font-size: 0.85rem; padding: 0 4px; }
-.pairing-steps { margin: 0; padding-left: 1.3em; font-size: 0.8rem; color: var(--muted); }
-.pairing-steps li + li { margin-top: 2px; }
-.pairing-in-help { margin: 0; }
-.pairing-code-actions { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
-.pairing-code-actions .spacer { flex: 1; }
+.pairing-grid p { margin: 0; font-size: 0.85rem; }
+.pairing-code-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+#pairing-code-entry, #pairing-step-show { display: flex; flex-direction: column; gap: 8px; }
+#pairing-code-entry[hidden], #pairing-step-show[hidden] { display: none; }
+/* A QR code is black on white in both themes (scanners need the contrast); the picture carries its own quiet zone. */
+.pairing-qr { display: block; margin: 0 auto; max-width: 100%; height: auto; background: #fff; border-radius: 4px; }
 #devices-recovery { margin-top: 6px; }
 #devices-recovery:not(:has(#start-fresh-block)) { display: none; }
 #ev-until-hint { margin: 6px 0 0; }

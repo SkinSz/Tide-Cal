@@ -191,21 +191,24 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-155 | Failed loads, deletes and drag moves give no visible message; a series save cut off midway is saved in part | OPEN | TD-152 |
 | TD-156 | Android: no signal re-arms the reminder alarm after the core rewrites the fire list | OPEN | TD-149 |
 | TD-157 | Android host reminder mode never clears old delivered-reminder records | FIXED | TD-149 |
+| TD-170 | Phone export is not the share sheet of DC-29 4.16d (a snackbar after a file save) | OPEN | TD-149 |
+| TD-171 | Pull to sync shows a text pill, not the round indicator of DC-29 4.15g | FIXED | TD-149 |
+| TD-172 | Tide's main app was stopped by Android's low-memory killer on a 2 GB emulator | CLOSED BY DECISION | TD-149 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 82 |
+| FIXED | 83 |
 | FIXED (reduced form) | 3 |
-| OPEN | 43 |
+| OPEN | 44 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
-| CLOSED BY DECISION | 12 |
+| CLOSED BY DECISION | 13 |
 | MERGED | 2 |
-| **Total** | **156** |
+| **Total** | **159** |
 
 ---
 
@@ -1446,3 +1449,21 @@ Count per status:
 - **Title:** On desktop the reminder tick removes records of ended or deleted events (`removeObsolete`). In host mode there is no tick, so `delivered_reminders` only grows. Small rows; grows with every reminder ever shown.
 - **Priority:** 2/10 — LOW
 - **Status:** FIXED. `refreshReminderHost` now calls the same cleanup (`removeObsoleteDelivered`, shared with the tick) on every refresh.
+
+## TD-170 — Phone export is not the share sheet of DC-29 4.16d
+- **ID:** TD-170
+- **Title:** On a phone, "Share calendar file" still uses the desktop save dialog and then shows a short "Calendar file ready." line. DC-29 4.16d wants the Android share sheet, with that line only when the share sheet reports it was used. Found by the WP 6c review.
+- **Priority:** 4/10 — MEDIUM (the phone cannot hand the file to a mail app until WP 9)
+- **Status:** OPEN. Belongs to WP 9 (`writeUri`, `shareFile`, `FileProvider`).
+
+## TD-171 — Pull to sync shows a text pill, not the round indicator
+- **ID:** TD-171
+- **Title:** DC-29 4.15g describes a small round indicator that follows the finger and spins until the sync ends. The built version shows a text pill ("Pull down to sync", "Release to sync", "Syncing…"). Behaviour (threshold, sideways rule, one run at a time, snackbar with the status text) is as specified. Found by the WP 6c review.
+- **Priority:** 1/10 — LOW (look only)
+- **Status:** FIXED 2026-12-26. The text pill is now a round indicator: it follows the pull (arc fills, circle slides down), turns solid at 64 dp, spins after release until the sync ends, then disappears and the snackbar shows the status text. Screen readers get the words "Pull down to sync", "Release to sync", "Syncing…". Tests: `tests/dc29_screens_dom.test.ts`, TR-26.
+
+## TD-172 — Tide's main app was stopped by the low-memory killer on a 2 GB emulator
+- **ID:** TD-172
+- **Title:** On a 2 GB RAM emulator Android stopped Tide's main app (about 250 MB resident: the web view plus the core). The minimum RAM a phone needs is not stated anywhere yet.
+- **Priority:** 4/10 — MEDIUM (unknown until measured)
+- **Status:** CLOSED BY DECISION (owner, 2026-12-26): phones with less than 4 GB RAM are not supported. No minimum-RAM measurement is planned.

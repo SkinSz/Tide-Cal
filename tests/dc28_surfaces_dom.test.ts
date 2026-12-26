@@ -257,8 +257,8 @@ const devices = mk("dialog", "devices-dialog", body);
 for (const [tag, id] of [
   ["strong", "self-device-name"], ["span", "self-device-id"], ["button", "btn-rename-self"],
   ["div", "self-name-editor"], ["div", "peers-list"], ["div", "devices-busy"], ["div", "devices-log"],
-  ["textarea", "pairing-code-in"], ["textarea", "pairing-code-out"], ["button", "btn-pairing-show"],
-  ["button", "btn-pairing-accept"], ["button", "btn-pairing-cancel"], ["button", "devices-close"],
+  ["textarea", "pairing-code-in"], ["textarea", "pairing-code-out"], 
+  ["button", "btn-pairing-accept"], ["button", "devices-close"],
   ["div", "firewall-notice"], ["span", "firewall-notice-text"], ["button", "firewall-retry"],
 ] as const) mk(tag, id, devices);
 mk("span", "self-listen-port", mk("span", "self-listen-port-wrap", devices));

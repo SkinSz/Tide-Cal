@@ -1074,7 +1074,7 @@ B.10 COMPATIBILITY (PROPOSAL P2; text PROPOSAL P13)
      DECIDED P13 (user-visible text, no internal terms): one text
      for every refused code (older format, expired, used up, ended
      by P7/P8, or malformed):
-         "This pairing code is no longer valid. Create a new one."
+         "This pairing code is no longer valid. Open Devices & sync again on the other device."
 
 B.11 HANDSHAKE ROLES (§5.3) (PROPOSAL P11)
 

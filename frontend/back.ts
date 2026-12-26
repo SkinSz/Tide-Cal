@@ -5,18 +5,36 @@
 // desktop UI and the drawer; the later screens add their own rows here.
 import { closeDrawer, isDrawerOpen } from "./menu.ts";
 
-/** The topmost open dialog: the scope question sits over the editor, otherwise the last one open. */
+/**
+ * The topmost open dialog. The small questions (a file from another app, the import result, the scope question) sit
+ * over everything; otherwise the last one open in page order: Paired devices comes after Devices & sync, so Back
+ * from Paired devices lands on Devices & sync (DC-29 4.19).
+ */
 function topDialog(): HTMLDialogElement | null {
   const open = Array.from(document.querySelectorAll("dialog[open]")) as HTMLDialogElement[];
-  return open.find((d) => d.id === "scope-dialog") ?? open[open.length - 1] ?? null;
+  for (const id of ["share-dialog", "result-dialog", "scope-dialog"]) {
+    const hit = open.find((d) => d.id === id);
+    if (hit) return hit;
+  }
+  return open[open.length - 1] ?? null;
+}
+
+/** A dialog closes the way the system back closes it: its own cancel handling decides (scope question = Cancel, editor = discard question). */
+export function closeLikeBack(dlg: HTMLDialogElement): void {
+  const ok = dlg.dispatchEvent(new Event("cancel", { cancelable: true }));
+  if (ok && dlg.open) dlg.close();
 }
 
 export function handleBack(): boolean {
+  // The editor's time list is the topmost thing while it is open (DC-29 4.10b).
+  const timeMenu = document.getElementById("time-menu");
+  if (timeMenu) {
+    timeMenu.remove();
+    return true;
+  }
   const dlg = topDialog();
   if (dlg) {
-    // The dialog's own cancel handling decides (the scope question means "Cancel"); close it if nothing objects.
-    const ok = dlg.dispatchEvent(new Event("cancel", { cancelable: true }));
-    if (ok && dlg.open) dlg.close();
+    closeLikeBack(dlg);
     return true;
   }
   if (isDrawerOpen()) {

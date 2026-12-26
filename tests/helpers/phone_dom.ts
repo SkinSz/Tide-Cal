@@ -56,6 +56,14 @@ abstract class FNode {
     this.parentNode?.removeChild(this);
   }
   abstract get textContent(): string;
+  // A failing expect() prints its operands; the node graph is circular and huge, so print a short tag instead (else vitest can spin for hours).
+  toJSON(): string {
+    const e = this as unknown as { localName?: string; id?: string };
+    return e.localName ? `<${e.localName}${e.id ? `#${e.id}` : ""}>` : "#text";
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](): string {
+    return this.toJSON();
+  }
 }
 
 class FText extends FNode {
@@ -277,6 +285,10 @@ export class FEl extends FNode {
       this.childNodes.push(node);
     }
   }
+  prepend(...ns: Array<FNode | string>): void {
+    const first = this.childNodes[0] ?? null;
+    for (const n of ns) this.insertBefore(typeof n === "string" ? new FText(n) : n, first);
+  }
   insertBefore<T extends FNode>(n: T, ref: FNode | null): T {
     this.adopt(n);
     this.childNodes.splice(ref ? this.childNodes.indexOf(ref) : this.childNodes.length, 0, n);
@@ -318,6 +330,8 @@ export class FEl extends FNode {
   }
   // behaviour
   focus(): void {
+    // like a browser: an element inside an [inert] subtree cannot take focus
+    for (let n: FEl | null = this; n; n = n.parentNode as FEl | null) if (n.hasAttribute?.("inert")) return;
     if (this.ownerDocument && !this.hidden) this.ownerDocument.activeElement = this;
   }
   blur(): void {
@@ -328,6 +342,16 @@ export class FEl extends FNode {
     this.dispatchEvent(new FEvent("click"));
   }
   scrollIntoView(): void {}
+  /** Insert siblings right after this node (used by the delete confirmation and the editor chrome). */
+  after(...ns: Array<FNode | string>): void {
+    const parent = this.parentNode;
+    if (!parent) return;
+    let ref = this.nextSibling;
+    for (const n of ns) {
+      const node = typeof n === "string" ? new FText(n) : n;
+      parent.insertBefore(node, ref);
+    }
+  }
   getBoundingClientRect() {
     return { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 };
   }
@@ -337,7 +361,8 @@ export class FEl extends FNode {
   close(): void {
     if (!this.open) return;
     this.removeAttribute("open");
-    this.dispatchEvent(new FEvent("close", { bubbles: false }));
+    // like a browser: the close event is queued, not synchronous (so code must not rely on its handlers before the next task)
+    queueMicrotask(() => this.dispatchEvent(new FEvent("close", { bubbles: false })));
   }
 }
 
@@ -352,6 +377,9 @@ export class FDocument extends FEl {
   }
   createElement(tag: string): FEl {
     return new FEl(tag.toLowerCase(), this);
+  }
+  createTextNode(data: string): FNode {
+    return new FText(data);
   }
   getElementById(id: string): FEl | null {
     return this.querySelector(`#${id}`);
@@ -414,6 +442,8 @@ export function installDom(width = 360): PhoneEnv {
     innerWidth: width,
     innerHeight: 800,
     addEventListener() {},
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
   };
   const g = globalThis as Record<string, unknown>;
   const saved = ["document", "window", "matchMedia", "localStorage", "Event", "CustomEvent"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);

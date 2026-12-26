@@ -7,6 +7,8 @@
 // scope arrives with the multi-calendar UI).
 import { save, message } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
+import { isPhone } from "./phone.ts";
+import { reportOutcome, showSnackbar } from "./phone_io.ts";
 
 let inFlight = false;
 
@@ -21,15 +23,20 @@ export async function exportCalendar(): Promise<void> {
     });
     if (!target) return; // user cancelled the save dialog
     await invoke("export_ics", { target_path: target });
-    await message(`Calendar exported to ${target}.`, {
-      title: "Export complete",
-      kind: "info",
-    });
+    // A phone has no path to show (DC-29 4.16d): a short line, no box.
+    if (isPhone()) showSnackbar("Calendar file ready.", 3000);
+    else
+      await message(`Calendar exported to ${target}.`, {
+        title: "Export complete",
+        kind: "info",
+      });
   } catch (e) {
-    await message(`Export failed: ${String(e)}`, {
-      title: "Export failed",
-      kind: "error",
-    });
+    await reportOutcome("Export failed", `Export failed: ${String(e)}`, true, () =>
+      message(`Export failed: ${String(e)}`, {
+        title: "Export failed",
+        kind: "error",
+      }),
+    );
   } finally {
     inFlight = false;
   }

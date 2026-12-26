@@ -3,10 +3,13 @@
 // (Devices & sync, Options).
 import { initExport, exportCalendar } from "./export.ts";
 import { importCalendar } from "./import_dialog.ts";
+import { isPhone } from "./phone.ts";
+import { openOptionsScreen } from "./options_phone.ts";
 
 let open = false;
 
 async function openOptions(): Promise<void> {
+  if (isPhone()) return openOptionsScreen(); // DC-29 4.17a: a screen inside the app, not a window
   if (!("__TAURI_INTERNALS__" in globalThis)) return; // plain browser
   try {
     const { invoke } = await import("@tauri-apps/api/core");

@@ -9,6 +9,11 @@ import { initSameDeviceQuestions } from "./same_device_question.ts";
 import { initSyncErrors } from "./sync_errors.ts";
 import { closeDrawer, initMenu } from "./menu.ts";
 import { initBack } from "./back.ts";
+import { initSheets } from "./phone_sheets.ts";
+import { initScreens } from "./phone_screens.ts";
+import { initPhoneIo, serviceExhaustedText, showSnackbar } from "./phone_io.ts";
+import { importFromUri } from "./import_dialog.ts";
+import { initSyncNow, syncNow } from "./sync_now.ts";
 import { initInsets, initPhone, isPhone, syncViewRadios } from "./phone.ts";
 import { fetchPairedDevices, initPairedDevices } from "./paired_devices.ts";
 import { initSyncStatus } from "./sync_status.ts";
@@ -94,12 +99,7 @@ if ("__TAURI_INTERNALS__" in globalThis) {
           // A render during the restart showed an empty calendar (a failed list); reload it from the new service.
           document.dispatchEvent(new Event("tide:data-changed"));
         });
-        void listen("tide://service-exhausted", () =>
-          show(
-            "Tide's background service keeps stopping. Please restart Tide. Sync and reminders are not working until then.",
-            false,
-          ),
-        );
+        void listen("tide://service-exhausted", () => show(serviceExhaustedText(isPhone()), false));
       })
       .catch((err) => console.warn("[tide] service notice listen unavailable:", err));
   }
@@ -181,8 +181,14 @@ initSameDeviceQuestions((op, args) => syncOp(op, args));
 // DC-29: the phone form. Nothing below does anything on a window wider than the phone breakpoint.
 setPhoneHooks({ pairedCount: async () => (await fetchPairedDevices()).length });
 initBack();
+initSheets();
+initScreens();
+initSyncNow();
+initPhoneIo({ importUri: importFromUri });
 initInsets();
 initPhone({
+  syncNow,
+  notify: showSnackbar,
   getMode: getViewMode,
   setMode,
   navigate,
