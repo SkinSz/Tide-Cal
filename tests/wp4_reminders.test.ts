@@ -9,7 +9,8 @@ import { EventCore } from "../src/persistence/bridges/event_core.ts";
 import { makeDispatcher } from "../src/persistence/bridges/sidecar_server.ts";
 import { loadOrCreateIdentity } from "../src/network/sync_runtime.ts";
 import { DELIVERED_DIR, FIRES_FILE, realIo, refreshReminderHost, type HostIo } from "../src/application/reminder_host.ts";
-import { RealSidecar, buildSidecar, removeBuild } from "./real_sidecar.ts";
+import { RealSidecar, buildSidecar, pairDevices, removeBuild } from "./real_sidecar.ts";
+import { buildDebugBundle, dial, evRec, fakeId, mkDev, plantQuarantine, q, readyAll, removeDebugBundle, startAgain, stopKeep } from "./helpers/batchb_real.ts";
 
 const MIN = 60_000;
 let dir: string;
@@ -57,8 +58,12 @@ describe("reminders_upcoming", () => {
     const all = upcoming(now);
     expect(all.map((f) => f.summary.split(" ")[0])).toEqual(["Soon", "Mid", "Late"]);
     expect(all.map((f) => f.at_ms)).toEqual([now + 25 * MIN, now + 75 * MIN, now + 170 * MIN]);
-    expect(Object.keys(all[0]!).sort()).toEqual(["at_ms", "body", "ends_at_ms", "event_id", "missed", "schedule_key", "summary"]);
+    expect(Object.keys(all[0]!).sort()).toEqual(["at_ms", "body", "ends_at_ms", "event_id", "missed", "missed_body", "missed_summary", "schedule_key", "summary"]);
     expect(all[0]!.missed).toBe(false);
+    // C11: a fire that is not late yet still carries the wording for a late post (the receiver decides at post time).
+    expect(all[0]!.summary).not.toMatch(/^Missed reminder/);
+    expect(all[0]!.missed_summary).toMatch(/^Missed reminder: /);
+    expect(all[0]!.missed_body).toMatch(/^Was due /);
     expect(upcoming(now, 2).length).toBe(2);
     expect(JSON.parse(readFileSync(join(dir, FIRES_FILE), "utf8"))).toEqual({ fires: upcoming(now, 2) });
     expect(() => op("reminders_upcoming", { now_ms: "x" })).toThrow(/now_ms/);
@@ -116,6 +121,13 @@ describe("reminders_upcoming", () => {
   });
 });
 
+describe("TD-156 notice", () => {
+  test("remindersUpdatedNoticeLine is the id-less notice the Android service re-arms on", async () => {
+    const { remindersUpdatedNoticeLine } = await import("../src/persistence/bridges/sidecar_server.ts");
+    expect(JSON.parse(remindersUpdatedNoticeLine())).toEqual({ notice: "reminders_updated" });
+  });
+});
+
 describe("delivered-key import", () => {
   const key = "rem:evt-1:1700000000000";
 
@@ -129,6 +141,15 @@ describe("delivered-key import", () => {
     });
     expect(existsSync(f)).toBe(false);
     expect(existsSync(fires)).toBe(true);
+  });
+
+  test("a marker of a discarded fire (no posted field, discarded:true) is imported like a delivered one and deleted", () => {
+    const m = JSON.parse(marker(key)) as Record<string, unknown>;
+    delete m.posted; m.discarded = true;
+    const f = putMarker(key, JSON.stringify(m));
+    refreshReminderHost(core.db, dir, Date.now());
+    expect(rows()).toEqual([key]);
+    expect(existsSync(f)).toBe(false);
   });
 
   test("a key delivered twice is one row", () => {
@@ -234,6 +255,12 @@ describe("host mode (real service)", () => {
       expect(fires.length).toBe(1);
       expect(fires[0]!.summary).toMatch(/Due/);
       expect(existsSync(join(d.dir, FIRES_FILE))).toBe(false); // desktop never writes it
+      // TD-156: every rewrite of the file (start, local write) is announced so the Android service re-arms its alarm.
+      expect(h.notices.filter((n) => n === "reminders_updated").length).toBeGreaterThanOrEqual(3); // start, create, set
+      expect(d.notices).not.toContain("reminders_updated");
+      const before = h.notices.length;
+      await h.rpc("reminders_upcoming", { now_ms: Date.now() });
+      expect(h.notices.slice(before)).toContain("reminders_updated");
     } finally {
       for (const s of [h, d]) { try { await s.stop(); } catch { /* best effort */ } }
       removeBuild("wp4host");
@@ -253,4 +280,41 @@ describe("host mode (real service)", () => {
       if (oldFile !== undefined) process.env.TIDE_NOTIFY_FILE = oldFile;
     }
   });
+});
+
+describe("retry_quarantine in host mode (real service)", () => {
+  test("a retried held-back change that moves an event rewrites the fire list and announces it (TD-156)", async () => {
+    const tag = "wp4retry";
+    const bundle = buildDebugBundle(tag);
+    const all: RealSidecar[] = [];
+    try {
+      const a = mkDev("rq-a", bundle, all);
+      const b = mkDev("rq-b", bundle, all, {}, { TIDE_REMINDER_DELIVERY: "host" });
+      await readyAll([a, b]);
+      await pairDevices(a, b);
+      const T0 = Date.UTC(2028, 4, 1, 9), T1 = Date.UTC(2028, 4, 2, 15);
+      const e = await a.rpc("create_event", { input: { title: "Short", description: "", startMs: T0, endMs: T0 + 3_600_000, allDay: false } });
+      await a.rpc("set_reminder", { event_id: e.id, minutes_before: 5, enabled: true });
+      expect((await dial(b, a)).ok).toBe(true);
+      const fires = (): Array<{ at_ms: number; summary: string }> => JSON.parse(readFileSync(join(b.dir, FIRES_FILE), "utf8")).fires;
+      expect(fires().map((f) => f.at_ms)).toEqual([T0 - 5 * MIN]);
+      // A set-aside original (a record of another device that moves the event) is planted in the stopped database of B
+      const P = fakeId("rq-origin");
+      await stopKeep(b);
+      plantQuarantine(b, { ...evRec(P, 1, 1_900_000_000_000, { extraClock: { [a.deviceId]: 100 } }), entity_id: e.id, field_path: "schedule",
+        payload: { value: { startMs: T1, endMs: T1 + 3_600_000, allDay: false } } }, "held_back:planted for the test", P); // not an invalid_change_record reason: the start-up re-check leaves it for Retry
+      await startAgain(b);
+      const rows = q<{ quarantine_id: number }>(b, "SELECT quarantine_id FROM quarantine WHERE resolved_reason IS NULL");
+      expect(rows.length, "the planted original is set aside at B").toBe(1);
+      expect(fires().map((f) => f.at_ms), "nothing moved yet").toEqual([T0 - 5 * MIN]);
+      const before = b.notices.length;
+      const r = await b.rpc("retry_quarantine", { quarantine_id: rows[0]!.quarantine_id });
+      expect(r.outcome, JSON.stringify(r)).toBe("applied");
+      expect(fires().map((f) => f.at_ms), "the list follows the moved event").toEqual([T1 - 5 * MIN]);
+      expect(b.notices.slice(before), "and the service announces it").toContain("reminders_updated");
+    } finally {
+      for (const d of all) { try { await d.stop(); } catch { /* best effort */ } }
+      removeDebugBundle(tag);
+    }
+  }, 300_000);
 });

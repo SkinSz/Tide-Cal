@@ -2061,6 +2061,66 @@ async fn set_system_bars(app: tauri::AppHandle, theme: String) -> Result<(), Str
     }
 }
 
+/// TD-149 WP 7: can reminders be shown? `{enabled, needs_request, can_ask}`. Everywhere but Android: always enabled.
+#[tauri::command]
+async fn notification_permission_state(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    return android_host::notification_permission_state(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({"enabled": true, "needs_request": false, "can_ask": false}))
+    }
+}
+
+/// TD-149 WP 7: asks for the notification permission (Android 13+); answers with the new state.
+#[tauri::command]
+async fn request_notification_permission(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    return android_host::request_notification_permission(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({"enabled": true, "needs_request": false, "can_ask": false}))
+    }
+}
+
+/// TD-149 WP 7: opens this app's notification settings (Android). No-op elsewhere.
+#[tauri::command]
+async fn open_notification_settings(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return android_host::open_notification_settings(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+/// TD-149 WP 7: `{allowed, fallback_in_use}`; `fallback_in_use` means a reminder may be up to an hour late (Android 12). Elsewhere always exact.
+#[tauri::command]
+async fn exact_alarm_state(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    return android_host::exact_alarm_state(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({"allowed": true, "fallback_in_use": false}))
+    }
+}
+
+/// TD-149 WP 7: opens "Alarms & reminders" for this app (Android 12/12L). No-op elsewhere.
+#[tauri::command]
+async fn open_alarm_settings(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return android_host::open_alarm_settings(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
 /// DC-29 4.2b: the last known system bar and keyboard sizes in dp (the page then follows the events). Empty off Android.
 #[tauri::command]
 async fn get_insets(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
@@ -2689,6 +2749,11 @@ pub fn run() {
             list_events,
             set_system_bars,
             get_insets,
+            notification_permission_state,
+            request_notification_permission,
+            open_notification_settings,
+            exact_alarm_state,
+            open_alarm_settings,
             create_event,
             sync_op,
             update_event,

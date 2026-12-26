@@ -235,6 +235,29 @@ pub fn open_battery_settings(app: &AppHandle) -> Result<(), String> {
     call_unit(app, "openBatterySettings", json!({}))
 }
 
+/// `{enabled, needs_request, can_ask}`: whether reminders can be shown, whether the permission is missing (Android 13+), and whether the system dialog can still be shown.
+pub fn notification_permission_state(app: &AppHandle) -> Result<serde_json::Value, String> {
+    call(app, "notificationPermissionState", json!({}))
+}
+
+/// Shows the system permission dialog when it can be shown; answers with the same state as `notification_permission_state`.
+pub fn request_notification_permission(app: &AppHandle) -> Result<serde_json::Value, String> {
+    call(app, "requestNotificationPermission", json!({}))
+}
+
+pub fn open_notification_settings(app: &AppHandle) -> Result<(), String> {
+    call_unit(app, "openNotificationSettings", json!({}))
+}
+
+/// `{allowed, fallback_in_use}`: exact alarms allowed, and whether the last alarm had to be inexact (up to an hour late).
+pub fn exact_alarm_state(app: &AppHandle) -> Result<serde_json::Value, String> {
+    call(app, "exactAlarmState", json!({}))
+}
+
+pub fn open_alarm_settings(app: &AppHandle) -> Result<(), String> {
+    call_unit(app, "openAlarmSettings", json!({}))
+}
+
 /// Light or dark icons in the status and navigation bar, following the page theme ("light" | "dark").
 pub fn set_system_bars(app: &AppHandle, theme: &str) -> Result<(), String> {
     call_unit(app, "setSystemBars", json!({ "theme": theme }))

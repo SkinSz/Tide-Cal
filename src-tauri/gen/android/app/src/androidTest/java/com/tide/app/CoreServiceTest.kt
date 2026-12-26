@@ -437,7 +437,9 @@ class CoreServiceTest {
     @Test fun bothNotificationChannelsExistWithTheirImportance() {
         Notifications.ensureChannels(ctx)
         assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, nm().getNotificationChannel("reminders").importance)
-        assertEquals(android.app.NotificationManager.IMPORTANCE_DEFAULT, nm().getNotificationChannel("attention").importance)
+        // WP 7 step 6. A channel created by an older build keeps its old importance (the system forbids changing it).
+        val imp = nm().getNotificationChannel("attention").importance
+        assertTrue("attention importance $imp", imp == android.app.NotificationManager.IMPORTANCE_LOW || imp == android.app.NotificationManager.IMPORTANCE_DEFAULT)
     }
 
     @Test fun anExactAlarmFiresWithNoCoreAndPostsOnTheRemindersChannel() {
@@ -505,8 +507,11 @@ class CoreServiceTest {
         val fires = ReminderAlarm.readFires(ctx)
         assertEquals(text, 1, fires.size)
         assertEquals(start - 8 * 60_000, fires[0].atMs); assertEquals(id, fires[0].eventId); assertTrue(fires[0].body, fires[0].body.isNotEmpty())
-        ReminderAlarm.rearm(ctx, "wp4-test")
-        assertTrue(shell("logcat -d -s TideReminders:I"), shell("logcat -d -s TideReminders:I").contains("alarm armed at ${fires[0].atMs} token=wp4-test"))
+        // TD-156: nobody calls rearm here; the service re-arms when the core announces the new fire list.
+        val armed = "alarm armed at ${fires[0].atMs} token=core-updated"
+        val t1 = System.currentTimeMillis()
+        while (!shell("logcat -d -s TideReminders:I").contains(armed) && System.currentTimeMillis() - t1 < 10_000) Thread.sleep(100)
+        assertTrue(shell("logcat -d -s TideReminders:I"), shell("logcat -d -s TideReminders:I").contains(armed))
         // the receiver's marker (with posted:false, as it writes it when notifications are off) is imported and the key leaves the list
         val key = fires[0].key
         val dir = File(ctx.noBackupFilesDir, ReminderAlarm.DELIVERED_DIR).apply { mkdirs() }
@@ -746,6 +751,75 @@ class CoreServiceTest {
             // Marked keys are not armed again: no loop.
             assertTrue(ReminderAlarm.readFires(ctx).isEmpty())
         } finally { ReminderAlarm.poster = old; clearAlarmState() }
+    }
+
+    @Test fun aReminderPostedMoreThan30SecondsLateIsWordedAsMissed() {
+        val on = ReminderAlarm.Fire(1_000_000, "k", "e", 0, "Dentist in 5 min", "Starts 10:00", false, "Missed reminder: Dentist", "Was due 10:00")
+        assertEquals("Dentist in 5 min" to "Starts 10:00", ReminderAlarm.wording(on, 1_000_000 + 30_000))
+        assertEquals("Missed reminder: Dentist" to "Was due 10:00", ReminderAlarm.wording(on, 1_000_000 + 30_001))
+        assertEquals("a list that says missed stays missed", "Missed reminder: Dentist" to "Was due 10:00", ReminderAlarm.wording(ReminderAlarm.Fire(1_000_000, "k", "e", 0, "a", "b", true, "Missed reminder: Dentist", "Was due 10:00"), 1_000_000))
+        assertEquals("an old list without the missed wording posts what it has", "a" to "b", ReminderAlarm.wording(ReminderAlarm.Fire(1, "k", "e", 0, "a", "b"), 99_999_999))
+    }
+
+    @Test fun aListedAsOnTimeReminderThatIsLateWhenPostedSaysMissed() {
+        grantNotifications(); clearAlarmState()
+        val at = System.currentTimeMillis() - 120_000 // the phone was off: the list was built before, saying "on time"
+        val a = org.json.JSONArray().put(JSONObject().put("at_ms", at).put("schedule_key", "k-late").put("event_id", "e").put("ends_at_ms", at + 3_600_000)
+            .put("summary", "Dentist in 5 min").put("body", "Starts 10:00").put("missed", false)
+            .put("missed_summary", "Missed reminder: Dentist").put("missed_body", "Was due 10:00"))
+        ReminderAlarm.firesFile(ctx).writeText(JSONObject().put("fires", a).toString())
+        ctx.sendBroadcast(Intent(ctx, RearmReceiver::class.java).setAction("test.rearm"))
+        val n = awaitActive(idOf("k-late"), 20) ?: throw AssertionError("not posted")
+        assertEquals("Missed reminder: Dentist", n.notification.extras.getString(android.app.Notification.EXTRA_TITLE))
+        clearAlarmState()
+    }
+
+    @Test fun theNotificationAndAlarmStatesAreAnsweredForThePage() {
+        val p = TidePlugin(fakeActivity())
+        val n = JSONObject(run(p, "notificationPermissionState").substringAfter(":"))
+        assertTrue(n.has("enabled") && n.has("needs_request") && n.has("can_ask"))
+        val x = JSONObject(run(p, "exactAlarmState").substringAfter(":"))
+        assertTrue(x.has("allowed") && x.has("fallback_in_use"))
+        started.clear()
+        run(p, "openNotificationSettings"); assertEquals(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS, started.poll(5, TimeUnit.SECONDS)?.action)
+        started.clear()
+        run(p, "openAlarmSettings") // the screen exists on Android 12/12L only
+        if (android.os.Build.VERSION.SDK_INT < 33) assertEquals(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, started.poll(5, TimeUnit.SECONDS)?.action)
+        else assertNull(started.poll(1, TimeUnit.SECONDS))
+    }
+
+    @Test fun aReminderWhoseEventHasEndedIsDiscardedNotPosted() {
+        grantNotifications(); clearAlarmState()
+        val at = System.currentTimeMillis() - 8 * 3_600_000 // the phone was off overnight: the event ended hours ago
+        val zero = System.currentTimeMillis() - 60_000 // zero-length event, reminder at its start: over as soon as it is due (desktop: end <= now)
+        fun fire(key: String, at: Long, ends: Long) = JSONObject().put("at_ms", at).put("schedule_key", key).put("event_id", "e").put("ends_at_ms", ends)
+            .put("summary", "Dentist in 5 min").put("body", "Starts 10:00").put("missed", false)
+            .put("missed_summary", "Missed reminder: Dentist").put("missed_body", "Was due 10:00")
+        val a = org.json.JSONArray().put(fire("k-ended", at, at + 3_600_000)).put(fire("k-zero", zero, zero))
+        ReminderAlarm.firesFile(ctx).writeText(JSONObject().put("fires", a).toString())
+        assertEquals(0, ReminderAlarm.fireDue(ctx))
+        for (k in listOf("k-ended", "k-zero")) {
+            assertNull(k, active(idOf(k)))
+            val m = JSONObject(File(File(ctx.noBackupFilesDir, ReminderAlarm.DELIVERED_DIR), ReminderAlarm.hash(k) + ".json").readText())
+            assertTrue(m.toString(), m.optBoolean("discarded") && !m.has("posted"))
+        }
+        assertTrue(ReminderAlarm.readFires(ctx).isEmpty())
+        clearAlarmState()
+    }
+
+    @Test fun anOverdueUndeliveredReminderGoesOffAtOnceWhenTheCoreAnnouncesTheList() {
+        grantNotifications(); clearAlarmState()
+        val at = System.currentTimeMillis() - 120_000 // due two minutes ago, no marker: the app was force-stopped or the inexact alarm had not come yet
+        val a = org.json.JSONArray().put(JSONObject().put("at_ms", at).put("schedule_key", "k-overdue").put("event_id", "e").put("ends_at_ms", at + 3_600_000)
+            .put("summary", "Dentist in 5 min").put("body", "Starts 10:00").put("missed", false)
+            .put("missed_summary", "Missed reminder: Dentist").put("missed_body", "Was due 10:00"))
+        ReminderAlarm.firesFile(ctx).writeText(JSONObject().put("fires", a).toString())
+        ReminderAlarm.rearmFromCore(ctx)
+        val n = awaitActive(idOf("k-overdue"), 20) ?: throw AssertionError("not posted")
+        assertEquals("Missed reminder: Dentist", n.notification.extras.getString(android.app.Notification.EXTRA_TITLE))
+        Thread.sleep(2_000) // still one entry; a repost would reuse the id, so the receiver log line count in check_reminders.sh is the real no-repeat check
+        assertEquals(1, nm().activeNotifications.count { it.id == idOf("k-overdue") })
+        clearAlarmState()
     }
 
     @Test fun aPostedReminderIsMarkedPosted() {

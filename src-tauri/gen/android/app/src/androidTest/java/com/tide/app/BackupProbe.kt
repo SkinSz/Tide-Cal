@@ -88,6 +88,18 @@ class BackupProbe {
                     out.put("events", call("list_events"))
                     out.put("dials", call("debug_dial_count"))
                 }
+                // WP 7 (check_reminders.sh): events with a reminder due `offsets` seconds from now (comma list); the fire list file is read by the script.
+                "remind" -> {
+                    // optional `durations` (seconds, same order): how long the event lasts; default one hour
+                    val durs = (args.getString("durations") ?: "").split(",").filter { it.isNotEmpty() }
+                    for ((i, off) in args.getString("offsets")!!.split(",").withIndex()) {
+                        val start = System.currentTimeMillis() + off.toLong() * 1000 + 5 * 60_000
+                        val end = start + (durs.getOrNull(i)?.toLong() ?: 3_600L) * 1000
+                        val e = call("create_event", JSONObject().put("input", JSONObject().put("title", "rem-$i").put("description", "")
+                            .put("startMs", start).put("endMs", end).put("allDay", false)).toString())
+                        call("set_reminder", JSONObject().put("event_id", e.getJSONObject("result").getString("id")).put("minutes_before", 5).put("enabled", true).toString())
+                    }
+                }
                 "unpair" -> out.put("unpair", call("unpair_device", JSONObject().put("device_id", args.getString("peer_id")).put("confirm", true).toString()))
                 "start" -> {}
                 else -> throw AssertionError("unknown probe $mode")

@@ -250,6 +250,12 @@ class CoreService : Service() {
         state.compareAndSet(1, 2)
         val head = String(line, 0, minOf(line.size, 64), Charsets.UTF_8)
         if (head.startsWith("{\"notice\":")) {
+            if (head.startsWith("{\"notice\":\"reminders_updated\"")) {
+                // TD-156: the core rewrote reminder_fires.json; the alarm follows it here, so no UI or channel is needed.
+                // No lower bound: an overdue fire nobody delivered goes off at once, worded missed (DC-22 D1). If a marker write fails it can repeat (TD-164); fireDue's own re-arm only looks past now, so no tight loop.
+                try { ReminderAlarm.rearmFromCore(this) } catch (e: Exception) { Log.e(TAG, "re-arm after fire list update failed: ${e.message}") }
+                return
+            }
             val exit = head.startsWith("{\"notice\":\"core_exit\"")
             val late = chan.get() == null
             toShell(line, notice = true)

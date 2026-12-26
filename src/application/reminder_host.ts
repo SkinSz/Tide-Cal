@@ -23,6 +23,9 @@ export interface Fire {
   summary: string;
   body: string;
   missed: boolean;
+  /** The same fire worded as missed (DC-22 B.3): the receiver uses it when it posts later than 30 s after at_ms. */
+  missed_summary: string;
+  missed_body: string;
 }
 
 /** File access of the import, replaceable in tests (order and races). */
@@ -67,9 +70,11 @@ export function upcomingFires(db: Database.Database, nowMs: number, limit: numbe
     nowMs - REMINDER_CHECK_INTERVAL_MS,
   ).map((f) => {
     const { summary, body } = renderNotification(f);
+    const m = renderNotification({ ...f, missed: true });
     return {
       at_ms: f.fire_at_ms, schedule_key: f.key, event_id: f.entity_id.split("#")[0]!,
       ends_at_ms: f.event_end_ms ?? f.fire_at_ms, summary, body, missed: f.missed,
+      missed_summary: m.summary, missed_body: m.body,
     };
   });
 }
@@ -81,6 +86,8 @@ interface DeliveredFile {
   endsAtMs: number;
   deliveredAtMs: number;
   posted: boolean;
+  /** The receiver dropped it on purpose: the event had already ended (DC-22 D1); not a refused notification. */
+  discarded: boolean;
 }
 
 /** Reads the listed files; a file that is not a valid marker for its own name is left alone (and reported). */
@@ -95,7 +102,7 @@ function readDelivered(dir: string, names: string[], io: HostIo): DeliveredFile[
           !Number.isFinite(ends) || !Number.isFinite(at) || sha256(key) + ".json" !== name) {
         throw new Error("not a delivered marker");
       }
-      out.push({ file: name, key, eventId, endsAtMs: ends, deliveredAtMs: at, posted: j.posted !== false });
+      out.push({ file: name, key, eventId, endsAtMs: ends, deliveredAtMs: at, posted: j.posted !== false, discarded: j.discarded === true });
     } catch (e) {
       console.error(`[tide] delivered marker ${name} ignored: ${e instanceof Error ? e.message : "unreadable"}`);
     }
@@ -126,7 +133,8 @@ export function refreshReminderHost(
     // synchronous=FULL (database.ts): the commit returned after the WAL was fsynced; the checkpoint makes the file itself durable.
     db.pragma("wal_checkpoint(PASSIVE)");
     const unposted = files.filter((f) => !f.posted).length;
-    console.error(`[tide] reminders: imported ${files.length} delivered key(s)${unposted > 0 ? `, ${unposted} not posted by the host` : ""}`);
+    const discarded = files.filter((f) => f.discarded).length;
+    console.error(`[tide] reminders: imported ${files.length} delivered key(s)${unposted > 0 ? `, ${unposted} not posted by the host` : ""}${discarded > 0 ? `, ${discarded} discarded (event ended)` : ""}`);
   }
   removeObsoleteDelivered(db, nowMs); // B.2: the tick does this in desktop mode; host mode has no tick
   const fires = upcomingFires(db, nowMs, limit);

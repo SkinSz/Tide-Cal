@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.2.0",
-    commit: "1681955ae255ce810ba14cb56730aaaf08e4fb78",
+    commit: "2e4d904f80e2aa83ddadf964fa64a5d5cc657884",
     dirty: !0,
-    label: "1681955ae255-dirty"
+    label: "2e4d904f80e2-dirty"
   };
 }
 
@@ -11389,7 +11389,7 @@ function upcomingFires(db, nowMs, limit = FIRES_DEFAULT_LIMIT) {
     },
     nowMs - REMINDER_CHECK_INTERVAL_MS
   ).map((f) => {
-    let { summary, body } = renderNotification(f);
+    let { summary, body } = renderNotification(f), m = renderNotification({ ...f, missed: !0 });
     return {
       at_ms: f.fire_at_ms,
       schedule_key: f.key,
@@ -11397,7 +11397,9 @@ function upcomingFires(db, nowMs, limit = FIRES_DEFAULT_LIMIT) {
       ends_at_ms: f.event_end_ms ?? f.fire_at_ms,
       summary,
       body,
-      missed: f.missed
+      missed: f.missed,
+      missed_summary: m.summary,
+      missed_body: m.body
     };
   });
 }
@@ -11409,7 +11411,7 @@ function readDelivered(dir, names, io) {
         let j = JSON.parse(io.read(join4(dir, name))), key2 = j.schedule_key, eventId = j.event_id, ends = j.ends_at_ms, at = j.delivered_at_ms;
         if (typeof key2 != "string" || typeof eventId != "string" || typeof ends != "number" || typeof at != "number" || !Number.isFinite(ends) || !Number.isFinite(at) || sha2562(key2) + ".json" !== name)
           throw new Error("not a delivered marker");
-        out.push({ file: name, key: key2, eventId, endsAtMs: ends, deliveredAtMs: at, posted: j.posted !== !1 });
+        out.push({ file: name, key: key2, eventId, endsAtMs: ends, deliveredAtMs: at, posted: j.posted !== !1, discarded: j.discarded === !0 });
       } catch (e) {
         console.error(`[tide] delivered marker ${name} ignored: ${e instanceof Error ? e.message : "unreadable"}`);
       }
@@ -11424,8 +11426,8 @@ function refreshReminderHost(db, dataDir, nowMs, limit = FIRES_DEFAULT_LIMIT, io
     db.transaction(() => {
       for (let f of files) insert.run(f.key, f.eventId, f.endsAtMs, f.deliveredAtMs);
     })(), db.pragma("wal_checkpoint(PASSIVE)");
-    let unposted = files.filter((f) => !f.posted).length;
-    console.error(`[tide] reminders: imported ${files.length} delivered key(s)${unposted > 0 ? `, ${unposted} not posted by the host` : ""}`);
+    let unposted = files.filter((f) => !f.posted).length, discarded = files.filter((f) => f.discarded).length;
+    console.error(`[tide] reminders: imported ${files.length} delivered key(s)${unposted > 0 ? `, ${unposted} not posted by the host` : ""}${discarded > 0 ? `, ${discarded} discarded (event ended)` : ""}`);
   }
   removeObsoleteDelivered(db, nowMs);
   let fires = upcomingFires(db, nowMs, limit);
@@ -11890,6 +11892,9 @@ function restoreWarningNoticeLine() {
 }
 function attentionNoticeLine(open) {
   return JSON.stringify({ notice: "attention", open });
+}
+function remindersUpdatedNoticeLine() {
+  return JSON.stringify({ notice: "reminders_updated" });
 }
 function dataChangedNoticeLine(applied) {
   return JSON.stringify({ notice: "data_changed", source: "sync", applied });
@@ -13218,13 +13223,18 @@ function main() {
   };
   let attentionTimer = setInterval(() => attention.check(), 6e4);
   attentionTimer.unref();
-  let dispatch = makeDispatcher(core), hostReminders = process.env.TIDE_REMINDER_DELIVERY === "host", refreshFires = () => {
+  let dispatchOps = makeDispatcher(core), hostReminders = process.env.TIDE_REMINDER_DELIVERY === "host", refreshFires = () => {
     if (hostReminders)
       try {
-        refreshReminderHost(core.db, dataDir, Date.now());
+        refreshReminderHost(core.db, dataDir, Date.now()), process.stdout.write(remindersUpdatedNoticeLine() + `
+`);
       } catch (e) {
         console.error("[tide] reminder fire list not written:", e instanceof Error ? e.message : String(e));
       }
+  }, dispatch = (op, args) => {
+    let r = dispatchOps(op, args);
+    return op === "reminders_upcoming" && hostReminders && process.stdout.write(remindersUpdatedNoticeLine() + `
+`), r;
   }, endpointCache = new EndpointCache(), schedulerHandle = null, onNetworkState = null, syncDispatch = makeSyncDispatcher(sync, core, {
     endpointCache,
     exclusive: (id, fn) => schedulerHandle ? schedulerHandle.runExclusive(id, fn) : fn()
@@ -13234,7 +13244,7 @@ function main() {
       schedulerHandle?.onLocalChange(), refreshFires();
     };
     return result instanceof Promise ? result.then((r) => (arm(), r)) : (arm(), result);
-  }, combined = (op, args) => op === "update_settings" ? (() => {
+  }, afterRetry = (op, result) => op !== "retry_quarantine" ? result : result instanceof Promise ? result.then((r) => (refreshFires(), r)) : (refreshFires(), result), combined = (op, args) => op === "update_settings" ? (() => {
     if (schedulerHandle === null)
       throw new Error("scheduler runtime not started");
     let partial = {}, num = (k) => {
@@ -13245,7 +13255,7 @@ function main() {
     let na = args.notify_attention;
     return typeof na == "boolean" && (notifyAttention = na), { applied: !0, next_start_only: "max_incremental_backlog" };
   })() : op.startsWith("sync_") || op === "device_info" || op === "build_info" || op === "pairing_offer" || op === "pairing_accept" || op === "cancel_pairing_offer" || op === "pairing_offer_status" || op === "list_quarantine" || op === "quarantine_stats" || op === "retry_quarantine" || op === "delete_quarantine" || op === "dismiss_quarantine_warning" || op === "peer_state" || op === "list_paired_devices" || op === "reset_peer_state" || op === "unblock_peer" || op === "unpair_device" || op === "list_removed_devices" || op === "start_fresh" || op === "list_same_device_questions" || op === "answer_same_device_question" || // DC-28: own name (shell-only) + local nickname
-  op === "set_device_name" || op === "set_peer_nickname" ? syncDispatch(op, args) : afterLocalWrite(op, dispatch(op, args)), pairedDeviceIds = () => listTrustedPeers(core.db).map((p) => p.device_id), expectedPrefixes = () => {
+  op === "set_device_name" || op === "set_peer_nickname" ? afterRetry(op, syncDispatch(op, args)) : afterLocalWrite(op, dispatch(op, args)), pairedDeviceIds = () => listTrustedPeers(core.db).map((p) => p.device_id), expectedPrefixes = () => {
     let map = /* @__PURE__ */ new Map();
     for (let deviceId of pairedDeviceIds())
       map.set(instancePrefix(deviceId), deviceId);
@@ -13373,6 +13383,7 @@ export {
   makeSwitchGate,
   makeSyncDispatcher,
   notifyDataChanged,
+  remindersUpdatedNoticeLine,
   restoreWarningNoticeLine,
   startupRestoreChecks,
   withTimeout

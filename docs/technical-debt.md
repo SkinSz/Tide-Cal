@@ -189,23 +189,32 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-153 | Android core: rare exit-signal, crash-log and wrong-folder message gaps | FIXED | TD-149 |
 | TD-154 | A reminder that fails after a successful create reports the whole save as failed; a retry makes a duplicate | OPEN | - |
 | TD-155 | Failed loads, deletes and drag moves give no visible message; a series save cut off midway is saved in part | OPEN | TD-152 |
-| TD-156 | Android: no signal re-arms the reminder alarm after the core rewrites the fire list | OPEN | TD-149 |
+| TD-156 | Android: no signal re-arms the reminder alarm after the core rewrites the fire list | FIXED | TD-149 |
 | TD-157 | Android host reminder mode never clears old delivered-reminder records | FIXED | TD-149 |
+| TD-158 | Android: a reminder the phone could not show is not remembered, so the calendar cannot list it as missed | OPEN | TD-149 |
+| TD-160 | Android: the fire list holds 64 reminders and the core may not run for weeks, so reminders stop silently | OPEN | TD-149 |
+| TD-161 | Android: all-day reminder times may be stale after a time-zone change until the core next starts | OPEN | TD-149 |
+| TD-162 | Android: requesting the notification permission holds a worker thread while the dialog is open | OPEN | TD-149 |
+| TD-163 | Android 12: reminders on the inexact fallback mostly say "Missed" and the page does not say why | OPEN | TD-149 |
+| TD-164 | Android: a failed marker write (disk full) can post the same reminder again after the next core refresh | OPEN | TD-149 |
+| TD-165 | Android: `can_ask` is false after the first notification dialog was dismissed without a refusal | OPEN | TD-149 |
+| TD-166 | Android: many due reminders are posted in a tight loop; the system may drop notifications over its rate limit | OPEN | TD-149 |
+| TD-167 | Android: after a rare failure of the alarm receiver itself, a due reminder waits for the next trigger instead of retrying | OPEN | TD-149 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 82 |
+| FIXED | 83 |
 | FIXED (reduced form) | 3 |
-| OPEN | 43 |
+| OPEN | 51 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **156** |
+| **Total** | **165** |
 
 ---
 
@@ -1437,12 +1446,66 @@ Count per status:
 
 ## TD-156 — Android: no signal re-arms the reminder alarm after the fire list changes
 - **ID:** TD-156
-- **Title:** In host reminder mode the core rewrites `reminder_fires.json` at start, after local writes, after synced changes and on every `reminders_upcoming` call, but nothing tells the Android side to re-arm its single exact alarm from the new file. Until WP 7 adds that trigger (a `reminders_updated` notice or the shell re-arming after the call), a reminder added after the last arm fires only when an earlier alarm, a boot or a time change re-arms.
-- **Priority:** 6/10 — MEDIUM (Android not shipped; must close in WP 7 before reminders are offered)
-- **Status:** OPEN.
+- **Title:** In host reminder mode the core rewrites `reminder_fires.json` at start, after local writes, after synced changes and on every `reminders_upcoming` call, but nothing told the Android side to re-arm its single exact alarm from the new file.
+- **Priority:** 6/10 — MEDIUM
+- **Status:** FIXED (TD-149 WP 7). After each rewrite the core writes the notice `{"notice":"reminders_updated"}` (`refreshFires` and the `reminders_upcoming` wrapper, `sidecar_server.ts`); `CoreService.routeFromCore` answers it with `ReminderAlarm.rearm` inside the `:core` process, so no window and no Rust code is needed and a background sync job re-arms too. Tests: `tests/wp4_reminders.test.ts` (host mode real service: notices at start, create, set; none on desktop; one after `reminders_upcoming`) and the instrumented test `aReminderMakesTheFireListTheAlarmArmsFromAndAMarkerIsImported` (log line `token=core-updated`, nobody else calls re-arm). Runtime: `scripts/android/check_reminders.sh`.
 
 ## TD-157 — Android host reminder mode never clears old delivered-reminder records
 - **ID:** TD-157
 - **Title:** On desktop the reminder tick removes records of ended or deleted events (`removeObsolete`). In host mode there is no tick, so `delivered_reminders` only grows. Small rows; grows with every reminder ever shown.
 - **Priority:** 2/10 — LOW
 - **Status:** FIXED. `refreshReminderHost` now calls the same cleanup (`removeObsoleteDelivered`, shared with the tick) on every refresh.
+
+## TD-158 — Android: a reminder the phone could not show is not remembered
+- **ID:** TD-158
+- **Title:** The alarm receiver writes `"posted": false` into the delivered marker when the notification was refused (for example notifications switched off). The core imports the key but only logs `posted:false`: `delivered_reminders` has no column for it, so the calendar cannot list the reminder as missed later (TD-149 WP 7 step 8). Needs a schema change (additive column `posted INTEGER NOT NULL DEFAULT 1`, DC-07 amendment, both `schema.ts` and `ensure...` in `database.ts`) or a decision to reuse `local_notices`; proposed to the owner, not migrated.
+- **Priority:** 4/10 — MEDIUM
+- **Status:** OPEN.
+
+## TD-160 — Android: the 64-reminder limit while the core does not run
+- **ID:** TD-160
+- **Title:** `reminder_fires.json` holds at most 64 upcoming fires (`FIRES_DEFAULT_LIMIT`). Only the core refills it, and the core runs only while the app is open or a sync job runs. A phone with no paired device that is rarely opened (about 4 reminders a day: ~16 days) runs out of listed fires and then stays silent without any message. Pre-existing from WP 4.
+- **Priority:** 4/10 — MEDIUM
+- **Status:** OPEN. Options: let the receiver start the core when the list runs short, or a periodic worker that refreshes the list (like `PeriodicSyncWorker`), or a visible hint.
+
+## TD-161 — Android: all-day reminder times after a time-zone change
+- **ID:** TD-161
+- **Title:** All-day events fire at a local wall-clock time. The fire list stores absolute instants computed in the zone of the last core run. After a zone change the alarm is re-armed (`TIMEZONE_CHANGED`) from the same stale list, so an all-day reminder may fire at the old zone's local time until the core next starts and rewrites the list. `check_reminders.sh` tests timed events only.
+- **Priority:** 3/10 — LOW
+- **Status:** OPEN. HYPOTHESIS. To prove: create an all-day event with a reminder, change the emulator zone (`cmd alarm set-timezone`) with the core stopped, read `dumpsys alarm` for the armed instant and compare it with local midnight in the new zone.
+
+## TD-162 — Android: notification permission request holds a worker thread
+- **ID:** TD-162
+- **Title:** `request_notification_permission` runs the plugin call synchronously (`run_mobile_plugin`), so one worker of the async runtime is blocked while the system dialog is open. Harmless with one dialog; make it asynchronous when the page UI is wired.
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN.
+
+## TD-163 — Android 12: inexact fallback reminders and the "Missed" wording
+- **ID:** TD-163
+- **Title:** Without "Alarms & reminders" the alarm is inexact and can fire up to an hour late, so most reminders read "Missed reminder". The wording is correct but the page should say why (hint text from `exactAlarmState().fallback_in_use`, with a button to `openAlarmSettings`). Wired together with the page UI after WP 6c.
+- **Priority:** 3/10 — LOW
+- **Status:** OPEN.
+
+## TD-164 — Android: repeat post when a delivered marker cannot be written
+- **ID:** TD-164
+- **Title:** The core re-arms the alarm after every fire-list rewrite with no lower bound, so an overdue fire without a marker goes off at once (wanted: DC-22 D1, show on launch, worded missed). If the receiver posted the reminder but could not write its marker (disk full), the next rewrite arms it again and it is posted a second time. The receiver's own re-arm only looks past now, so there is no tight loop; the repeat comes with the next fire-list rewrite or sync, or with the next alarm of any other reminder (it posts every due unmarked fire). The repost uses the same notification id, so it replaces the old one: the alert sounds again, no second entry. Accepted as rare.
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN (accepted). A fix would need a second record (for example an in-memory set of keys posted since the last core import).
+
+## TD-165 — Android: `can_ask` after a dismissed first dialog
+- **ID:** TD-165
+- **Title:** `can_ask` (TidePlugin `notificationState`) is false when the dialog was asked once and the system gives no rationale. Dismissing the first dialog without choosing (back button) looks the same as a permanent refusal, so the page offers the settings screen instead of asking again. Harmless: the settings screen always works.
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN.
+
+## TD-166 — Android: no pacing in the reminder post loop
+- **ID:** TD-166
+- **Title:** `fireDue` posts every due reminder in one loop. After a long power-off many reminders are due at once; the system rate limit for notifications may drop some silently while their markers say posted. HYPOTHESIS. To prove: make about 60 reminders due at once on the emulator and count active notifications against receiver log lines.
+- **Priority:** 3/10 — LOW
+- **Status:** OPEN.
+
+## TD-167 — Android: a due reminder is delayed, not retried, after a receiver failure
+- **ID:** TD-167
+- **Title:** If `fireDue` fails in `AlarmReceiver` (only `locked()` itself can throw: opening or locking `no_backup/alarm.lock`), the catch block re-arms with `after = now`. The due reminder that failed is not posted and waits for the next core notice, the next reminder's alarm or a boot; if none comes before its event ends, it is discarded unseen. Rare (an I/O failure on the app's own private folder). Fix if seen: re-arm with no lower bound in the catch block, after checking that a lock that keeps failing cannot cause a tight loop. Found by the round-3 review of WP 7 (F2).
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN.

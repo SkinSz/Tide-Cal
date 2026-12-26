@@ -13,6 +13,8 @@ import android.webkit.WebView
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
@@ -34,7 +36,7 @@ import java.nio.charset.CodingErrorAction
 @InvokeArg class ShareArgs { var name: String = ""; var text: String = ""; var mime: String = "" }
 
 /** Host services for the Rust shell (TD-149 WP 3). Registered by src/android_host.rs. */
-@TauriPlugin
+@TauriPlugin(permissions = [Permission(strings = [android.Manifest.permission.POST_NOTIFICATIONS], alias = "postNotifications")])
 class TidePlugin(private var activity: Activity) : Plugin(activity) {
     companion object {
         /** import_ics refuses more than 8 MiB (sidecar_server.ts); the same bound applies to a file read here. */
@@ -219,15 +221,66 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().put("posted", Notifications.post(ctx, a.channel, a.title, a.body, a.id)))
     }
 
+    /**
+     * Page-facing state of notifications (TD-149 WP 7 step 6): `enabled` is what decides whether a reminder is shown (app
+     * switch on and the Reminders channel not blocked). `needs_request`: Android 13+ and the permission is missing.
+     * `can_ask`: the system dialog can still appear; false after the user refused for good (asked before and the system no
+     * longer offers a rationale), then the page offers openNotificationSettings instead.
+     */
+    private fun notificationState(): JSObject {
+        val enabled = Notifications.deliverable(ctx, Notifications.REMINDERS)
+        val runtime = android.os.Build.VERSION.SDK_INT >= 33
+        val perm = android.Manifest.permission.POST_NOTIFICATIONS
+        val granted = !runtime || ctx.checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val asked = ctx.getSharedPreferences("tide_host", Context.MODE_PRIVATE).getBoolean("asked_notifications", false)
+        val canAsk = runtime && !granted && !(asked && !activity.shouldShowRequestPermissionRationale(perm))
+        return JSObject().put("enabled", enabled).put("needs_request", runtime && !granted).put("can_ask", canAsk)
+    }
+
     @Command
-    fun armReminderAlarm(invoke: Invoke) {
-        val a = invoke.parseArgs(ArmArgs::class.java)
-        ReminderAlarm.arm(ctx, a.atEpochMs, a.token)
+    fun notificationPermissionState(invoke: Invoke) { invoke.resolve(notificationState()) }
+
+    /** Shows the system dialog (Android 13+, only while the permission is open); answers with the state afterwards. */
+    @Command
+    fun requestNotificationPermission(invoke: Invoke) {
+        if (!notificationState().getBoolean("can_ask")) return invoke.resolve(notificationState())
+        ctx.getSharedPreferences("tide_host", Context.MODE_PRIVATE).edit().putBoolean("asked_notifications", true).apply()
+        requestPermissionForAlias("postNotifications", invoke, "notificationPermissionResult")
+    }
+
+    @PermissionCallback
+    fun notificationPermissionResult(invoke: Invoke) { invoke.resolve(notificationState()) }
+
+    @Command
+    fun openNotificationSettings(invoke: Invoke) {
+        activity.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        invoke.resolve()
+    }
+
+    /** `allowed`: exact alarms work. `fallback_in_use`: the last arm had to be inexact, so a reminder may be up to an hour late. */
+    @Command
+    fun exactAlarmState(invoke: Invoke) {
+        invoke.resolve(JSObject().put("allowed", ReminderAlarm.canExact(ctx))
+            .put("fallback_in_use", File(ctx.noBackupFilesDir, ReminderAlarm.INEXACT_FILE).exists()))
+    }
+
+    /** The "Alarms & reminders" screen of this app (Android 12 and 12L; newer systems grant the permission themselves). */
+    @Command
+    fun openAlarmSettings(invoke: Invoke) {
+        if (android.os.Build.VERSION.SDK_INT >= 33) return invoke.resolve() // the screen is for Android 12/12L only
+        activity.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         invoke.resolve()
     }
 
     @Command
-    fun cancelReminderAlarm(invoke: Invoke) { ReminderAlarm.cancel(ctx); invoke.resolve() }
+    fun armReminderAlarm(invoke: Invoke) {
+        val a = invoke.parseArgs(ArmArgs::class.java)
+        ReminderAlarm.locked(ctx) { ReminderAlarm.arm(ctx, a.atEpochMs, a.token) }
+        invoke.resolve()
+    }
+
+    @Command
+    fun cancelReminderAlarm(invoke: Invoke) { ReminderAlarm.locked(ctx) { ReminderAlarm.cancel(ctx) }; invoke.resolve() }
 
     @Command
     fun schedulePeriodicSync(invoke: Invoke) {

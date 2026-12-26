@@ -85,6 +85,8 @@ export class RealSidecar {
   readonly dir: string;
   proc!: ChildProcess;
   stderr: string[] = [];
+  /** Names of the id-less notices the service wrote (`{"notice":...}`), in order. */
+  notices: string[] = [];
   private nextId = 1;
   private pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
   exited!: Promise<{ code: number | null }>;
@@ -133,12 +135,13 @@ export class RealSidecar {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
         if (!line) continue;
-        let msg: { id?: number; ok?: boolean; result?: unknown; error?: string };
+        let msg: { id?: number; ok?: boolean; result?: unknown; error?: string; notice?: string };
         try {
           msg = JSON.parse(line);
         } catch {
           continue;
         }
+        if (typeof msg.notice === "string") this.notices.push(msg.notice);
         const p = msg.id === undefined ? undefined : this.pending.get(msg.id);
         if (!p) continue;
         this.pending.delete(msg.id!);

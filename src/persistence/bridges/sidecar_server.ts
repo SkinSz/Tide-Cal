@@ -173,6 +173,11 @@ export function attentionNoticeLine(open: boolean): string {
   return JSON.stringify({ notice: "attention", open });
 }
 
+/** TD-156: the fire list file was rewritten (host reminder mode only); the Android service re-arms its alarm from it. */
+export function remindersUpdatedNoticeLine(): string {
+  return JSON.stringify({ notice: "reminders_updated" });
+}
+
 /** DC-26 §3.1 wire format of the data notice (exported for TR-1/TR-3). */
 export function dataChangedNoticeLine(applied: number): string {
   return JSON.stringify({ notice: "data_changed", source: "sync", applied });
@@ -2561,16 +2566,23 @@ function main(): void {
   // later session applying data; re-check once a minute (two COUNT queries).
   const attentionTimer = setInterval(() => attention.check(), 60_000);
   attentionTimer.unref();
-  const dispatch = makeDispatcher(core);
+  const dispatchOps = makeDispatcher(core);
   // TD-149 WP 4: the host (Android alarm) delivers reminders; the core only keeps the fire list current.
   const hostReminders = process.env.TIDE_REMINDER_DELIVERY === "host";
   const refreshFires = (): void => {
     if (!hostReminders) return;
     try {
       refreshReminderHost(core.db, dataDir, Date.now());
+      process.stdout.write(remindersUpdatedNoticeLine() + "\n");
     } catch (e) {
       console.error("[tide] reminder fire list not written:", e instanceof Error ? e.message : String(e));
     }
+  };
+  // reminders_upcoming rewrites the file too (TD-156): the alarm follows it, as after a data change.
+  const dispatch: Dispatcher = (op, args) => {
+    const r = dispatchOps(op, args);
+    if (op === "reminders_upcoming" && hostReminders) process.stdout.write(remindersUpdatedNoticeLine() + "\n");
+    return r;
   };
   // DC-21 D2: ONE endpoint cache; declared before the sync dispatcher so the
   // sync_endpoints op (bug #1b) resolves against the same cache the
@@ -2595,6 +2607,13 @@ function main(): void {
     };
     if (result instanceof Promise) return result.then((r) => (arm(), r));
     arm();
+    return result;
+  };
+  // retry_quarantine applies held-back remote changes: the fire list changes, but it is no local edit to push (TD-156).
+  const afterRetry = (op: string, result: unknown): unknown => {
+    if (op !== "retry_quarantine") return result;
+    if (result instanceof Promise) return result.then((r) => (refreshFires(), r));
+    refreshFires();
     return result;
   };
   const combined: Dispatcher = (op, args) =>
@@ -2633,7 +2652,7 @@ function main(): void {
     op === "list_same_device_questions" || op === "answer_same_device_question" ||
     // DC-28: own name (shell-only) + local nickname
     op === "set_device_name" || op === "set_peer_nickname"
-      ? syncDispatch(op, args)
+      ? afterRetry(op, syncDispatch(op, args))
       : afterLocalWrite(op, dispatch(op, args));
   // DC-21 §3.2/D2: the ONE endpoint cache (declared above with the sync
   // dispatcher). Fed by `mdns_event` pushes from Rust; seeded once at
