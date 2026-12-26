@@ -210,7 +210,7 @@ next successful session (INVARIANT 14 via DC-08).
      Backoff parameters (section 5) are NOT settings; they are fixed
      algorithm constants.
 
-3.6  PLATFORM NOTE (NON-NORMATIVE FOR WINDOWS v1)
+3.6  PLATFORM NOTE (NON-NORMATIVE FOR WINDOWS v1; for Android see Amendment D.5, D.6)
 
      Windows v1 has no aggressive doze mode; periodic timers fire
      reliably while the process lives. Android/iOS futures WILL need
@@ -395,7 +395,7 @@ TR-10 CONFIGURED INTERVALS RESPECTED: parameterized test sweeping
   its "peers found / lost" events only.
 - Android/iOS platform specifics including OS work-manager
   integration -> future platform contracts (noted in section 3.6,
-  decided nowhere here).
+  decided nowhere here; for Android see Amendment D and DC-30).
 - Power-management interactions with the OS beyond the section 3.6
   observation -> future platform contracts.
 - Anything inside a session: message flow, batching limits, full-state
@@ -412,7 +412,8 @@ TR-10 CONFIGURED INTERVALS RESPECTED: parameterized test sweeping
 - Exact memory-cap byte values and queue depths -> tuning, owned by
   implementation, bounded by TR-8.
 - Mobile scheduler substitution behind the platform interface ->
-  future mobile platform contract.
+  future mobile platform contract (for Android see Amendment D and
+  DC-30).
 
 ==================================================
 AMENDMENT 2026-11-23 (approved by project owner) — SUPERVISION OF THE BACKGROUND SERVICE (TD-113)
@@ -475,3 +476,59 @@ A.7 Testable requirements (proven with real processes, not in-process stand-ins)
         running whose reminder already fired: the reminder does not fire again.
     T6  A frozen service is always stopped before the new one starts (no two services at once).
     P1  No calendar content in the error output (see A.3), real service, marker words.
+
+==================================================
+AMENDMENT 2026-12-25 (approved by project owner 2026-12-26) - ANDROID
+==================================================
+
+D.1 Process model on Android. §2.1 and §2.3 describe desktop. On Android
+    the domain core runs in its own private process inside a bound
+    service (DC-30 §2); the user interface stays in the app process. The
+    reasons of §2.2 still hold: exactly one process opens the database
+    and holds the sync port; there is no second writer. The reason for
+    the exception: a core that exits, freezes or is restarted must not
+    end the user interface, and Android can pause or end the core at any
+    time.
+D.2 Supervision on Android. A.1 to A.6 apply with these differences:
+    a) The shell cannot terminate the core; the service ends a frozen
+       core before a new one is bound, so two cores never hold the
+       database.
+    b) A core that ends with exit code 76, 77, 78 or 79 is not restarted
+       by itself (as on desktop); the shell shows the plain message of
+       that code. Codes 76, 77 and 78 only stop with the message. Code
+       79 (identity key unusable) also shows one button, "Use a new
+       identity" (DC-05 Amendment E.2): only the press acts, and it
+       starts the core again once, after the old binding to the core
+       has gone (restartAfterFatal). The restart after the press does
+       not show the "stopped and was restarted" notice.
+    c) Android rebinds a dead core by itself; each such rebind counts
+       against the limit of A.4.
+D.3 Wording on a phone (built, branch feat/android-wp6). Where A.5 says "Please restart Tide", the phone
+    says: "Tide's background service keeps stopping. Close Tide and open
+    it again. Sync and reminders are not working until then."
+D.4 Wi-Fi gate (all platforms; desktop reports Wi-Fi as present). The
+    host reports the network state to the core. With no Wi-Fi the
+    scheduler triggers, "Sync now" and the periodic sweep open no
+    outgoing connection and report the existing "unreachable" result.
+    Backoff (§6) is unchanged. When Wi-Fi returns, §3.4 applies
+    (immediate attempt). At start the core assumes no Wi-Fi where the
+    host says so; the start-up trigger of §3.1 waits for the first
+    report of Wi-Fi.
+D.5 Schedule on Android (replaces §3.1 "Periodic background sweep" for
+    the phone; built, branch feat/android-wp8, commit 76cd9a8). The
+    phone syncs on: app open, local change (debounce as §3.1), Wi-Fi
+    connected, and a background job (WorkManager periodic work) about
+    every 60 minutes (the platform minimum is 15 minutes; the job may
+    be delayed while the phone is idle). The job runs only on an
+    unmetered network (in practice Wi-Fi; on a metered hotspot or
+    metered Wi-Fi it does not run). It is switched on while at least
+    one device is paired and off when none is: pairing switches it on,
+    unpairing the last device switches it off. The job lasts at most
+    60 seconds: it binds the core, reports the network state, lists the
+    paired devices, runs system discovery (NsdManager) for up to 4
+    seconds or until every paired device was found, uses last known
+    addresses when nothing is found, syncs each paired device, and then
+    ends. With no Wi-Fi it opens no connection (D.4). No setting
+    changes this (DC-20 Appendix P.4).
+D.6 §3.6 is no longer only a note: the mobile scheduler is the
+    background job of D.5 behind the same trigger catalog.

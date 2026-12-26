@@ -1346,3 +1346,9 @@ C.8  CONSEQUENCES RECORDED. (a) A thief device that is still trusted by
      treated as preview releases (owner 2026-12-10): no handling of
      revocation messages from them; to be reconsidered after v0.2.
      (e) Appendix B.7 and TD-045 are closed as superseded.
+
+AMENDMENT 2026-12-25 (Android): backup and device transfer are blocked by
+the platform rules of DC-30 §3, so a restore cannot occur there through
+the system. A new phone is a new device and pairs again. Uninstalling
+removes this device's data and identity; other devices keep the old
+identity listed until someone unpairs it.

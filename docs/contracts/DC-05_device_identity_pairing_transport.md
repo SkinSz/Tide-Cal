@@ -1075,6 +1075,10 @@ B.10 COMPATIBILITY (PROPOSAL P2; text PROPOSAL P13)
      for every refused code (older format, expired, used up, ended
      by P7/P8, or malformed):
          "This pairing code is no longer valid. Create a new one."
+     (Replaced 2026-12-26 with the same single text for every refused
+     code: "This pairing code is no longer valid. Open Devices & sync
+     again on the other device." There is no "Create a new one" button
+     any more, see the F amendment and DC-29 4.14.)
 
 B.11 HANDSHAKE ROLES (§5.3) (PROPOSAL P11)
 
@@ -1306,3 +1310,88 @@ B.D  OWNER DECISIONS (2026-11-14)
           amendment are not supported for pairing, and every refused
           code shows the single B.10 text.
      P2-P12, P14 approved as recommended.
+
+==================================================
+AMENDMENT 2026-12-25 (approved by project owner 2026-12-26) - KEY FILE AND ADDRESS HINT (ANDROID)
+==================================================
+
+E.1 The key file is also CREATED the way §2.5 a) says (temporary file
+    with owner-only permissions, fsync, rename, directory fsync), so a
+    start that is killed half way never leaves a partial key.
+E.2 A key file that exists but cannot be read, or whose length is not 32
+    bytes, is an error: the service stops with exit code 79, writes
+    nothing and shows a plain message. It is never replaced silently
+    and never regenerated. The supervisor does not restart exit code 79
+    by itself. The screen offers one button, "Use a new identity"; only
+    the press acts (built, branch feat/key-reset, commit 09c720a):
+    a) If the key file now reads as a valid 32-byte seed (for example
+       restored from a backup), it is kept and the core simply starts.
+    b) Otherwise the file is renamed in place to
+       device_identity.key.damaged-<UTC stamp>. It is never deleted
+       and never overwrites an existing file. The core then starts
+       again.
+    c) The existing missing-key path takes over: with no paired devices
+       the calendar is kept; with paired devices the identity no
+       longer matches and Start fresh (DC-27 §4.16) is offered.
+    d) On Android the restart waits until the old binding to the core
+       is gone (restartAfterFatal).
+    The screen texts are the key_unreadable_message texts of the shell.
+    Desktop: "Tide cannot start because the file that identifies this
+    device (device_identity.key in <folder>) cannot be read or is
+    damaged. Nothing was changed and nothing was deleted, so your
+    calendar and your pairings are still there. You can do one of two
+    things. Copy only this one file back from a backup and leave the
+    other files in the folder as they are; Tide then starts as before.
+    Or choose "Use a new identity": Tide sets the damaged file aside
+    and starts again; if it then offers Start fresh, choose it."
+    Android (there is no folder to name): "Tide cannot start because
+    the file that identifies this phone is damaged. Nothing was changed
+    and nothing was deleted, so your calendar is still on this phone.
+    Tap "Use a new identity" to continue: Tide sets the damaged file
+    aside and keeps your calendar. If this phone was paired with other
+    devices, Tide then offers Start fresh; choose it to get your
+    calendar back from them."
+    Exit codes 76, 77 and 78 are unchanged: they stop with a message.
+E.3 The address in connect.ip is the address the host reports for the
+    Wi-Fi interface where the host reports one; otherwise the first
+    non-internal IPv4 address. It stays an untrusted hint (§5.1 b).
+
+==================================================
+AMENDMENT 2026-12-25/26 (owner) - QR FIRST, PASTE OR PICTURE (QR display and picture reading: built, TD-149 WP 6c; camera scan: not built, WP 13)
+==================================================
+
+F.1 One code text, several ways to show and enter it. The text of the
+    §5.1 / B.2 code is unchanged.
+    a) Showing: on every platform the pairing screen ALWAYS shows the
+       code as a QR code first, drawn from exactly that text, created
+       automatically when the screen opens. One switch, "Use a pairing
+       code instead", replaces the QR code with the text code and shows
+       the box to paste the other device's code; the QR code and the text
+       are never shown together (DC-29 4.14 amendment).
+    b) Entering: the accepting side has room for both: a box to paste
+       the text, and a way to load a QR image (a picture file) that
+       contains the code. The text read from the picture goes through
+       the same decoder and the same ceremony (B.1 to B.10, safety
+       number included) as pasted text. No pairing or crypto step
+       changes.
+    c) Camera scan on Android is not built (WP 13) and will read the
+       same QR code. Showing the QR code and loading a QR picture are
+       built on Linux, Windows and Android (branch feat/android-wp6,
+       commit 74a01d3).
+F.2 The code is never typed by hand: it is too long, and B.D P1 stays
+    unchanged. "Paste" includes text copied from a message or shared
+    into the app.
+F.3 QR drawing: black modules on white with a quiet zone of at least 4
+    modules in both light and dark themes. Measured and built: the
+    error-correction level is Low, and a real code (about 270
+    characters) is QR version 10 (57 x 57 modules); level Medium would
+    need version 12. This is within the limit of version 20.
+F.4 A picture is read on the device only; it is not stored or sent. A
+    picture with no readable Tide code, and a camera refusal, give the
+    existing refusal text or leave the paste box (no new text for older
+    codes, P13). As built, a picture with no pairing code (also a
+    Wi-Fi or web-address QR code) shows: "No pairing QR code was found
+    in that picture. Try another picture, or use the pairing code
+    instead." Nothing is sent and this device's own offer stays.
+F.5 The offer lifetime (10 minutes) and single use (B.2, P5, P8) apply
+    to the QR code exactly as to the text.

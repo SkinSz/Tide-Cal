@@ -29,6 +29,9 @@ is provided to SQLCipher at connection open. The accepted performance
 overhead (~5-15% on this workload) is approved by the owner. Threat-model
 note unchanged: this protects the dormant file, not a compromised running
 session (DC-05 §8 N1).
+Status note 2026-12-25: encryption is deferred on every platform (DC-17
+is a backlogged draft); the Android database is unencrypted until DC-17
+is approved and implemented. No schema change.
 Depends on: Architecture Spec v0.3 §5, §6, §7, §8, §15, §30, §31;
             DC-01; DC-02; DC-03; DC-04; DC-05; DC-06
 Unblocks: persistence layer implementation, sync protocol (deferred #11),

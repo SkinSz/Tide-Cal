@@ -406,3 +406,22 @@ A.5  TESTABLE REQUIREMENTS
      TR-A5 Owner, two machines: peer restart, sleep/resume and Wi-Fi
            off/on each end in a working Sync now within one attempt.
 
+==================================================
+AMENDMENT 2026-12-25 (approved by project owner 2026-12-26) - ANDROID (built, WP 8, branch feat/android-wp8, commit 76cd9a8)
+==================================================
+
+J.1 With the app on screen, discovery and announcing use the same
+    library as desktop. The phone's multicast lock follows the screen:
+    it is held while the app is on screen and released as soon as the
+    app leaves the screen (no lock is held 10 minutes later, which the
+    emulator test checks).
+J.2 The background job (no user interface) uses the system discovery
+    service (NsdManager, service type _tide-sync._tcp) and last known
+    addresses, under the same privacy rules (TR-2: no hostname, only
+    the allowed TXT keys). The job holds its own multicast lock only
+    while it browses. Of a found service it uses the service name, one
+    address and the port.
+J.3 If the library does not work on a phone model, system discovery may
+    be used while the app is on screen too.
+J.4 Discovery on the phone never opens a connection on mobile data
+    (DC-13 D.4).

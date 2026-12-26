@@ -280,3 +280,8 @@ A.7 Tests: X1 each form of A.2 read back by an independent parser to the same
     the lines A.6 corrects);
     X5 round trip = DC-23 M7; X6 A.6 for a
     zoned, a UTC and a whole-day series, one and several days long.
+
+AMENDMENT 2026-12-25 (Android; not built yet, WP 9): On Android the
+export is built in memory (the same bytes) and handed to the system
+share sheet as a file of type text/calendar; there is no save path. The
+core operation is unchanged.

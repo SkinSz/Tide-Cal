@@ -191,6 +191,7 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-155 | Failed loads, deletes and drag moves give no visible message; a series save cut off midway is saved in part | OPEN | TD-152 |
 | TD-156 | Android: no signal re-arms the reminder alarm after the core rewrites the fire list | OPEN | TD-149 |
 | TD-157 | Android host reminder mode never clears old delivered-reminder records | FIXED | TD-149 |
+| TD-159 | Android: a shown pairing code is not protected from screenshots, and the screen may dim | OPEN | TD-149 |
 
 Count per status:
 
@@ -198,14 +199,14 @@ Count per status:
 |---|---|
 | FIXED | 82 |
 | FIXED (reduced form) | 3 |
-| OPEN | 43 |
+| OPEN | 44 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
 | ACCEPTED LIMITATION | 4 |
 | CLOSED BY DECISION | 12 |
 | MERGED | 2 |
-| **Total** | **156** |
+| **Total** | **157** |
 
 ---
 
@@ -1446,3 +1447,9 @@ Count per status:
 - **Title:** On desktop the reminder tick removes records of ended or deleted events (`removeObsolete`). In host mode there is no tick, so `delivered_reminders` only grows. Small rows; grows with every reminder ever shown.
 - **Priority:** 2/10 — LOW
 - **Status:** FIXED. `refreshReminderHost` now calls the same cleanup (`removeObsoleteDelivered`, shared with the tick) on every refresh.
+
+## TD-159 — Android: a shown pairing code is not protected from screenshots, and the screen may dim
+- **ID:** TD-159
+- **Title:** While a pairing code is shown on a phone (as a QR code or as text), screenshots and screen recording are not blocked, and the screen may dim and lock before the other device has taken the code. The code lives at most 10 minutes and works once (DC-05 Appendix B), which limits the exposure. Possible later work: block screenshots (the platform's secure-window flag) and keep the screen awake while a code is shown, both ending with the offer.
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN. Deferred by the project owner on 2026-12-25 (not needed for the first Android version).

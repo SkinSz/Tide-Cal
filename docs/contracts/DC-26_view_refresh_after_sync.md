@@ -188,3 +188,7 @@ A.3  TR-9  A snapshot with 0 applied and N > 0 deletions notifies with N;
            0 and 0 does not.
      TR-10 An applied Retry dispatches the in-window data-changed event;
            a still-quarantined one does not.
+
+AMENDMENT 2026-12-25: On Android, the app coming back to the front
+triggers the same coalesced refresh as a data_changed notice (§3.3). No
+other rule changes.

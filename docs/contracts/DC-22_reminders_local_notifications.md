@@ -625,3 +625,57 @@ skips a reminder with an open conflict and runs after the conflict
 back-fill); 10.5 (a resolution toward the edit restores the event, its
 repeat rule and its reminders).
 The rebuild paragraph of 10.4 was rewritten in place to match.
+
+==================================================
+AMENDMENT 2026-12-25 (approved by project owner 2026-12-26) - ANDROID: THE HOST DELIVERS
+==================================================
+
+H.1 On Android the core never shows notifications and runs no reminder
+    timer. It lists the next reminders (at most 64, ascending, without
+    those already delivered) in a file in the data folder after every
+    data change and sync. The phone's alarm service shows them, with no
+    core running, using one exact alarm for the earliest.
+H.2 Delivered once. When the alarm service shows a reminder it writes
+    one small marker file per schedule key (temp file, fsync, rename).
+    The core imports the markers into delivered_reminders at start and
+    before every list, writes the new list, and only then deletes the
+    imported markers. B.1 to B.3 apply to the imported keys unchanged.
+H.3 Wording of "missed" is B.3's. Built (branch feat/android-wp7,
+    commit 5a1fe25). The list carries, for each reminder, the normal
+    and the missed wording. The alarm service chooses at the moment it
+    posts: the missed wording (with the original time) when the list
+    says missed or when the post is more than 30 seconds after the
+    reminder time. An overdue undelivered reminder is posted at once,
+    when the core announces a new list or the alarm is re-armed, with
+    no lower bound on the time. A reminder whose event has already
+    ended (phone was off) is discarded and not shown, by the same rule
+    as on the desktop (3.3): it is marked delivered with a "discarded"
+    flag and the core imports that marker. A list without an end time
+    for a reminder never discards it.
+H.4 Alarm and permissions. Built (same commit): the alarm service sets
+    one alarm with AlarmManager, for the earliest undelivered
+    reminder: an exact alarm that also fires in idle mode
+    (setExactAndAllowWhileIdle). If the system does not allow exact
+    alarms for the app (Android 12 and 12L until the user allows
+    "Alarms & reminders"), or refuses the exact alarm, an inexact alarm
+    is used instead and a flag file is written; the reminder may then
+    be up to one hour late. The flag is removed when an exact alarm is
+    set or the alarm is cancelled. The alarm is re-armed after boot,
+    app update, time change and time-zone change, and when the core
+    announces a new list. Re-arming and posting run under one lock
+    (thread lock plus file lock), so the app process and the core
+    process cannot overwrite each other's alarm. A delivered marker is
+    written for every reminder the alarm service handles, with a
+    "posted" field: a notification the system refuses (notifications
+    switched off for the app, or the Reminders channel blocked in the
+    system settings) counts as not delivered (posted: false), not as
+    shown. The host reports to the page the notification state
+    (enabled; needs_request on Android 13 and later when the permission
+    is missing; can_ask: the system dialog can still appear, false after
+    the user refused for good) and the exact-alarm state (allowed;
+    fallback_in_use). The host can open the system settings for
+    notifications and, on Android 12 and 12L, for "Alarms &
+    reminders". Not built: the page does not yet use these host
+    commands (no permission request at the first reminder, no hint
+    with a button to the system setting is wired in the committed
+    interface).

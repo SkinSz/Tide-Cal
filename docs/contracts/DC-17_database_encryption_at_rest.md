@@ -368,14 +368,17 @@ file may remain in the data directory. Files to handle:
     addons; design-compatible with DC-15 §4. Risk: LOW-MEDIUM —
     prebuilt coverage must be re-verified at implementation time
     against the then-current fork version.
-  - Android (future): RISK HIGH / ARCHITECTURAL — running the Node
-    sidecar on Android is unproven territory (nodejs-mobile-style
-    embedding vs. the Tauri mobile stack). If it proves infeasible,
-    the fallback is a Rust-side DB layer (rusqlite with a
-    sqlcipher/multiple-ciphers feature) — a significant but
-    contained re-plumbing of the persistence boundary, NOT a change
-    to this contract's crypto/key decisions. Recorded as a platform
-    risk, not a redesign now.
+  - Android: RESOLVED for the plain database (2026-12). The unchanged
+    TypeScript core runs on the phone in a private process using Node
+    built as a library and the upstream better-sqlite3 module shipped
+    as a native library of the app. Measured on a real phone and on an
+    emulator with 16 KB pages: start, create, list, sync with desktop
+    peers, 1,000-event import in 9 s, no data loss on a killed core.
+    The Rust-side database layer is NOT needed. NOT proven: the
+    encrypted fork (SQLite3MultipleCiphers) on Android. It must be
+    built and measured as its own step when this contract is approved;
+    until then the Android database is unencrypted, as on Linux and
+    Windows.
   - TS/SQLite stack: drop-in fork, API-compatible with existing
     better-sqlite3 call sites (DC-07 unchanged). Risk: LOW.
   - Tauri/Rust: no Rust-side changes for Linux/Windows (DB lives in
@@ -521,10 +524,10 @@ OPEN:
   O1. Exact KDF parameters (iterations/memory, cipher config beyond
       AEAD) — defaults now; tuning only if a measured workload
       bottleneck appears.
-  O2. Android Keystore timing — lands with the Android port, not
-      before (§7). NOTE: Android also carries the §7A architectural
-      risk (Node sidecar on Android unproven; Rust-side fallback
-      identified).
+  O2. Android Keystore timing: version 2 of the phone app at the
+      earliest (wrap the identity key with an AES-256-GCM key held in
+      the Android Keystore). Ed25519 directly in the Keystore is not
+      relied on.
   O3. Whether to adopt upstream better-sqlite3 directly IF it ever
       gains first-class encryption — revisit on that upstream change;
       until then the fork stays pinned and version-checked.
