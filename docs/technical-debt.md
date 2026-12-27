@@ -206,6 +206,8 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-172 | Tide's main app was stopped by Android's low-memory killer on a 2 GB emulator | CLOSED BY DECISION | TD-149 |
 | TD-173 | The sync status line can lag up to 30 s after a sync that brought no changes | OPEN | TD-149 |
 | TD-174 | Options on the phone shows no reminder status line while everything is allowed | OPEN | TD-149 |
+| TD-175 | A repeat rule that ends at a time can stop one day off | OPEN | - |
+| TD-176 | The deb and rpm only worked with Node 26 on the user's machine | FIXED | TD-025 |
 
 Count per status:
 
@@ -1557,3 +1559,9 @@ Count per status:
 - **Title:** For a stored rule whose UNTIL has a time in UTC, the calendar uses the date digits as written, while the text under the appointment shows the local date. When local midnight lies between the two, the last date drawn is one day before or after the one named (example: daily 00:30 in Berlin, `UNTIL=20261004T223000Z`: the text says 5 Oct, the last one drawn is 4 Oct). The text is right. Rules built in Tide and rules from the current import end on a plain date and are not affected. Place: `src/domain/recurrence_conflicts.ts`.
 - **Priority:** 2/10 — LOW (only rules stored with a time, and only around midnight)
 - **Status:** OPEN.
+
+## TD-176 — The deb and rpm only worked with Node 26 on the user's machine
+- **ID:** TD-176
+- **Title:** The packages up to 0.2.0 relied on the distribution's Node ("nodejs >= 18"), but the only better-sqlite3 binary in them loads with Node 26 (NODE_MODULE_VERSION 147). On Debian 13 (Node 20), Ubuntu 24.04 (18) and Fedora 44 (22) the package installed and the background service then exited at start. The TD-025 fix (better-sqlite3 12.11.1) therefore never helped on Debian. The window program was also linked against the build machine's glibc 2.39 and did not start on Debian 12 (2.36).
+- **Priority:** 8/10 — HIGH
+- **Status:** FIXED 2026-12-27. The packages carry their own pinned Node, the same version as the Windows installer, and are built in a Debian 12 container: `scripts/build_linux_packages.sh`. `scripts/check_linux_packages.sh` installs them on clean Debian 12, Debian 13, Ubuntu 24.04 and Fedora 44, creates a pairing code and opens the window on a virtual screen.

@@ -29,8 +29,6 @@
   "bundle": {
     "active": true,
     "targets": [
-      "rpm",
-      "deb",
       "nsis"
     ],
     "publisher": "SkinS / Tide Project",
@@ -55,20 +53,6 @@
       "resources/noise-c.wasm/": "node_modules/noise-c.wasm/",
       "resources/runtime-node/node.exe": "node.exe",
       "../LICENSE.md": "LICENSE"
-    },
-    "linux": {
-      "deb": {
-        "section": "utils",
-        "priority": "optional",
-        "depends": [
-          "nodejs (>= 18)"
-        ]
-      },
-      "rpm": {
-        "depends": [
-          "nodejs"
-        ]
-      }
     },
     "android": {
       "debugApplicationIdSuffix": ".debug"

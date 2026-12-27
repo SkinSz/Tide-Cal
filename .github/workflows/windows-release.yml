@@ -90,7 +90,7 @@ jobs:
       # Node). CI downloads the v26-line node.exe matching the sidecar ABI
       # (NODE_MODULE_VERSION 147) into src-tauri/resources/runtime-node/ —
       # gitignored placeholder locally, real binary in CI. The Linux
-      # packages keep the nodejs package dependency (deb/rpm depends).
+      # packages bundle the same version (scripts/build_linux_packages.sh).
       - name: Download bundled node.exe (sidecar runtime)
         shell: pwsh
         run: |

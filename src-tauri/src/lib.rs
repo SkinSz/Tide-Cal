@@ -1916,8 +1916,8 @@ fn quit_app(app: &AppHandle) {
 /// Resolve the Node runtime for the sidecar (DC-24 P3: in-bundle, no system
 /// Node dependency on Windows). Order:
 /// 1. TIDE_NODE_PATH env (test/power-user hook)
-/// 2. bundled node.exe in the app resource dir (Windows NSIS builds)
-/// 3. system `node` on PATH (Linux: deb/rpm nodejs dependency; dev)
+/// 2. bundled runtime in the app resource dir (node.exe in the Windows installer, node in the deb/rpm)
+/// 3. system `node` on PATH (dev)
 fn resolve_node_command(app: &tauri::AppHandle) -> String {
     if let Ok(p) = std::env::var("TIDE_NODE_PATH") {
         if std::path::Path::new(&p).is_file() {
@@ -1926,7 +1926,7 @@ fn resolve_node_command(app: &tauri::AppHandle) -> String {
         log::warn!("TIDE_NODE_PATH={p} does not exist; trying bundled/system node");
     }
     if let Ok(res) = app.path().resource_dir() {
-        let bundled = res.join("node.exe");
+        let bundled = res.join(if cfg!(windows) { "node.exe" } else { "node" });
         // A zero-byte/placeholder node.exe (dev builds: .gitignore keeps the
         // real runtime out of the repo) must NOT shadow the system node —
         // it isn't executable, and spawning it fails with EACCES, killing

@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "targets": ["deb", "rpm"],
+    "resources": {
+      "resources/runtime-node/node.exe": null,
+      "resources/runtime-node/node": "node",
+      "resources/runtime-node/NODE_LICENSE": "NODE_LICENSE"
+    },
+    "linux": {
+      "deb": { "section": "utils", "priority": "optional" }
+    }
+  }
+}
