@@ -11,11 +11,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SkinSz/Tide-Cal/releases"><img src="https://img.shields.io/github/v/release/SkinSz/Tide-Cal?style=flat-square&color=7c3aed&label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/Linux-released-0d9488?style=flat-square&logo=linux&logoColor=white" alt="Linux: released">
-  <img src="https://img.shields.io/badge/Windows-released-0d9488?style=flat-square" alt="Windows: released">
-  <img src="https://img.shields.io/badge/Android-released-0d9488?style=flat-square&logo=android&logoColor=white" alt="Android: released">
-  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-source--available%2C%20non--commercial-4c1d95?style=flat-square" alt="License: source-available, non-commercial"></a>
+  <a href="https://github.com/SkinSz/Tide-Cal/releases"><img src="assets/badges/download.svg" alt="Download the latest release"></a>
+  <img src="assets/badges/linux.svg" alt="Linux: released">
+  <img src="assets/badges/windows.svg" alt="Windows: released">
+  <img src="assets/badges/android.svg" alt="Android: released">
+  <a href="LICENSE.md"><img src="assets/badges/license.svg" alt="License: source-available, non-commercial"></a>
 </p>
 
 <p align="center">
@@ -73,16 +73,28 @@ Whether AI can genuinely help build something like Tide — rather than merely g
 
 ---
 
-## What it does
+## Features
 
-| | |
-|---|---|
-| 📅 **Calendar** | Month and week views, all-day and repeating appointments, reminders, Light and Dark theme |
-| 🔄 **Sync** | Directly between your own devices on your local network, automatically and encrypted |
-| 🔗 **Pairing** | Scan or load a QR code, or paste a one-time code. Only devices you pair get access |
-| ✈️ **Offline first** | Every device has its own complete calendar. Changes are exchanged when the devices meet again |
-| ⚖️ **Conflicts** | Changed the same appointment on two devices? Tide shows both versions and you decide |
-| 📤 **Open format** | Import and export as `.ics` |
+**📅 Calendar**
+- Month and week views, with a quick jump to any month
+- Timed and all-day appointments
+- Repeating appointments: daily, weekly, monthly or yearly, with an optional end date
+- Change or delete one date of a series, or the whole series
+- Reminders as notifications on every platform
+
+**🔄 Sync between your devices**
+- Automatic and encrypted, directly over your local network
+- Pair a device once with a QR code or a pairing code
+- Works fully offline: changes are exchanged when your devices meet again
+- Same appointment changed on two devices? Tide shows both versions and you decide
+
+**📤 Import and export**
+- Move your calendar in and out as an `.ics` file, including repeat rules and reminders
+
+**🎛️ Made to fit your setup**
+- Light and Dark theme, 12- or 24-hour clock, choice of date format
+- Linux and Windows: drag appointments to move them, start with the computer, minimize to the tray, keyboard shortcuts
+- Android: a layout made for phones, with swiping, pull to sync and hourly background sync on Wi-Fi
 
 ---
 
@@ -96,7 +108,7 @@ Whether AI can genuinely help build something like Tide — rather than merely g
 
 **[Download the latest release](https://github.com/SkinSz/Tide-Cal/releases)**. The release notes explain how to install it.
 
-Tide is still evolving and should not yet be considered production-ready.
+Tide has left early development: the basic calendar and sync features are in place on all three platforms. It is still a work in progress, and more is on the way.
 
 **Planned:** multiple calendars and categories, more languages, more color palettes.
 

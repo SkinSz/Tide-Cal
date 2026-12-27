@@ -27,3 +27,24 @@ diagnostics/
 *.jks
 *.keystore
 keystore.properties
+
+# Secrets, personal calendar data and build output: never in the repository
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+id_ed25519*
+device_identity.key
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.apk
+*.aab
+# The test fixtures hold made-up devices and calendars
+!tests/fixtures/**
+
+# Design tool reports (design.json stays in)
+.impeccable/*
+!.impeccable/design.json
