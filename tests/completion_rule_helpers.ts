@@ -180,7 +180,7 @@ export class Route {
    * Forward A->B frame by frame and, right after the n-th complete CHANGES_BATCH message (a frame
    * > 8 KiB and < 65,535 bytes ends a message; CHANGES_END and other small frames are not counted),
    * send B a clean FIN and drop A: what B sees when A ends with no unread data at that boundary
-   * (the false-success probe of the debt-batch3 r2 review, internal/reviews/debt-batch3-r2/probes).
+   * (the false-success probe of the debt-batch3 r2 review).
    */
   cutAfter(n: number): void {
     this.mode = { kind: "cut", n };

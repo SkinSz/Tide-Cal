@@ -9,7 +9,7 @@ set -uo pipefail
 SER=emulator-5554
 [[ ${ANDROID_SERIAL:-$SER} == "$SER" ]] || { echo "refusing: ANDROID_SERIAL=$ANDROID_SERIAL (only $SER)" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-ADB=${ADB:-/home/skins/Android/Sdk/platform-tools/adb}
+ADB=${ADB:-${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools/adb}
 a() { "$ADB" -s "$SER" "$@"; }
 [[ $("$ADB" devices | awk -v s="$SER" '$1==s && $2=="device"') ]] || { echo "emulator $SER is not running" >&2; exit 2; }
 [[ $(a shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || { echo "$SER is not an emulator" >&2; exit 2; }

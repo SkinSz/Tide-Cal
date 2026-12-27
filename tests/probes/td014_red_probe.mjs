@@ -3,29 +3,31 @@
 // returns in milliseconds; a hang proves the F1/F2/F3 defects.
 import { spawnSync } from "node:child_process";
 
+const MODULE = new URL("../../src/domain/recurrence_conflicts.ts", import.meta.url).href;
+
 /** @type {Array<{name: string, code: string}>} */
 const cases = [
   {
     name: "F1a DAILY;INTERVAL=2;COUNT=5",
-    code: `import { expandOccurrences } from "/home/skins/tide/src/domain/recurrence_conflicts.ts";
+    code: `import { expandOccurrences } from "${MODULE}";
     const r = expandOccurrences({ series_id: "s", base_start_wall: "2026-09-02T09:00", tz_id: "Europe/Berlin", recurrence_rule: "FREQ=DAILY;INTERVAL=2;COUNT=5" }, "20260902T000000", "20301231T235959");
     console.log("RESULT", JSON.stringify(r));`,
   },
   {
     name: "F1b MONTHLY;INTERVAL=2;COUNT=4",
-    code: `import { expandOccurrences } from "/home/skins/tide/src/domain/recurrence_conflicts.ts";
+    code: `import { expandOccurrences } from "${MODULE}";
     const r = expandOccurrences({ series_id: "s", base_start_wall: "2026-09-02T09:00", tz_id: "Europe/Berlin", recurrence_rule: "FREQ=MONTHLY;INTERVAL=2;COUNT=4" }, "20260902T000000", "20301231T235959");
     console.log("RESULT", JSON.stringify(r));`,
   },
   {
     name: "F2 WEEKLY no BYDAY, 1-week window",
-    code: `import { expandOccurrences } from "/home/skins/tide/src/domain/recurrence_conflicts.ts";
+    code: `import { expandOccurrences } from "${MODULE}";
     const r = expandOccurrences({ series_id: "s", base_start_wall: "2026-09-02T09:00", tz_id: "Europe/Berlin", recurrence_rule: "FREQ=WEEKLY" }, "20260902T000000", "20260908T235959");
     console.log("RESULT", JSON.stringify(r));`,
   },
   {
     name: "F3 WEEKLY;INTERVAL=2;BYDAY=MO,WE",
-    code: `import { expandOccurrences } from "/home/skins/tide/src/domain/recurrence_conflicts.ts";
+    code: `import { expandOccurrences } from "${MODULE}";
     const r = expandOccurrences({ series_id: "s", base_start_wall: "2026-09-07T08:00", tz_id: "Europe/Berlin", recurrence_rule: "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE" }, "20260907T000000", "20260927T235959");
     console.log("RESULT", JSON.stringify(r));`,
   },

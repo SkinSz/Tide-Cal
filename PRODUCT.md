@@ -6,7 +6,7 @@
 
 adaptive
 
-Windows and Linux desktop, plus Android. One product, but each OS should feel native: Android follows Android conventions, desktop follows desktop conventions (product decision, 2026-11-22). Today a single TypeScript UI (`frontend/`) runs inside a Tauri shell; Linux is released (0.1.x), Windows is in development via CI builds, and no Android client exists yet (the README lists an "Android Port and Frontend Rewrite").
+Windows and Linux desktop, plus Android. One product, but each OS should feel native: Android follows Android conventions, desktop follows desktop conventions (product decision, 2026-11-22). Today a single TypeScript UI (`frontend/`) runs inside a Tauri shell; Linux, Windows and Android are released (0.3.0). Android uses the same UI code with its own phone layout.
 
 ## Users
 
@@ -22,7 +22,7 @@ Every device is an equal peer with its own full local copy; there is no master d
 
 ## Operating Context
 
-- Day-to-day calendar use: month and week views (the README also lists a day view; none exists in the UI as of 2026-11-22); create/edit/delete events, all-day events, descriptions, recurrence, reminders/notifications.
+- Day-to-day calendar use: month and week views (no day view); create/edit/delete events, all-day events, descriptions, recurrence, reminders/notifications.
 - Device management: pairing devices, naming devices, viewing paired devices, manual "Sync now", per-device sync outcome, sync errors and conflicts (`frontend/devices.ts`, `paired_devices.ts`, `sync_lines.ts`, `sync_errors.ts`, `conflicts.ts`).
 - Options/settings page (`frontend/options.html`), import/export dialogs.
 - Sync works only when devices share a local network.
@@ -32,8 +32,7 @@ Every device is an equal peer with its own full local copy; there is no master d
 - Stack: vanilla TypeScript + Vite UI (`frontend/`, entries index and options), Rust + Tauri 2 shell (tray, options window, mDNS, Windows firewall), TypeScript domain core run as a Node sidecar, SQLite (better-sqlite3) local DB per device, Noise_XX + Ed25519 for device trust.
 - Conflicts: open conflicts keep the local value until resolved; the UI must surface them truthfully.
 - Sync status must be honest: a sync is "complete" only when everything announced arrived; no borrowed or optimistic success states.
-- Planned, not built: `.ics` import/export, multiple calendars/categories, multi-language, themes/colour palettes, Android client.
-- Open decision: how much UI code is shared between desktop and the native-feeling Android client.
+- Planned, not built: multiple calendars/categories, multi-language, more colour palettes.
 
 ## Brand Commitments
 

@@ -1,4 +1,4 @@
-// Completion rule (APPROVED 2026-11-20, internal/docs/proposal-sync-completion-rule-2026-11-20.md),
+// Completion rule (APPROVED 2026-11-20),
 // tests T1-T8. REAL TRANSPORT: real built sidecars, real TCP + Noise_XX, real SQLite files; the only
 // thing between two devices is a byte relay that cuts or pauses the stream (it never reads or
 // changes the encrypted bytes). Tests-first: every test here is red on the stage-1 code because

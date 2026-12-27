@@ -49,7 +49,7 @@ const own = new Set(meta.workspace_members);
 sect("Rust crates (aarch64-linux-android)", meta.packages.filter((p) => resolved.has(p.id) && !own.has(p.id)).map((p) => [p.name, p.version, p.license ?? (p.license_file ? `file:${p.license_file}` : "")]));
 
 // Node (libnode) with its bundled third-party components, from the source tree the library was built from
-const nodeLic = process.env.TIDE_NODE_SRC ?? "/home/skins/android-build/node-src-prepared";
+const nodeLic = process.env.TIDE_NODE_SRC ?? join(process.env.HOME ?? "", "android-build", "node-src-prepared");
 if (existsSync(join(nodeLic, "LICENSE"))) {
   const t = readFileSync(join(nodeLic, "LICENSE"), "utf8");
   const parts = [...t.matchAll(/^- (.+?), located at (\S+?),? is licensed as follows:/gm)].map((m) => `${m[1]} (${m[2]})`);

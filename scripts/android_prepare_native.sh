@@ -6,8 +6,8 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 app=$repo/src-tauri/gen/android/app/src/main
-libs=${TIDE_ANDROID_LIBS:-/home/skins/android-build/out}
-ndk=${TIDE_ANDROID_NDK_R27:-/home/skins/android-build/ndk/android-ndk-r27d}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib
+libs=${TIDE_ANDROID_LIBS:-$HOME/android-build/out}
+ndk=${TIDE_ANDROID_NDK_R27:-$HOME/android-build/ndk/android-ndk-r27d}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib
 
 missing=0
 for pair in arm64:arm64-v8a:aarch64-linux-android x86_64:x86_64:x86_64-linux-android; do

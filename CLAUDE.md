@@ -1,7 +1,8 @@
 # Tide
 
-Local-first, peer-to-peer calendar (no server). Linux is the primary target;
-the Windows port (NSIS) is on branch `windows`.
+Local-first, peer-to-peer calendar (no server). Released for
+Linux (deb, rpm), Windows (NSIS) and Android (arm64 APK). `main` holds the
+released code; pushing `windows` or a `v*` tag starts the Windows CI build.
 
 ## Stack
 - Shell: Rust + Tauri 2 (`src-tauri/`); tray, options window, mDNS (mdns-sd,

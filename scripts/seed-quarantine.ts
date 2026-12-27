@@ -10,11 +10,12 @@
 //     seeded as skipped, so Retry revalidates and APPLIES them (success case)
 //   - odd-indexed rows   = permanently invalid (Retry fails; Delete cases)
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 
 process.env.TIDE_DB_PATH =
-  process.env.TIDE_DB_PATH ?? "/home/skins/tide/data/calendar.db";
+  process.env.TIDE_DB_PATH ?? join(import.meta.dirname, "..", "data", "calendar.db");
 process.env.TIDE_DATA_DIR =
-  process.env.TIDE_DATA_DIR ?? "/home/skins/tide/data";
+  process.env.TIDE_DATA_DIR ?? join(import.meta.dirname, "..", "data");
 
 const COUNT = Math.max(1, Number(process.argv[2] ?? 6));
 
