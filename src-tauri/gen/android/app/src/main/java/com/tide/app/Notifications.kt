@@ -35,7 +35,8 @@ object Notifications {
             ctx, 0, ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: Intent(),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        nm.notify(id, Notification.Builder(ctx, channel).setSmallIcon(android.R.drawable.ic_dialog_info)
+        nm.notify(id, Notification.Builder(ctx, channel).setSmallIcon(R.drawable.ic_notification)
+            .setColor(ctx.getColor(R.color.notification_accent))
             .setContentTitle(title).setContentText(body).setContentIntent(open).setAutoCancel(true).build())
         return true
     }
