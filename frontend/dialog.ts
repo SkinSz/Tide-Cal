@@ -25,7 +25,7 @@ import {
   type SeriesRow,
 } from "./store.ts";
 import { getSelectedDate, returnFocusToGridIfLost } from "./calendar.ts";
-import { describeRule } from "./recurrence.ts";
+import { CUSTOM_PATTERN, describeRule } from "./recurrence.ts";
 import {
   buildRRule,
   draftFromRule,
@@ -338,7 +338,7 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
     if (fixed) {
       const words = describeRule(currentSeries.recurrenceRule);
       // describeRule falls back to the raw rule text; never show that to the user.
-      const said = words === currentSeries.recurrenceRule ? "Repeats in a custom pattern" : words;
+      const said = words === currentSeries.recurrenceRule ? CUSTOM_PATTERN : words;
       fixed.textContent = `${said}. This pattern can't be changed here; Tide keeps it as it is.`;
       fixed.hidden = false;
     }

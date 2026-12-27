@@ -230,12 +230,13 @@ function daySection(day: Date, items: DayItem[], st: PhoneState, emptyText: stri
 
 function comingUp(st: PhoneState): HTMLElement {
   const box = el("div", "coming-up");
-  for (let i = 0; i < st.comingUpDays; i++) {
+  for (let i = 0; i < Math.max(1, st.comingUpDays); i++) {
     const day = addDays(startOfDay(st.selected), i);
     const items = dayItems(st.events, day);
     if (i > 0 && items.length === 0) continue;
     box.appendChild(daySection(day, items, st, `Nothing planned for ${longDay(day)}.`, true));
   }
+  if (st.comingUpDays === 0) return box; // switched off in Options: the selected day only
   const until = addDays(startOfDay(st.selected), st.comingUpDays - 1);
   // The year appears when the date is in another year than today (the same rule as the period label).
   const untilText = until.toLocaleDateString(uiLocale(), {

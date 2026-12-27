@@ -9,6 +9,7 @@ import { expandOccurrences } from "../src/domain/recurrence_conflicts.ts";
 import { msFromWallId, baseStartWall } from "../src/domain/wall_time.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
 import { uiLocale } from "./device-label.ts";
+import { comingUpOn, lsRead, lsWrite } from "./local_choices.ts";
 import { isPhone } from "./phone.ts";
 import { addDays, dayName, sameDay, startOfDay, startOfWeek } from "./day_math.ts";
 
@@ -60,9 +61,12 @@ export function getSelectedDate(): Date {
 }
 
 export function setViewMode(m: ViewMode): void {
+  const shownMode = mode;
   mode = m;
   comingUpDays = COMING_UP_STEP_DAYS;
   if (isPhone()) {
+    const box = document.getElementById("calendar-grid");
+    if (box && m !== shownMode) box.scrollTop = 0; // the other view starts at its top, not where this list was
     lsWrite(VIEW_KEY, m); // desktop keeps its own habit: it starts on Month
     current = new Date(selectedDate); // the period shown must hold the selected day (DC-29 4.8c, 4.4h)
   }
@@ -72,20 +76,6 @@ export function setViewMode(m: ViewMode): void {
 // DC-29 4.4g: the phone keeps the chosen view for the next start.
 const VIEW_KEY = "tide.view_mode";
 const FIRST_START_KEY = "tide.first_start_card_hidden";
-function lsRead(key: string): string | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-function lsWrite(key: string, value: string): void {
-  try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
-  } catch {
-    /* non-fatal: the choice is only remembered for this run */
-  }
-}
 if (isPhone() && lsRead(VIEW_KEY) === "week") mode = "week";
 
 /** How many days the phone's coming-up list covers (DC-29 4.7f). */
@@ -96,6 +86,29 @@ export function setPhoneHooks(hooks: { pairedCount: () => Promise<number> }): vo
   phoneHooks = hooks;
 }
 
+/** Phone: show the month of `target` with the same day number selected, clamped to the month length. */
+function selectInMonth(target: Date): void {
+  const last = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  target.setDate(Math.min(selectedDate.getDate(), last));
+  selectedDate = startOfDay(target);
+  current = startOfMonth(target);
+}
+
+/** The month the month list marks, in the year the label shows (a week over New Year: the year it ends in). */
+export function shownMonth(): { year: number; month: number } {
+  const d = mode === "month" ? current : addDays(startOfWeek(current), 6);
+  return { year: d.getFullYear(), month: d.getMonth() };
+}
+
+/** Jump the month view to a month (the caller has switched to the month view). */
+export function goToMonth(year: number, month: number): void {
+  comingUpDays = COMING_UP_STEP_DAYS;
+  const target = new Date(year, month, 1);
+  if (isPhone()) selectInMonth(target);
+  else current = target;
+  void render();
+}
+
 export function navigate(dir: -1 | 1 | 0): void {
   comingUpDays = COMING_UP_STEP_DAYS;
   if (dir === 0) {
@@ -104,11 +117,7 @@ export function navigate(dir: -1 | 1 | 0): void {
   } else if (isPhone()) {
     // DC-29 4.8c: the selected day follows the period, so the list never shows a day outside it.
     if (mode === "month") {
-      const target = new Date(selectedDate.getFullYear(), selectedDate.getMonth() + dir, 1);
-      const last = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
-      target.setDate(Math.min(selectedDate.getDate(), last));
-      selectedDate = startOfDay(target);
-      current = new Date(target.getFullYear(), target.getMonth(), 1);
+      selectInMonth(new Date(selectedDate.getFullYear(), selectedDate.getMonth() + dir, 1));
     } else {
       selectedDate = startOfDay(addDays(selectedDate, dir * 7));
       current = addDays(current, dir * 7);
@@ -1321,7 +1330,7 @@ async function renderPhone(root: HTMLElement): Promise<void> {
   let rangeEnd = addDays(days[days.length - 1]!, 1);
   if (mode === "month") {
     // The coming-up list may reach past the grid (and the selected day may lie before it).
-    const listEnd = addDays(startOfDay(selectedDate), comingUpDays);
+    const listEnd = addDays(startOfDay(selectedDate), comingUpOn() ? comingUpDays : 1);
     if (listEnd > rangeEnd) rangeEnd = listEnd;
     if (selectedDate < rangeStart) rangeStart = startOfDay(selectedDate);
   }
@@ -1352,7 +1361,7 @@ async function renderPhone(root: HTMLElement): Promise<void> {
     fmtTime,
     editingOff: isEditingOff(),
     editingOffReason: EDITING_OFF_LINE,
-    comingUpDays,
+    comingUpDays: comingUpOn() ? comingUpDays : 0,
     pairedCount,
     firstStartCardHidden: lsRead(FIRST_START_KEY) === "1",
     iconRepeat: ICON_REPEAT,

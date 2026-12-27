@@ -35,7 +35,12 @@ export class FCustomEvent extends FEvent {}
 abstract class FNode {
   parentNode: FEl | null = null;
   listeners = new Map<string, Listener[]>();
-  addEventListener(type: string, fn: Listener): void {
+  captures = new Map<string, Listener[]>();
+  addEventListener(type: string, fn: Listener, capture?: unknown): void {
+    if (capture === true) {
+      this.captures.set(type, [...(this.captures.get(type) ?? []), fn]);
+      return;
+    }
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
   }
   removeEventListener(type: string, fn: Listener): void {
@@ -43,6 +48,9 @@ abstract class FNode {
   }
   dispatchEvent(e: FEvent): boolean {
     e.target = this;
+    const path: FNode[] = [];
+    for (let n: FNode | null = this; n; n = n.parentNode) path.unshift(n);
+    for (const n of path) if (!e.stopped) for (const fn of n.captures.get(e.type) ?? []) fn(e);
     for (let n: FNode | null = this; n && !e.stopped; n = n.parentNode) {
       for (const fn of [...(n.listeners.get(e.type) ?? [])]) fn(e);
       if (!e.bubbles) break;
@@ -438,10 +446,12 @@ export function installDom(width = 360): PhoneEnv {
   const store = new Map<string, string>();
   const mqListeners: Array<() => void> = [];
   let coarse = false;
+  const winListeners: Array<[string, Listener]> = [];
   const win: Record<string, unknown> = {
     innerWidth: width,
     innerHeight: 800,
-    addEventListener() {},
+    addEventListener: (t: string, fn: Listener) => void winListeners.push([t, fn]),
+    dispatchEvent: (e: FEvent) => winListeners.forEach(([t, fn]) => t === e.type && fn(e)),
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
   };

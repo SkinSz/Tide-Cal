@@ -1,5 +1,6 @@
 // Tide app-shell entry: toolbar wiring + calendar render loop.
-import { getViewMode, isDragging, navigate, render, setPhoneHooks, setViewMode } from "./calendar.ts";
+import { getViewMode, goToMonth, isDragging, navigate, render, setPhoneHooks, setViewMode, shownMonth } from "./calendar.ts";
+import { initMonthMenu } from "./month_menu.ts";
 import { initDialog } from "./dialog.ts";
 import { initConflicts } from "./conflicts.ts";
 import { initDataRefresh } from "./data_refresh.ts";
@@ -122,7 +123,7 @@ function wire(id: string, fn: () => void): void {
 // ever detect that case (tray build failure logged by the shell), re-add
 // these two buttons behind that runtime condition.
 // Single-key shortcuts for the calendar. Ignored while typing in a field,
-// with a modifier held, or while a dialog or the menu drawer is open, so they
+// with a modifier held, or while a dialog, the menu drawer or the month list is open, so they
 // never steal a keystroke meant for something else.
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
@@ -130,6 +131,7 @@ document.addEventListener("keydown", (e) => {
   if (t && (t.closest?.("input, textarea, select, [contenteditable]"))) return;
   if (document.querySelector("dialog[open]")) return;
   if (document.getElementById("menu-drawer")?.hidden === false) return;
+  if (document.getElementById("month-menu")) return;
   const click = (id: string) => document.getElementById(id)?.click();
   switch (e.key) {
     case "t": case "T": click("btn-today"); break;
@@ -148,6 +150,14 @@ wire("btn-next", () => navigate(1));
 wire("btn-today", () => navigate(0));
 wire("btn-month", () => setMode("month"));
 wire("btn-week", () => setMode("week"));
+
+initMonthMenu({
+  shown: shownMonth,
+  go: (year, month) => {
+    if (getViewMode() !== "month") setMode("month");
+    goToMonth(year, month);
+  },
+});
 
 function setMode(m: "month" | "week"): void {
   setViewMode(m);
@@ -194,6 +204,7 @@ initPhone({
   setMode,
   navigate,
   closeDrawer,
+  newEvent: () => document.getElementById("btn-new")?.click(),
   render: () => void render(),
 });
 // Words such as "Today" and "Tomorrow" follow the device date: redraw after midnight.

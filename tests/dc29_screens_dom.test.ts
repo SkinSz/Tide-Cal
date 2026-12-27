@@ -138,7 +138,7 @@ async function boot(width = 360, o: { pairedRows?: Array<ReturnType<typeof peerR
   pd.initPairedDevices();
   se.initSyncErrors();
   phone.initPhone({
-    getMode: () => "month", setMode: () => {}, navigate: () => {}, closeDrawer: menu.closeDrawer, render: () => {},
+    getMode: () => "month", setMode: () => {}, navigate: () => {}, closeDrawer: menu.closeDrawer, newEvent: () => {}, render: () => {},
     syncNow: syncNow.syncNow, notify: io.showSnackbar,
   });
   await flush();
@@ -738,12 +738,12 @@ const radio = (key: string, value: string): FEl & { checked: boolean } =>
   env.doc.querySelectorAll("#options-body input").find((i) => (i as unknown as { name: string; value: string }).name === `opt-${key}` && (i as unknown as { value: string }).value === value) as FEl & { checked: boolean };
 
 describe("TR-16: Options as a screen", () => {
-  test("TR-16 only Look, Time format, Date & number format, Notifications, Reminders, About; no follow-system, tuning, tray or autostart", async () => {
+  test("TR-16 only Look, Time format, Date & number format, Notifications, Upcoming appointments, Swipe to Week view, Reminders, About; no follow-system, tuning, tray or autostart", async () => {
     await boot();
     $("menu-options").click();
     await flush();
     expect($("options-dialog").open).toBe(true);
-    expect(env.doc.querySelectorAll("#options-body h3").map((h) => text(h))).toEqual(["Look", "Time format", "Date & number format", "Notifications", "Reminders", "About"]);
+    expect(env.doc.querySelectorAll("#options-body h3").map((h) => text(h))).toEqual(["Look", "Time format", "Date & number format", "Notifications", "Upcoming appointments", "Swipe to Week view", "Reminders", "About"]);
     const all = text($("options-dialog"));
     expect(all).not.toMatch(/follow|automatic|tray|Start Tide with|Wait before syncing|Background check|Save|Cancel/i);
     expect(env.doc.getElementById("opt-sync-debounce")).toBeNull();
@@ -765,6 +765,30 @@ describe("TR-16: Options as a screen", () => {
     expect(count("open_notification_settings")).toBe(1);
   });
 
+  test("the two calendar choices are kept on this phone, not in the shell's settings, and redraw the calendar at once", async () => {
+    await boot();
+    $("menu-options").click();
+    await flush();
+    let redraws = 0;
+    env.doc.addEventListener("tide:refresh", () => redraws++);
+    for (const [key, value] of [["tide.coming_up", "off"], ["tide.week_side", "left"]] as const) {
+      const r = radio(key, value);
+      r.checked = true;
+      r.dispatchEvent(new FEvent("change"));
+    }
+    await flush();
+    expect([env.store.get("tide.coming_up"), env.store.get("tide.week_side"), redraws]).toEqual(["off", "left", 2]);
+    expect(count("set_settings")).toBe(0);
+    const keep = localStorage.setItem;
+    localStorage.setItem = () => { throw new Error("full"); };
+    const on = radio("tide.coming_up", "on");
+    on.checked = true;
+    on.dispatchEvent(new FEvent("change"));
+    await flush();
+    localStorage.setItem = keep;
+    expect($("options-error").hidden).toBe(false);
+    expect(radio("tide.coming_up", "off").checked).toBe(true); // shows what is really stored
+  });
   test("TR-16 choosing Light sets data-theme and stores it at once, without a Save button, and keeps the other saved values", async () => {
     await boot();
     $("menu-options").click();

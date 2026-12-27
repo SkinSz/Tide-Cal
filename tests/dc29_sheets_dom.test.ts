@@ -68,7 +68,7 @@ async function boot(o: { events?: Ev[]; series?: unknown[]; width?: number } = {
   back.initBack();
   dialog.initDialog();
   sheets.initSheets();
-  phone.initPhone({ getMode: cal.getViewMode, setMode: (m) => cal.setViewMode(m), navigate: cal.navigate, closeDrawer: menu.closeDrawer, render: () => void cal.render() });
+  phone.initPhone({ getMode: cal.getViewMode, setMode: (m) => cal.setViewMode(m), navigate: cal.navigate, closeDrawer: menu.closeDrawer, newEvent: () => {}, render: () => void cal.render() });
   document.addEventListener("tide:refresh", () => void cal.render());
   await cal.render();
   const $ = (id: string) => env.doc.getElementById(id)!;

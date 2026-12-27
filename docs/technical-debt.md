@@ -1551,3 +1551,9 @@ Count per status:
 - **Title:** DC-29 4.17a wants a reminder status line in Options at all times. The page shows a line (and the button) only when notifications are off or exact alarms are not allowed; with both allowed it shows only "Reminders arrive as notifications on this phone."
 - **Priority:** 1/10 — LOW (nothing is wrong in that state)
 - **Status:** OPEN.
+
+## TD-175 — A repeat rule that ends at a time can stop one day off
+- **ID:** TD-175
+- **Title:** For a stored rule whose UNTIL has a time in UTC, the calendar uses the date digits as written, while the text under the appointment shows the local date. When local midnight lies between the two, the last date drawn is one day before or after the one named (example: daily 00:30 in Berlin, `UNTIL=20261004T223000Z`: the text says 5 Oct, the last one drawn is 4 Oct). The text is right. Rules built in Tide and rules from the current import end on a plain date and are not affected. Place: `src/domain/recurrence_conflicts.ts`.
+- **Priority:** 2/10 — LOW (only rules stored with a time, and only around midnight)
+- **Status:** OPEN.

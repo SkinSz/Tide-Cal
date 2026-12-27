@@ -8,8 +8,9 @@
 // Design rules:
 //   - Plain-language rendering covers ONLY the common cases
 //     (FREQ=DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL, BYDAY). Anything else —
-//     unknown params (COUNT/UNTIL/BYSETPOS/...), unparsable strings — falls
-//     back to the RAW RRULE string. We never misrepresent a rule.
+//     unknown params (BYSETPOS/...), unparsable strings — falls back to the
+//     RAW RRULE string, which callers replace by CUSTOM_PATTERN before the
+//     user sees it. We never misrepresent a rule.
 //   - Pure functions, DOM-free, so vitest (node env) can cover them
 //     directly (tests/recurrence_ui.test.ts) like conflicts_ui.ts.
 
@@ -139,14 +140,36 @@ export function parseRRule(rule: string): RRuleParts | null {
   };
 }
 
+/** Shown in place of a rule that cannot be put into words; the raw rule text is never shown to the user. */
+export const CUSTOM_PATTERN = "Repeats in a custom pattern";
+
+/**
+ * UNTIL with a time (rules made by other programs) as the local date it falls on. For
+ * display only: parseRRule keeps refusing this form, so the editor never rewrites such a rule.
+ */
+function untilAsLocalDate(rule: string): string {
+  return rule.replace(/((?:^|;)UNTIL=)(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)(Z?)(?=;|$)/i, (all, key, y, mo, d, h, mi, s, z) => {
+    if (!z) return `${key}${y}${mo}${d}`;
+    const t = new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s));
+    if (Number.isNaN(t.getTime()) || t.getUTCDate() !== +d) return all; // not a real date
+    return `${key}${t.getFullYear()}${String(t.getMonth() + 1).padStart(2, "0")}${String(t.getDate()).padStart(2, "0")}`;
+  });
+}
+
 /**
  * Plain-language rendering of an RRULE ("Repeats weekly on Monday").
  * Falls back to the RAW rule string verbatim for anything not in the
  * supported common subset — the display must never misrepresent a rule.
  */
 export function describeRule(rule: string): string {
-  const parts = parseRRule(rule);
-  if (!parts) return rule; // raw fallback, byte-identical
+  const count = /(?:^|;)COUNT=([1-9]\d*)(?=;|$)/i.exec(rule)?.[1];
+  const parts = parseRRule(untilAsLocalDate(count ? rule.replace(/(^|;)COUNT=\d+/i, "").replace(/^;/, "") : rule));
+  if (count && parts && !parts.until) return `${describeParts(parts)}, ${count === "1" ? "once" : `${count} times`}`;
+  if (!parts || count) return rule; // raw fallback, byte-identical
+  return describeParts(parts);
+}
+
+function describeParts(parts: RRuleParts): string {
   const freq = FREQ_LABEL[parts.freq];
   const plural: Record<RRuleParts["freq"], string> = {
     DAILY: "days",
@@ -177,7 +200,8 @@ export function recurrenceBadge(info: SeriesInfo): {
   tooltip: string;
   hasOverride: boolean;
 } {
-  const ruleText = describeRule(info.rule);
+  const words = describeRule(info.rule);
+  const ruleText = words === info.rule ? CUSTOM_PATTERN : words;
   const changed = info.overrides.filter((o) => !o.cancelled).length;
   const cancelled = info.overrides.filter((o) => o.cancelled).length;
   let tooltip = `Recurring — ${ruleText}`;

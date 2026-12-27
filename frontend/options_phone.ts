@@ -3,12 +3,13 @@
 // to validate, so nothing to lose when Back is pressed). The sync tuning, the tray and the autostart choices are not
 // shown: the phone's schedule is fixed by the product and it has neither a tray nor an autostart.
 import { loadAbout, readGeneralChoices, saveGeneralChoice, type GeneralKey } from "./options.ts";
+import { COMING_UP_KEY, comingUpOn, lsWrite, WEEK_SIDE_KEY, weekSide } from "./local_choices.ts";
 import { refreshReminderHint } from "./reminder_permission.ts";
 
 const $ = (id: string): HTMLElement | null => document.getElementById(id);
 
-interface Group {
-  key: GeneralKey;
+interface Group<K extends string = GeneralKey> {
+  key: K;
   title: string;
   choices: Array<[value: string, label: string]>;
   hint: string;
@@ -41,6 +42,27 @@ export const OPTION_GROUPS: Group[] = [
   },
 ];
 
+/** Choices of the calendar page itself, kept on this phone. */
+export const LOCAL_GROUPS: Group<typeof COMING_UP_KEY | typeof WEEK_SIDE_KEY>[] = [
+  {
+    key: COMING_UP_KEY,
+    title: "Upcoming appointments",
+    choices: [["on", "On"], ["off", "Off"]],
+    hint: "Month view also lists the appointments of the days after the selected day. Off: only the selected day.",
+  },
+  {
+    key: WEEK_SIDE_KEY,
+    title: "Swipe to Week view",
+    choices: [["right", "Week is on the right"], ["left", "Week is on the left"]],
+    hint: "Swipe over the appointments below the calendar to move between Month and Week view.",
+  },
+];
+
+async function saveLocalChoice(key: string, value: string): Promise<void> {
+  if (!lsWrite(key, value)) throw new Error("the phone refused to store it");
+  document.dispatchEvent(new Event("tide:refresh"));
+}
+
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -55,7 +77,7 @@ function showError(text: string): void {
   box.hidden = text === "";
 }
 
-function group(g: Group, current: string): HTMLElement {
+function group<K extends string>(g: Group<K>, current: string, save: (key: K, value: string) => Promise<unknown>): HTMLElement {
   const sec = el("section", "opt-section");
   const h = el("h3", "", g.title);
   h.id = `opt-h-${g.key}`;
@@ -71,12 +93,10 @@ function group(g: Group, current: string): HTMLElement {
     input.checked = value === current;
     input.addEventListener("change", () => {
       if (!input.checked) return;
-      const stored = g.key === "general_notify_attention" ? value === "on" : value;
-      saveGeneralChoice(g.key, stored).then(
+      save(g.key, value).then(
         () => showError(""),
         (err) => {
-          showError(`Could not save this choice: ${String(err)}`);
-          void fill(); // show what is really stored
+          void fill(`Could not save this choice: ${String(err)}`); // show what is really stored
         },
       );
     });
@@ -115,12 +135,14 @@ function reminderHintBox(): HTMLElement {
   return box;
 }
 
-/** (Re)build the page from what the shell has stored. */
-async function fill(): Promise<void> {
+const saveGeneral = (key: GeneralKey, value: string): Promise<unknown> =>
+  saveGeneralChoice(key, key === "general_notify_attention" ? value === "on" : value);
+
+/** (Re)build the page from what is stored; `failed` is an error to show on it. */
+async function fill(failed = ""): Promise<void> {
   const body = $("options-body");
   if (!body) return;
   let now: Record<GeneralKey, string> = { general_theme: "dark", general_time_format: "24h", general_locale: "system", general_notify_attention: "on" };
-  let failed = "";
   try {
     const c = await readGeneralChoices();
     now = { ...c, general_notify_attention: c.general_notify_attention ? "on" : "off" } as Record<GeneralKey, string>;
@@ -136,7 +158,10 @@ async function fill(): Promise<void> {
     el("p", "", "Reminders arrive as notifications on this phone."),
     reminderHintBox(),
   );
-  body.replaceChildren(err, ...OPTION_GROUPS.map((g) => group(g, now[g.key])), reminders, about());
+  body.replaceChildren(err, ...OPTION_GROUPS.map((g) => group(g, now[g.key], saveGeneral)),
+    group(LOCAL_GROUPS[0]!, comingUpOn() ? "on" : "off", saveLocalChoice),
+    group(LOCAL_GROUPS[1]!, weekSide(), saveLocalChoice),
+    reminders, about());
   showError(failed);
   void refreshReminderHint("opt-remind-hint", true, true);
   void loadAbout();

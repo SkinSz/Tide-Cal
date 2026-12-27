@@ -4,6 +4,7 @@
 // was open: the shell then leaves the app. Slice 6a knows the dialogs of the
 // desktop UI and the drawer; the later screens add their own rows here.
 import { closeDrawer, isDrawerOpen } from "./menu.ts";
+import { closeMonthMenu } from "./month_menu.ts";
 
 /**
  * The topmost open dialog. The small questions (a file from another app, the import result, the scope question) sit
@@ -32,6 +33,7 @@ export function handleBack(): boolean {
     timeMenu.remove();
     return true;
   }
+  if (closeMonthMenu(true)) return true;
   const dlg = topDialog();
   if (dlg) {
     closeLikeBack(dlg);

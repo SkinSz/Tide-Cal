@@ -85,6 +85,8 @@
   }
   #toolbar #cal-label {
     flex: 1 1 0;
+    display: flex;
+    align-items: center; /* it is 48 dp high as a control; the text stays in line with the buttons */
     min-width: min-content; /* replaces the desktop 170px minimum, which pushed the Next arrow to a second line; a word never breaks */
     margin: 0;
     padding: 0 4px;
@@ -1258,6 +1260,10 @@
     z-index: 60;
     border-radius: 12px 12px 0 0;
     padding: 0 0 calc(var(--safe-bottom) + var(--inset-ime));
+  }
+  #month-menu .time-option {
+    padding: 0 16px;
+    font-size: 1rem;
   }
   .time-option {
     min-height: 48px;

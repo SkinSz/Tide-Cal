@@ -39,8 +39,8 @@ describe("TR-1: one breakpoint, desktop rules unchanged", () => {
     for (const css of [desktopCss, optionsCss]) expect(css).not.toMatch(/@media[^{]*(min|max)-width/);
   });
 
-  test("the desktop rules are the ones from before DC-29, plus the QR pairing rules of 2026-12-25 and the scan screen of 2026-12-27 (only hover wrapping differs)", () => {
-    expect(sha(unwrapHover(desktopCss))).toBe("8e03b37b0b0450d45552d7afe1f83dc07c58f713abf8f9fc04e5e159d035a720");
+  test("the desktop rules are the ones from before DC-29, plus the QR pairing rules of 2026-12-25 the scan screen and the month list of 2026-12-27 (only hover wrapping differs)", () => {
+    expect(sha(unwrapHover(desktopCss))).toBe("0421b3deb0649c65e73bce6f2fd39cd4b49e5d536df96d500af13b0dbae07d43");
     expect(sha(unwrapHover(optionsCss))).toBe("a49ec44061bbe88ebb82fc1c612314a522b78208b6c88bb4823190ce9bac47a8");
   });
 

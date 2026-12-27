@@ -3,6 +3,8 @@
 // The desktop DOM is the starting point; this file only moves existing
 // elements and puts every one of them back when the window grows again.
 
+import { weekSide } from "./local_choices.ts";
+
 /** The one breakpoint (4.1). style.css and phone.css carry the same text; a test keeps them equal. */
 export const PHONE_MQ = "(max-width: 599px), (pointer: coarse) and (max-height: 499px)";
 
@@ -26,6 +28,11 @@ export function swipeStep(sx: number, sy: number, ex: number, ey: number, screen
   if (Math.abs(dx) >= SWIPE_MIN_DP && Math.abs(dx) >= SWIPE_RATIO * Math.abs(dy)) return dx < 0 ? 1 : -1;
   return 0;
 }
+
+// --- double tap on a day (4.5f) ---------------------------------------------
+
+export const DOUBLE_TAP_MS = 350;
+export const DOUBLE_TAP_DP = 24;
 
 // --- pull down to sync (4.15g) ---------------------------------------------
 
@@ -79,7 +86,6 @@ export function applyChrome(on: boolean): void {
       newBtn.setAttribute("aria-label", "New event");
     }
     label?.setAttribute("aria-live", "polite");
-    label?.setAttribute("tabindex", "-1"); // focus lands here when the control that opened a sheet is gone (4.21c)
     const exp = $("menu-export");
     if (exp) exp.textContent = "Share calendar file…";
     for (const id of SUB_LINES) {
@@ -96,7 +102,6 @@ export function applyChrome(on: boolean): void {
     $("btn-next")?.setAttribute("aria-label", "Next");
     label?.removeAttribute("aria-live");
     label?.removeAttribute("aria-label");
-    label?.removeAttribute("tabindex");
     if (newBtn) {
       newBtn.textContent = "+ New event";
       newBtn.removeAttribute("aria-label");
@@ -111,6 +116,10 @@ export function applyChrome(on: boolean): void {
   if (status) status.hidden = !on;
   const view = $("menu-view");
   if (view) view.hidden = !on;
+  // Import and export: under Sync & settings on the phone, above it on the desktop (owner 2026-12-27).
+  const data = $("menu-data");
+  const sync = $("btn-devices")?.closest(".menu-section");
+  if (data && sync) sync.parentElement?.insertBefore(data, on ? sync.nextSibling : sync);
   const row = $("attention-row");
   if (row) row.hidden = true;
   document.documentElement.dataset.phone = on ? "1" : "0";
@@ -144,6 +153,8 @@ export interface PhoneHooks {
   setMode: (m: "month" | "week") => void;
   navigate: (dir: -1 | 1) => void;
   closeDrawer: () => void;
+  /** Opens the new appointment form for the selected day. */
+  newEvent: () => void;
   render: () => void;
   /** Pull down to sync: starts Sync now (or joins the run that is going) and resolves with the status text afterwards. */
   syncNow?: () => Promise<string>;
@@ -173,16 +184,34 @@ export function initPhone(hooks: PhoneHooks): void {
     });
   }
 
-  // Swipe on the month grid or the week strip only (4.8b). The lists never change the period.
+  // A second fast tap at the same place opens a new appointment for the day of the first tap (4.5f). The first tap redraws
+  // the calendar and can show another month, so what lies under the finger by then does not count, and the browser
+  // never reports a double click. Keyboard and screen reader clicks (detail 0) are never a double tap.
+  let tap: { x: number; y: number; t: number } | null = null;
+  $("calendar-grid")?.addEventListener("click", (ev) => {
+    const e = ev as MouseEvent;
+    const first = tap;
+    tap = null;
+    if (!isPhone() || e.detail === 0) return;
+    if (first && e.timeStamp - first.t <= DOUBLE_TAP_MS && Math.abs(e.clientX - first.x) <= DOUBLE_TAP_DP && Math.abs(e.clientY - first.y) <= DOUBLE_TAP_DP) {
+      e.stopPropagation();
+      hooks.newEvent();
+      return;
+    }
+    if ((e.target as HTMLElement | null)?.closest?.(".pday")) tap = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+  }, true);
+
+  // Swipe: on the month grid or the week strip it changes the period (4.8b), on the list below them the view (4.8e).
   const root = $("calendar-grid");
   let start: TouchLike | null = null;
+  let onList = false;
   root?.addEventListener("touchstart", (e) => {
     start = null;
     const t = e.target as HTMLElement | null;
     if (!isPhone() || !t?.closest) return;
     if (t.closest("input, select, textarea, [contenteditable]")) return;
-    if (!t.closest(".phone-grid, .phone-strip")) return;
     if (document.querySelector("dialog[open]")) return;
+    onList = !t.closest(".phone-grid, .phone-strip, .phone-weekdays");
     start = firstTouch(e, "touches") ?? null;
   });
   root?.addEventListener("touchend", (e) => {
@@ -191,7 +220,11 @@ export function initPhone(hooks: PhoneHooks): void {
     const end = firstTouch(e, "changedTouches");
     if (!s || !end) return;
     const step = swipeStep(s.clientX, s.clientY, end.clientX, end.clientY, window.innerWidth);
-    if (step !== 0) hooks.navigate(step);
+    if (step === 0) return;
+    if (!onList) return hooks.navigate(step);
+    // Month and Week lie side by side: moving towards Week from Month opens it, moving back opens Month, nothing else.
+    const towardsWeek = step === (weekSide() === "right" ? 1 : -1);
+    if (towardsWeek !== (hooks.getMode() === "week")) hooks.setMode(towardsWeek ? "week" : "month");
   });
   root?.addEventListener("touchcancel", () => {
     start = null;

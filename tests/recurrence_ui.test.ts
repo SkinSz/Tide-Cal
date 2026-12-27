@@ -184,14 +184,20 @@ describe("describeRule — raw fallback for exotic/unknown rules", () => {
     expect(describeRule(rule)).toBe(rule);
   });
 
-  test("COUNT param falls back to raw", () => {
-    const rule = "FREQ=DAILY;COUNT=10";
-    expect(describeRule(rule)).toBe(rule);
+  test("COUNT is said in words; together with an unknown key it stays raw", () => {
+    expect(describeRule("FREQ=DAILY;COUNT=10")).toBe("Repeats daily, 10 times");
+    expect(describeRule("COUNT=3;FREQ=WEEKLY;BYDAY=MO")).toBe("Repeats weekly on Monday, 3 times");
+    for (const rule of ["FREQ=MONTHLY;BYDAY=2MO;COUNT=10", "FREQ=DAILY;COUNT=0", "FREQ=DAILY;COUNT=3;UNTIL=20261231"]) expect(describeRule(rule)).toBe(rule);
   });
 
-  test("UNTIL param falls back to raw", () => {
-    const rule = "FREQ=WEEKLY;BYDAY=WE;UNTIL=20261231T000000Z";
-    expect(describeRule(rule)).toBe(rule);
+  test("UNTIL with a time is said as the local date it falls on; the editor still refuses to rewrite such a rule", () => {
+    const rule = "FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20271231T120000Z";
+    expect(describeRule(rule)).toBe("Repeats weekly on Tuesday, Thursday, until 31 Dec 2027");
+    expect(describeRule("FREQ=DAILY;UNTIL=20261005T235959")).toBe("Repeats daily, until 5 Oct 2026");
+    const late = new Date(Date.UTC(2026, 9, 5, 23, 30)); // the day after in Berlin, the same day in London
+    expect(describeRule("FREQ=DAILY;UNTIL=20261005T233000Z")).toBe(`Repeats daily, until ${late.getDate()} Oct 2026`);
+    expect(describeRule("FREQ=DAILY;UNTIL=20260231T120000Z")).toBe("FREQ=DAILY;UNTIL=20260231T120000Z");
+    expect(parseRRule(rule)).toBeNull();
   });
 
   test("ordinal BYDAY (2MO) falls back to raw — qualifier never dropped", () => {
@@ -298,10 +304,10 @@ describe("recurrenceBadge / overrideMarker — grid surfacing", () => {
     expect(overrideMarker(info({}))).toBe("");
   });
 
-  test("exotic rule tooltip shows the RAW RRULE string", () => {
+  test("a rule that cannot be put into words never shows its raw text", () => {
     const rule = "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=2";
     const b = recurrenceBadge(info({ rule }));
-    expect(b.tooltip).toBe(`Recurring — ${rule}`);
+    expect(b.tooltip).toBe("Recurring — Repeats in a custom pattern");
   });
 
   test("overrides surface a changed-occurrence marker", () => {

@@ -28,7 +28,7 @@
       <button id="btn-prev" title="Previous (Page Up)" aria-label="Previous">‹</button>
       <button id="btn-today" title="Today (T)">Today</button>
       <button id="btn-next" title="Next (Page Down)" aria-label="Next">›</button>
-      <h1 id="cal-label"></h1>
+      <h1 id="cal-label" role="button" tabindex="0" title="Choose a month" aria-haspopup="menu" aria-expanded="false"></h1>
       <span class="spacer"></span>
       <button id="sync-status" class="sync-status" hidden></button>
       <button id="btn-conflicts" title="No unresolved conflicts" hidden>
@@ -66,7 +66,7 @@
         <button type="button" id="view-month" role="radio" aria-checked="true">Month</button>
         <button type="button" id="view-week" role="radio" aria-checked="false">Week</button>
       </div>
-      <div class="menu-section">
+      <div class="menu-section" id="menu-data">
         <h3>Calendar data</h3>
         <button id="menu-import" title="Add appointments from a calendar file (.ics)">
           Import calendar file…

@@ -908,3 +908,20 @@ dialog label.check select { padding-right: 26px; }
 .scan-body button { width: 100%; }
 /* The square is exactly the part of the camera picture that is read. */
 #scan-video { width: min(100%, 60dvh); aspect-ratio: 1; align-self: center; object-fit: cover; background: #000; border-radius: 8px; }
+
+/* The month list under the period label (phone and desktop). */
+#cal-label { cursor: pointer; }
+#month-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 2px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+#month-menu .time-option { font-size: 0.85rem; padding: 5px 12px; }

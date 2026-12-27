@@ -31,6 +31,7 @@ interface Boot {
   stored?: Record<string, string>;
   paired?: number;
 }
+const newEvents: string[] = [];
 async function boot(o: Boot = {}) {
   vi.resetModules();
   env = installDom(o.width ?? 360);
@@ -54,8 +55,12 @@ async function boot(o: Boot = {}) {
     setMode: (m) => cal.setViewMode(m),
     navigate: cal.navigate,
     closeDrawer: menu.closeDrawer,
+    newEvent: () => newEvents.push(cal.getSelectedDate().toDateString()),
     render: () => void cal.render(),
   });
+  newEvents.length = 0;
+  const months = await import("../frontend/month_menu.ts");
+  months.initMonthMenu({ shown: cal.shownMonth, go: (y, m) => { if (cal.getViewMode() !== "month") cal.setViewMode("month"); cal.goToMonth(y, m); } });
   await cal.render();
   const $ = (id: string) => env.doc.getElementById(id)!;
   return { cal, phone, menu, back, doc: env.doc, $ };
@@ -252,6 +257,150 @@ describe("TR-6: day list rows", () => {
   });
 });
 
+describe("owner 2026-12-27: usability batch", () => {
+  const swipe = (sel: string, dx: number) => {
+    const t = env.doc.querySelector(sel)!;
+    touch(t, "touchstart", 200, 500);
+    touch(t, "touchend", 200 + dx, 505);
+  };
+  const tap = (el: FEl, x: number, y: number, t: number, detail = 1) => el.dispatchEvent(new FEvent("click", { clientX: x, clientY: y, timeStamp: t, detail }));
+  const day = (d: string) => env.doc.querySelector(`.pday[data-date="${d}"]`)!;
+
+  test("a swipe on the list moves between Month and Week, Week on the right; at either end nothing happens", async () => {
+    const { cal } = await boot({ events: [timed("a", "Dentist", 0, 9, 0)] });
+    swipe(".coming-up", 90);
+    expect(cal.getViewMode()).toBe("month");
+    env.doc.getElementById("calendar-grid")!.scrollTop = 300;
+    swipe(".day-row", -90);
+    await settle();
+    expect(cal.getViewMode()).toBe("week");
+    expect(env.doc.getElementById("calendar-grid")!.scrollTop).toBe(0);
+    swipe(".week-sections", -90);
+    expect(cal.getViewMode()).toBe("week");
+    swipe(".week-sections", 90);
+    await settle();
+    expect(cal.getViewMode()).toBe("month");
+  });
+  test("with Week on the left the directions are mirrored", async () => {
+    const { cal } = await boot({ stored: { "tide.week_side": "left" } });
+    swipe(".coming-up", -90);
+    expect(cal.getViewMode()).toBe("month");
+    swipe(".coming-up", 90);
+    await settle();
+    expect(cal.getViewMode()).toBe("week");
+    swipe(".week-sections", -90);
+    await settle();
+    expect(cal.getViewMode()).toBe("month");
+  });
+  test("upcoming appointments off: only the selected day is listed", async () => {
+    const events = [timed("a", "Today", 0, 9, 0), timed("b", "Later", 3, 9, 0)];
+    await boot({ events, stored: { "tide.coming_up": "off" } });
+    expect(env.doc.querySelectorAll(".day-section").length).toBe(1);
+    expect(env.doc.querySelectorAll(".day-row").length).toBe(1);
+    expect(env.doc.querySelector(".coming-up-end")).toBeNull();
+    expect(env.doc.querySelector(".coming-up-more")).toBeNull();
+  });
+  test("a fast second tap on a day opens a new appointment for that day; slow, distant or keyboard clicks do not", async () => {
+    await boot();
+    tap(day("2026-12-22"), 100, 300, 1000);
+    tap(day("2026-12-22"), 104, 302, 1200);
+    expect(newEvents).toEqual(["Tue Dec 22 2026"]);
+    await settle();
+    tap(day("2026-12-23"), 100, 300, 2000);
+    tap(day("2026-12-23"), 100, 300, 2600); // slow
+    tap(day("2026-12-24"), 160, 300, 2700); // another day
+    tap(day("2026-12-25"), 200, 300, 5000, 0);
+    tap(day("2026-12-25"), 200, 300, 5100, 0); // keyboard
+    expect(newEvents.length).toBe(1);
+  });
+  test("a double tap on a day of the next month counts for that day, although the grid under the finger has changed", async () => {
+    await boot();
+    tap(day("2027-01-02"), 300, 600, 1000);
+    await settle();
+    expect(env.doc.getElementById("cal-label")!.textContent).toBe("January 2027");
+    tap(day("2027-01-30"), 300, 600, 1250); // what lies at that place now
+    expect(newEvents).toEqual(["Sat Jan 02 2027"]);
+  });
+  const names = () => env.doc.querySelectorAll("#month-menu .time-option").map(text);
+  test("the label lists the months of the year shown; choosing one jumps there and keeps the day number", async () => {
+    const { $, cal } = await boot();
+    $("cal-label").click();
+    expect(names()).toEqual(["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]);
+    expect(text(env.doc.querySelector("#month-menu .picked"))).toBe("December");
+    env.doc.querySelectorAll("#month-menu .time-option")[2]!.click();
+    await settle();
+    expect(env.doc.getElementById("month-menu")).toBeNull();
+    expect($("cal-label").getAttribute("aria-label")).toBe("March 2026");
+    expect(cal.getSelectedDate().toDateString()).toBe("Wed Mar 18 2026");
+    cal.goToMonth(2027, 0);
+    await settle();
+    $("cal-label").click();
+    env.doc.querySelectorAll("#month-menu .time-option")[2]!.click();
+    await settle();
+    expect($("cal-label").getAttribute("aria-label")).toBe("March 2027");
+  });
+  test("from the week view the month list opens the month view; Back and a second tap close the list", async () => {
+    const { $, cal, back } = await boot({ stored: { "tide.view_mode": "week" } });
+    $("cal-label").click();
+    expect(back.handleBack()).toBe(true);
+    expect(env.doc.getElementById("month-menu")).toBeNull();
+    expect($("cal-label").getAttribute("aria-expanded")).toBe("false");
+    $("cal-label").click();
+    $("cal-label").click();
+    expect(env.doc.getElementById("month-menu")).toBeNull();
+    $("cal-label").click();
+    env.doc.querySelectorAll("#month-menu .time-option")[4]!.click();
+    await settle();
+    expect([cal.getViewMode(), $("cal-label").getAttribute("aria-label")]).toEqual(["month", "May 2026"]);
+  });
+  test("the month list: arrow keys go round, Escape, a tap elsewhere, a resize and Tab out of the list close it", async () => {
+    const { $ } = await boot();
+    const list = () => env.doc.getElementById("month-menu");
+    const items = () => env.doc.querySelectorAll("#month-menu .time-option");
+    const reopen = () => { $("cal-label").click(); expect(list()).not.toBeNull(); };
+    reopen();
+    expect(items()[11]!.getAttribute("aria-current")).toBe("true");
+    expect(env.doc.activeElement).toBe(items()[11]);
+    items()[11]!.dispatchEvent(new FEvent("keydown", { key: "ArrowDown", cancelable: true }));
+    expect(env.doc.activeElement).toBe(items()[0]);
+    items()[0]!.dispatchEvent(new FEvent("keydown", { key: "ArrowUp", cancelable: true }));
+    expect(env.doc.activeElement).toBe(items()[11]);
+    items()[11]!.dispatchEvent(new FEvent("focusout", { relatedTarget: items()[3] }));
+    expect(list()).not.toBeNull(); // still inside
+    items()[3]!.dispatchEvent(new FEvent("focusout", { relatedTarget: $("btn-next") }));
+    expect(list()).toBeNull();
+    reopen();
+    env.doc.dispatchEvent(new FEvent("keydown", { key: "Escape", cancelable: true }));
+    expect(list()).toBeNull();
+    expect(env.doc.activeElement).toBe($("cal-label"));
+    reopen();
+    items()[2]!.dispatchEvent(new FEvent("pointerdown"));
+    expect(list()).not.toBeNull();
+    $("calendar-grid").dispatchEvent(new FEvent("pointerdown"));
+    expect(list()).toBeNull();
+    reopen();
+    (globalThis.window as unknown as { dispatchEvent(e: unknown): void }).dispatchEvent(new FEvent("resize"));
+    expect(list()).toBeNull();
+  });
+  test("the month list works on the desktop too: the month changes, the selected day stays", async () => {
+    const { $, cal } = await boot({ width: 1200 });
+    const before = cal.getSelectedDate().toDateString();
+    $("cal-label").click();
+    env.doc.querySelectorAll("#month-menu .time-option")[2]!.click();
+    await settle();
+    expect($("cal-label").textContent).toContain("2026");
+    expect(cal.shownMonth()).toEqual({ year: 2026, month: 2 });
+    expect(cal.getSelectedDate().toDateString()).toBe(before);
+  });
+  test("import and export stand below Devices & sync on the phone, above it on the desktop", async () => {
+    await boot();
+    expect(docOrder(env.doc, ["btn-devices", "menu-options", "menu-import", "menu-export"])).toEqual(["btn-devices", "menu-options", "menu-import", "menu-export"]);
+    env.restore();
+    await boot({ width: 1200 });
+    expect(docOrder(env.doc, ["btn-devices", "menu-import"])).toEqual(["menu-import", "btn-devices"]);
+  });
+});
+
 describe("TR-7: swipe and the selected day after a period change", () => {
   const grid = () => env.doc.querySelector(".phone-grid")!;
   const label = () => env.doc.getElementById("cal-label")!.getAttribute("aria-label");
@@ -278,10 +427,10 @@ describe("TR-7: swipe and the selected day after a period change", () => {
     await settle();
     expect(label()).toBe("December 2026");
   });
-  test("TR-7 over the coming-up list or the week sections nothing happens; the week strip does move the week", async () => {
+  test("TR-7 a swipe on the lists never changes the period; the week strip does move the week", async () => {
     const { cal } = await boot({ events: [timed("a", "Dentist", 0, 9, 0)] });
-    swipe(env.doc.querySelector(".coming-up")!, 100, 300, 20, 300);
-    swipe(env.doc.querySelector(".day-row")!, 100, 300, 20, 300);
+    swipe(env.doc.querySelector(".coming-up")!, 100, 300, 180, 300); // Week is on the right: nothing on this side
+    swipe(env.doc.querySelector(".day-row")!, 100, 300, 180, 300);
     await settle();
     expect(label()).toBe("December 2026");
     cal.setViewMode("week");

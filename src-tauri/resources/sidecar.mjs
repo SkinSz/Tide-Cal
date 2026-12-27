@@ -2,9 +2,9 @@
 function getBuildInfo() {
   return {
     version: "0.3.0",
-    commit: "d46ab0d801d03c74ad4fbd02af286582d3da0abe",
+    commit: "80a381d78d110ce95035ed9d6c419ea5f6773e99",
     dirty: !0,
-    label: "d46ab0d801d0-dirty"
+    label: "80a381d78d11-dirty"
   };
 }
 

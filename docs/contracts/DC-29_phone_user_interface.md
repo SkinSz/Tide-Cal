@@ -301,7 +301,8 @@ The desktop layout above the breakpoint is unchanged (D5).
         label. Nothing is hidden at any text size.
      f) Drawer: opens from the left, width min(320 dp, 85 vw), scrim
         45 % (DESIGN.md Drawer edge and Scrims), entries at least
-        48 dp high, in the existing order (S9). It is opened ONLY by
+        48 dp high, in the existing order (S9), except that import and
+        export stand below "Sync & settings" (owner 2026-12-27). It is opened ONLY by
         the menu button. There is no edge swipe, because the left edge
         belongs to the system back gesture (verify V7).
         Entries and the phone wording: "Import calendar file...",
@@ -378,8 +379,12 @@ The desktop layout above the breakpoint is unchanged (D5).
      f) A tap on a cell selects that day: the coming-up list below restarts
         and the selection outline moves; no dialog opens. Selecting a
         day in the neighbouring month shows that month (the label and
-        grid change, the day stays selected). There is no double-tap.
+        grid change, the day stays selected).
         (Replaces S4 for month days.)
+        DOUBLE TAP (owner 2026-12-27): a second tap within 350 ms and
+        24 dp of a tap on a day (month grid or week strip) opens the new
+        appointment form for the day of the FIRST tap, also when that tap
+        has switched the grid to the neighbouring month.
      g) Below the grid: the day list for the selected day (§4.7).
 
 4.6  WEEK VIEW                             (D13, owner question Q5)
@@ -423,7 +428,8 @@ The desktop layout above the breakpoint is unchanged (D5).
         a 3 dp accent left edge (DESIGN.md Chips), a time column (56 dp:
         "09:30", or "All day"), the title (wraps), and a muted second
         line when the appointment repeats or has changed dates:
-        the existing repeat description (recurrence.ts:183-195, e.g.
+        the existing repeat description (recurrence.ts; never the raw
+        rule: "Repeats in a custom pattern" when it has no words, e.g.
         "Recurring - weekly on Monday - 1 occurrence changed") together
         with the existing repeat and changed glyphs (calendar.ts:298-
         311). This visible line replaces the tooltip of S5.
@@ -449,7 +455,10 @@ The desktop layout above the breakpoint is unchanged (D5).
         text button "Show the next 30 days" that appends the next 30.
         Selecting another day (4.5f) restarts the list at that day and
         scrolls the page so the selected day's section is visible. At
-        start the selected day is today. The list reuses the occurrence
+        start the selected day is today. Options "Upcoming appointments"
+        (owner 2026-12-27, default On): Off shows the selected day only,
+        without the following days, the "Nothing else planned" line and
+        the "Show the next 30 days" button. The list reuses the occurrence
         expansion the views already use; it adds no data operation.
         Not chosen (record only, Option B of Q1): an AGENDA view as the first
         screen: a continuous list of day sections from today forward
@@ -468,10 +477,12 @@ The desktop layout above the breakpoint is unchanged (D5).
 
      a) Buttons: Previous and Next (4.4d), the Today button (4.4c).
         navigate() is reused (calendar.ts:83-96).
-     b) Swipe: a horizontal swipe on the MONTH GRID or the WEEK STRIP
+     b) Swipe: a horizontal swipe on the MONTH GRID (with its weekday
+        letters) or the WEEK STRIP
         moves one period: left = next, right = previous (same as the
         arrow buttons). The lists below them never change the period,
-        so a crooked scroll cannot jump a month (D34). Rule:
+        so a crooked scroll cannot jump a month (D34); they change the
+        view (e). Rule:
 
             on touch gesture over the month grid or the week strip:
               if start x < 24 dp from either screen edge: ignore
@@ -490,8 +501,23 @@ The desktop layout above the breakpoint is unchanged (D5).
         visible period.)
      d) The period label updates at once; TalkBack announces it
         (aria-live="polite" on the label).
-     e) Keyboard shortcuts (main.ts:122-139) are left as they are; they
-        matter only with a hardware keyboard.
+     e) VIEW SWIPE (owner 2026-12-27): the same rule as in b, on the
+        area below the month grid or the week strip. Month and Week lie
+        side by side: a swipe towards Week opens it from Month, the
+        opposite swipe goes back to Month; at either end nothing
+        happens. Options "Swipe to Week view": Week on the right
+        (default, so a left swipe opens it) or on the left. The other
+        view starts at its top.
+     f) MONTH LIST (owner 2026-12-27; phone AND desktop): a tap or click
+        on the period label opens a plain list of the twelve months of
+        the year shown (in a week over New Year: the year it ends in);
+        the shown month is marked. Choosing one shows the month view of
+        that month (from Week view it switches to Month); on the phone
+        the selected day follows as in c. Escape, Back, a tap elsewhere
+        or a second tap on the label closes it.
+     g) Keyboard shortcuts (main.ts) are left as they are, and are
+        ignored while the month list is open; on the phone they matter
+        only with a hardware keyboard.
 
 4.9  APPOINTMENT DETAILS; TOOLTIP REPLACEMENT   (D10, Q2; S4,S5)
 
@@ -890,6 +916,8 @@ The desktop layout above the breakpoint is unchanged (D5).
             (the desktop "Desktop notifications" toggle,
             options.html:96-107, shown as "Notifications" on Android,
             using the "Needs attention" channel of WP 7)
+          Upcoming appointments: On / Off (4.7f) and Swipe to Week view:
+            right / left (4.8e); both are kept on this phone only
           Reminders: a status line (notifications allowed? exact alarms
             allowed?) and, only when something is off, the 48 dp
             button of 4.10e
@@ -1009,7 +1037,7 @@ The desktop layout above the breakpoint is unchanged (D5).
 4.21 ACCESSIBILITY: TALKBACK ORDER, SEMANTICS
 
      a) DOM order equals reading order. Calendar screen: banners, menu
-        button, period label (heading 1), Today, Previous, Next,
+        button, period label (a button that opens the month list), Today, Previous, Next,
         attention row, body (week strip or weekday head, the grid or
         the lists), then the New control last (it is placed
         visually at the bottom right by CSS, not by DOM order).
@@ -1373,7 +1401,7 @@ bounds and content descriptions.
         x=100 -> next period; dx +80 -> previous; dx 80, dy 80 -> none;
         start x=10 (inside the 24 dp edge guard) -> none; swipe over
         an input -> none; swipe over the coming-up list or the week
-        sections -> none; with a sheet open -> none. After a month
+        sections -> the other view, on the chosen side only (4.8e); with a sheet open -> none. After a month
         change from 31 Dec the selected day is 31 Jan; after the next
         change 28 Feb.
   TR-8  vitest. Today button: from another month it shows the current
