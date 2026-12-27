@@ -43,8 +43,10 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "pkg4-timeout-"));
 });
 
+const peerDirs: string[] = [];
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+  for (const d of peerDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -65,6 +67,7 @@ const IDLE = 300; // injected per-message idle bound (ms) — suite stays fast
 
 function makePeer(name: string): Peer {
   const dir = mkdtempSync(join(tmpdir(), `pkg4-${name}-`));
+  peerDirs.push(dir);
   const identity = loadOrCreateIdentity(dir);
   const core = new EventCore(join(dir, "tide.db"), identity.deviceId);
   const engine = createSyncEngine({
@@ -126,7 +129,7 @@ function maxAppliedThrough(peer: Peer): number {
 }
 
 function helloFrom(deviceId: string): SyncMessage {
-  return { v: 1, type: "HELLO", device_clock: { [deviceId]: 5 } };
+  return { v: 1, type: "HELLO", device_clock: { [deviceId]: 5 }, servable_upto: { [deviceId]: 5 } };
 }
 
 /** Scriptable fake transport: SyncMessage / "STALL" / "EOF" program. */
@@ -200,7 +203,7 @@ describe("Pkg4: sync session idle timeout (QA M-3)", () => {
     expect(SYNC_IDLE_TIMEOUT_MS).toBe(15_000);
   });
 
-  test("stalled peer → SyncIdleTimeoutError, initiator state byte-stable", async () => {
+  test("stalled peer after HELLO → INCOMPLETE (interrupted), initiator state byte-stable", async () => {
     const a = makePeer("a");
     addEvent(a, "kept-1", Date.now());
     addEvent(a, "kept-2", Date.now() + 86_400_000);
@@ -211,9 +214,12 @@ describe("Pkg4: sync session idle timeout (QA M-3)", () => {
     // Peer sends HELLO then goes silent (no FIN, no data — the exact
     // laptop-sleep / NAT-timeout failure mode).
     const t = fakeTransport([helloFrom("d-peer"), "STALL"]);
-    await expect(a.engine.runSession(t)).rejects.toBeInstanceOf(
-      SyncIdleTimeoutError,
-    );
+    // O2/O4 (completion rule): the idle bound fired AFTER both HELLOs, so it ends the pull
+    // INCOMPLETE (interrupted; resolved, never complete, no final ACK, S3). It was a rejection
+    // with SyncIdleTimeoutError; a bound may only END a session as INCOMPLETE.
+    const stalledStats = await a.engine.runSession(t);
+    expect(stalledStats.outcome).toMatchObject({ state: "incomplete", reason: "interrupted" });
+    expect(stalledStats.peerReceived).toBe("may_not_have_all");
 
     // Initiator state byte-stable: nothing applied, nothing corrupted.
     expect(countChanges(a)).toBe(changesBefore);
@@ -226,9 +232,12 @@ describe("Pkg4: sync session idle timeout (QA M-3)", () => {
     // Peer's advertised clock includes producer d-peer — the engine WILL
     // emit CHANGES_REQUEST, then the peer stalls instead of answering.
     const t = fakeTransport([helloFrom("d-peer"), "STALL"]);
-    await expect(a.engine.runSession(t)).rejects.toBeInstanceOf(
-      SyncIdleTimeoutError,
-    );
+    // O2/O4 (completion rule): the idle bound fired AFTER both HELLOs, so it ends the pull
+    // INCOMPLETE (interrupted; resolved, never complete, no final ACK, S3). It was a rejection
+    // with SyncIdleTimeoutError; a bound may only END a session as INCOMPLETE.
+    const stalledStats = await a.engine.runSession(t);
+    expect(stalledStats.outcome).toMatchObject({ state: "incomplete", reason: "interrupted" });
+    expect(stalledStats.peerReceived).toBe("may_not_have_all");
     // State retained/stable either way: nothing partial, nothing corrupt.
     expect(countEvents(a)).toBeGreaterThanOrEqual(0);
     expect(maxAppliedThrough(a)).toBeGreaterThanOrEqual(0);
@@ -260,9 +269,12 @@ describe("Pkg4: sync session idle timeout (QA M-3)", () => {
 
     // Session 1: B's pull stalls → timeout (fake transport).
     const stalled = fakeTransport([helloFrom(a.deviceId), "STALL"]);
-    await expect(b.engine.runSession(stalled)).rejects.toBeInstanceOf(
-      SyncIdleTimeoutError,
-    );
+    // O2/O4 (completion rule): the idle bound fired AFTER both HELLOs, so it ends the pull
+    // INCOMPLETE (interrupted; resolved, never complete, no final ACK, S3). It was a rejection
+    // with SyncIdleTimeoutError; a bound may only END a session as INCOMPLETE.
+    const stalledStats = await b.engine.runSession(stalled);
+    expect(stalledStats.outcome).toMatchObject({ state: "incomplete", reason: "interrupted" });
+    expect(stalledStats.peerReceived).toBe("may_not_have_all");
     expect(countEvents(b)).toBe(0); // nothing applied yet
 
     // Recovery: healthy engine-on-both-ends session applies A's record.
@@ -281,9 +293,12 @@ describe("Pkg4: sync session idle timeout (QA M-3)", () => {
     addEvent(a, "two", Date.now() + 86_400_000);
 
     const stalled = fakeTransport([helloFrom(a.deviceId), "STALL"]);
-    await expect(b.engine.runSession(stalled)).rejects.toBeInstanceOf(
-      SyncIdleTimeoutError,
-    );
+    // O2/O4 (completion rule): the idle bound fired AFTER both HELLOs, so it ends the pull
+    // INCOMPLETE (interrupted; resolved, never complete, no final ACK, S3). It was a rejection
+    // with SyncIdleTimeoutError; a bound may only END a session as INCOMPLETE.
+    const stalledStats = await b.engine.runSession(stalled);
+    expect(stalledStats.outcome).toMatchObject({ state: "incomplete", reason: "interrupted" });
+    expect(stalledStats.peerReceived).toBe("may_not_have_all");
 
     await makeDelayedSessionRunner(50)(a, b);
     const bRows = b.db

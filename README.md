@@ -13,8 +13,8 @@
 <p align="center">
   <a href="https://github.com/SkinSz/Tide-Cal/releases"><img src="https://img.shields.io/github/v/release/SkinSz/Tide-Cal?style=flat-square&color=7c3aed&label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Linux-released-0d9488?style=flat-square&logo=linux&logoColor=white" alt="Linux: released">
-  <img src="https://img.shields.io/badge/Windows-in%20testing-5b21b6?style=flat-square" alt="Windows: released">
-  <img src="https://img.shields.io/badge/P2P%20sync-0.2.0%20in%20testing-115e59?style=flat-square" alt="Peer-to-peer sync: 0.2.0 in testing">
+  <img src="https://img.shields.io/badge/Windows-released-0d9488?style=flat-square" alt="Windows: released">
+  <img src="https://img.shields.io/badge/Android-released-0d9488?style=flat-square&logo=android&logoColor=white" alt="Android: released">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-source--available%2C%20non--commercial-4c1d95?style=flat-square" alt="License: source-available, non-commercial"></a>
 </p>
 
@@ -46,23 +46,8 @@
 </table>
 
 <p align="center"><sub>
-  Screenshots: the 0.2.0 development build on Linux, with fictional sample appointments. Windows uses the same interface.
+  Screenshots: Tide 0.2.0 on Linux, with fictional sample appointments. Windows uses the same interface.
 </sub></p>
-
----
-
-## Contents
-
-- [About Tide](#about-tide)
-- [Features](#features)
-- [Platforms and releases](#platforms-and-releases)
-- [How synchronization works](#how-synchronization-works)
-- [Known limitations](#known-limitations)
-- [Technology](#technology)
-- [Roadmap](#roadmap)
-- [Security](#security)
-- [License](#license)
-- [AI-assisted development](#ai-assisted-development)
 
 ---
 
@@ -86,100 +71,40 @@ Whether AI can genuinely help build something like Tide — rather than merely g
 
 > **Build a calendar that belongs to its users, and see how far we can take it.**
 
-### Your calendar. Your devices. Your data.
+---
+
+## What it does
 
 | | |
 |---|---|
-| ☁️ **No cloud account** | 🖥️ **No hosted server** |
-| 💳 **No subscription** | 📡 **No mandatory Internet connection** |
-| 🤝 **No central device that owns your data** | 🔒 **Your data stays on your devices** |
+| 📅 **Calendar** | Month and week views, all-day and repeating appointments, reminders, Light and Dark theme |
+| 🔄 **Sync** | Directly between your own devices on your local network, automatically and encrypted |
+| 🔗 **Pairing** | Scan or load a QR code, or paste a one-time code. Only devices you pair get access |
+| ✈️ **Offline first** | Every device has its own complete calendar. Changes are exchanged when the devices meet again |
+| ⚖️ **Conflicts** | Changed the same appointment on two devices? Tide shows both versions and you decide |
+| 📤 **Open format** | Import and export as `.ics` |
 
 ---
 
-## Features
-
-<table>
-  <tr>
-    <th width="50%">✅ Released in 0.1.1 (Linux)</th>
-    <th width="50%">🧪 New in 0.2.0 (in testing)</th>
-  </tr>
-  <tr>
-    <td valign="top">
-
-**Calendar**
-
-- Month and week views
-- Create, edit, and delete appointments
-- All-day and multi-day appointments
-- Descriptions
-- Repeating appointments
-- Reminders as desktop notifications
-- Works fully offline
-- Local SQLite storage
-
-**Interoperability**
-
-- `.ics` import
-- `.ics` export
-
-</td>
-    <td valign="top">
-
-**Peer-to-peer synchronization**
-
-- Devices on the same network find each other automatically
-- Pairing by exchanging a one-time code, so only your own devices get access
-- Encrypted, authenticated device-to-device connections
-- Automatic sync after a change, at start-up, and when a paired device comes online
-- Changes made offline are exchanged later
-- Conflicting edits are shown so you can choose which version to keep
-- Unpair a device at any time
-
-**Calendar**
-
-- Edit one date or the whole series of a repeating appointment
-- Turn an existing appointment into a repeating one
-
-**Windows**
-
-- Windows installer (first Windows release)
-
-</td>
-  </tr>
-</table>
-
----
-
-## Platforms and releases
+## Platforms
 
 | Platform | Status |
 |---|---|
-| 🐧 **Linux** | Working build |
-| 🪟 **Windows** | Working build |
-| 🤖 **Android** | Planned, not started yet |
+| 🐧 **Linux** | ✅ Released |
+| 🪟 **Windows** | ✅ Released |
+| 🤖 **Android** (12 or newer) | ✅ Released |
 
-| Version | Focus | Status |
-|---|---|---|
-| **0.1.1** | Standalone calendar | ✅ Released (Linux) |
-| **0.2.0** | Peer-to-peer synchronization, Windows | 🧪 Implemented, in final testing on Linux and Windows |
+**[Download the latest release](https://github.com/SkinSz/Tide-Cal/releases)**. The release notes explain how to install it.
 
 Tide is still evolving and should not yet be considered production-ready.
 
-### Windows installer
-
-The Windows installer is **unsigned** (there is no code-signing certificate yet), so Windows SmartScreen shows a "Windows protected your PC" warning on first run. To check that the installer you downloaded is intact, compare its SHA256 checksum with the value on the same release page:
-
-```text
-certutil -hashfile Tide_<version>_x64-setup.exe SHA256
-```
-
-If the values do not match exactly, do not run the installer and please open an issue.
+**Planned:** multiple calendars and categories, more languages, more color palettes.
 
 ---
 
-## How synchronization works
+## How it works
 
-Every device keeps its own complete copy of your calendar. Every device is an equal peer: there is no master device and no central server.
+Every device is an equal peer: there is no master device and no central server.
 
 ```mermaid
 flowchart LR
@@ -187,7 +112,7 @@ flowchart LR
         direction LR
         L["🐧 Linux<br/>own local database"]
         W["🪟 Windows<br/>own local database"]
-        A["🤖 Android (planned)<br/>own local database"]
+        A["🤖 Android<br/>own local database"]
     end
     L <-. "encrypted P2P sync" .-> W
     W <-. "encrypted P2P sync" .-> A
@@ -198,58 +123,24 @@ flowchart LR
     style LAN fill:transparent,stroke:#7c3aed,stroke-dasharray:4 4
 ```
 
-- **Discovery is not trust.** Devices find each other on the local network with mDNS. Seeing a Tide device on the network does not give it access to your calendar: devices must be paired first.
-- **Pairing.** You pair a new device once by exchanging a code between the two devices. After that, the two devices recognize each other by their cryptographic identity.
-- **Secure transport.** Paired devices talk directly over an encrypted, mutually authenticated connection (Noise protocol, Ed25519 device keys).
-- **Offline first.** Changes made while a device is offline stay on that device and are exchanged when its peers are reachable again.
-- **Conflicts.** If the same appointment was changed on two devices, Tide does not silently pick one. It shows the conflict and lets you decide.
+Devices on the same network find each other, but only paired devices can connect. They recognize each other by their cryptographic identity and talk over an encrypted connection (Noise protocol, Ed25519 device keys). Nothing is sent over the Internet.
 
-Synchronization needs the devices to be on the same local network. Nothing is sent over the Internet.
+**Built with** Rust and Tauri 2 (app shell), TypeScript (interface, calendar and sync logic), Node.js (runs the calendar core) and SQLite (local storage). More in the [architecture specification](docs/specs/ARCHITECTURE_SPEC_v0.3.md) and the [design contracts](docs/contracts/).
 
 ---
 
-## Known limitations
+## Good to know
 
-- **Restoring a device from a backup is not supported.** If a device was restored from a backup or a copy of its data folder, use **Start fresh** in *Devices & sync*: the device gets a new identity and receives your calendar again from your other paired devices. Tide tries to detect a restore and warns you, but detection is best-effort.
+- **Same network only.** Devices sync when they are on the same local network.
+- **Restoring a device from a backup is not supported.** Use **Start fresh** in *Devices & sync* instead: the device gets a new identity and receives your calendar from your other devices.
 - **Unpairing removes only the direct pairing link.** To remove a device completely, unpair it on every one of your devices.
-- **Interface language:** English only for now.
-
----
-
-## Technology
-
-| | Technology | Role |
-|---|---|---|
-| 🦀 | **Rust + Tauri 2** | The application shell: windows, tray icon, native integration, and local network discovery. |
-| 🟦 | **TypeScript** | The user interface and the calendar core: appointment and repeat logic, `.ics` import/export, and the synchronization engine. |
-| 🟩 | **Node.js** | Runs the TypeScript calendar core as a local background process next to the application window. |
-| 🗄️ | **SQLite** | The local database on each device: appointments, repeat rules, and synchronization state. |
-
-Architecture and design documents are in [`docs/`](docs/), including the [architecture specification](docs/specs/ARCHITECTURE_SPEC_v0.3.md) and the [design contracts](docs/contracts/).
-
----
-
-## Roadmap
-
-| Feature | Status |
-|---|---|
-| Calendar views, appointments, repeating appointments, reminders | ✅ Released in 0.1.1 |
-| `.ics` import/export | ✅ Released in 0.1.1 |
-| Local network discovery, pairing, peer-to-peer sync | 🧪 0.2.0, in testing |
-| Conflict view | 🧪 0.2.0, in testing |
-| Windows release | 🧪 0.2.0, in testing |
-| Android client | 📝 Planned |
-| Multiple calendars / categories | 📝 Planned |
-| Multi-language support | 📝 Planned |
-| Themes and color palettes | 📝 Planned |
+- **English only** for now.
 
 ---
 
 ## Security
 
-Please **do not report security vulnerabilities through public GitHub issues**. Use GitHub's private vulnerability reporting instead.
-
-See [`SECURITY.md`](SECURITY.md) for the disclosure policy.
+Please **do not report security vulnerabilities through public GitHub issues**. Use GitHub's private vulnerability reporting instead. See [`SECURITY.md`](SECURITY.md).
 
 ---
 

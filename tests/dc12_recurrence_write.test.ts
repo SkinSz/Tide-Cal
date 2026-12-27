@@ -79,6 +79,7 @@ describe("recurring-event creation (DC-12 §2.1)", () => {
     });
     expect(JSON.parse(rec[0]!.payload)).toEqual({
       value: "FREQ=WEEKLY;BYDAY=WE",
+      base_event_id: ev.id,
     });
     // No override rows yet.
     expect(series[0]!.overrides).toEqual([]);
@@ -298,6 +299,7 @@ describe("sidecar dispatcher: DC-12 ops", () => {
     expect(d("update_series_rule", { series_id: sid, rule: "FREQ=WEEKLY" })).toEqual({
       seriesId: sid,
       recurrenceRule: "FREQ=WEEKLY",
+      separated: 0, // batch A1 (8.7): how many changed dates became their own appointment through this call
     });
     expect(() =>
       d("update_series_rule", { series_id: sid, rule: "GARBAGE" }),

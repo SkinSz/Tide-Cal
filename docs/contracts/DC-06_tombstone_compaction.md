@@ -1,6 +1,13 @@
 # TIDE DESIGN CONTRACT DC-06
 # Tombstone Compaction Algorithm
 Status: APPROVED by project owner (2026-08-25)
+
+OPERATING CONSTRAINT (v0.2): full-state snapshots are switched off (the sync
+engine never offers one, declines incoming offers and drops unsolicited
+snapshot messages), and change-log truncation (DC-06 compaction) stays off.
+The two belong together: without snapshots, a device that falls behind can
+only catch up from untruncated change logs. Switching EITHER on requires an
+explicit project owner decision.
 Depends on: Architecture Spec v0.3 §11, §12, §30, §31; DC-01 §6; DC-02; DC-03 §2.2; DC-04 §5.4
 Unblocks: change-history GC, storage-boundedness work; depends on nothing unapproved
 beyond DC-01..DC-05
@@ -132,8 +139,16 @@ owns only the semantic boundary above.
 
 2.6  Revoked peers
 
-Revoked devices (Spec [26], [27]) can never synchronize again — INVARIANT 6
-blocks them. Since a revoked peer can never perform replay of any kind, it
+AMENDED (DC-27 v4, project owner 2026-12-10): unpairing cuts only the direct
+link. A device that was unpaired on one device can still sync with the
+user's other devices that still pair with it. The constraint set is local:
+a peer leaves THIS device's constraint set when the user unpairs it on THIS
+device, and not before. Compaction on a device must therefore keep waiting
+for peers that device still pairs with; the text below describes the
+unpairing device.
+
+Revoked devices (Spec [26], [27]) can never synchronize again with the
+device that unpaired them — INVARIANT 6 blocks them there. Since a revoked peer can never perform replay of any kind, it
 can never reintroduce a deleted entity, so:
 
     Revoked peers are removed from CONSTRAINT_SET entirely.
@@ -232,6 +247,18 @@ Rules:
 4.3  Once resolved + propagated (per 4.2), the resolved-conflict records and
      losing participants MAY be compacted normally via §3.1. The winning
      value's record follows §3.1 like any ordinary record.
+
+4.4  STORAGE COUNTS AND SET-ASIDE ORIGINALS (AMENDMENT 2026-11-29, batch B,
+     owner approved; designed as "4.3" in design B, numbered 4.4 here
+     because 4.3 exists). The per-origin storage counts of DC-07
+     amendment F are kept exact by DELETE triggers: every row a sweep
+     removes lowers its origin's count. A sweep NEVER removes a set-aside
+     original (a quarantined change whose origin and number are known,
+     DC-04 4.3e); such rows are served to peers (DC-08 D.2 C1). A refusal
+     mark of kind "budget" (DC-08 Appendix F) may clear after a sweep
+     once the origin's count is at most 90 percent of its allowance; a
+     "runaway" mark never clears (DC-16 2.6). Compaction is never
+     triggered by a refusal.
 
 Compaction therefore never decides a winner, hides a conflict from a peer,
 or erases user-facing unresolved state.
@@ -378,3 +405,15 @@ TR-9  BOUNDED GROWTH: in a simulated long run (steady edit/delete rate,
   contract consumes "revocation learned" as an input event.
 - Recurrence-specific deletion nuances beyond the entity/member model ->
   deferred decision #5; series/override deletions here are plain entities.
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): WHAT COMPACTION MUST KEEP
+==================================================
+
+Compaction never removes a non-superseded change, an unsuperseded `*`
+remove, or the `*` remove of a separate appointment (DC-12 R1). Compaction
+itself stays switched off (see the operating constraint at the top).
+
+AMENDMENT 2026-12-07 (check r6): before compaction is switched on, it must keep
+the `cancelled` change of a date as long as any other change of that date is
+kept. Otherwise DC-12 STALE REMOVAL can show a cancelled date again.

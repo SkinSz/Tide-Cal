@@ -19,7 +19,7 @@ const dir = mkdtempSync(join(tmpdir(), "tide-dc18-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 function makeCore(): EventCore {
-  return new EventCore(join(dir, `db-${Math.random().toString(36).slice(2)}.db`), "dev-test-device");
+  return new EventCore(join(dir, `db-${Math.random().toString(36).slice(2)}.db`), "d-" + "b".repeat(64));
 }
 
 describe("DC-18 integration: seeded DB through the real dispatcher", () => {
@@ -65,7 +65,8 @@ describe("DC-18 integration: seeded DB through the real dispatcher", () => {
     expect(series.length).toBe(1);
     dispatch("update_occurrence", {
       series_id: series[0]!.seriesId,
-      recurrence_id: "20260914T090000",
+      // the key is the LOCAL wall clock of the date (DC-12 R2): 09:00Z is 09:00 only on a UTC device
+      recurrence_id: ((d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}00`)(new Date(Date.parse("2026-09-14T09:00:00Z"))),
       patch: { cancelled: true },
     });
     dispatch("update_occurrence", {

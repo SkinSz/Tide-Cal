@@ -1,5 +1,5 @@
 # TIDE DESIGN CONTRACT DC-15
-# Packaging, Installation, and Data Layout (Linux / Windows)
+# Packaging, Installation, and Data Layout (Linux / Windows / Android)
 Status: APPROVED by project owner (2026-08-27).
         §4 Windows section is WIP by design (Windows port of Tide
         itself is deferred — see §5.3); its §4.1 portability
@@ -150,8 +150,7 @@ future extensions where relevant.
   - UPGRADE: must be a plain package upgrade. Database schema
     migrations run in-app at sidecar startup (existing mechanism);
     the package post-upgrade script does NOT touch user data.
-    TD-003 (legacy dev-* identity migration) must be resolved before
-    any upgrade ships to real users with pre-unification databases.
+    TD-003 (FIXED in reduced form, 2026-12-11): the dev-* fallback is removed; databases written before the id unification are not migrated (preview data); such a database must be exported and imported, or started fresh, before pairing.
   - UNINSTALL: package removal removes ONLY /usr/bin + /usr/share
     resources. User data ($XDG_DATA_HOME/tide, config, keystore
     entries) is NEVER removed by default. An optional documented
@@ -177,6 +176,10 @@ future extensions where relevant.
     Notifications are best-effort (a headless system may have no
     notification service); the notice file is the guaranteed channel.
     Both mechanisms contain NO telemetry and make NO network calls.
+  - Amendment 2026-11-27 (owner-approved design A2): the in-app "Start
+    fresh" action (DC-27 §4.16) never removes the saved copy
+    ("previous-<date>-<time>" in the data folder), and neither does a
+    plain uninstall; see DC-27 §4.16 c.
   - OPTIONAL "REMOVE EVERYTHING" (owner requirement, binding): the
     uninstaller offers an explicit opt-in action labeled
     "Remove everything" that deletes ALL user data in addition to the
@@ -289,7 +292,8 @@ us into a corner; everything else is deferred until the port starts.
       keys with typed/checkbox confirmation and a destructive-action
       warning; default uninstall flow never triggers it.
   D6  Upgrades are plain package upgrades; migrations in-app only;
-      TD-003 resolved first if legacy DBs exist.
+      TD-003: no dev-* migration; pre-unification DBs
+      are exported/imported or started fresh before pairing.
   D7  No root daemon/systemd unit by default; autostart opt-in,
       user-level.
   D8  Windows: only portability constraints fixed (§4.1); everything
@@ -299,3 +303,34 @@ us into a corner; everything else is deferred until the port starts.
       profile_id() helper; dev state is disposable, starts empty,
       gets its own device identity, never migrates production data,
       and has no environment-variable escape hatch in v1.
+
+==================================================
+AMENDMENT 2026-12-25 (approved by project owner 2026-12-26) - ANDROID
+==================================================
+
+G.1 Android packaging, data layout (no-backup folder), install and
+    update (signed APK installed over the previous one; the version code
+    must rise) are defined in DC-30. §3.2 to §3.5 do not apply to
+    Android.
+G.1a Release signing and checks (built, branch feat/android-wp10,
+    commit f796988). The Gradle build signs the release APK only when
+    the key file exists: keystore.properties (keys password, keyAlias,
+    storeFile), read from the path in the environment variable
+    TIDE_KEYSTORE_PROPERTIES or from src-tauri/gen/android/
+    keystore.properties. Without a key file the release build is
+    unsigned. A path that was given but does not exist stops the build.
+    Key files are ignored by git. scripts/android/check_apk.sh <apk>
+    [expected certificate SHA-256] checks: the signature verifies and
+    its certificate SHA-256 digest is printed (and equals the expected
+    digest when one is given); 16 KB zip alignment (zipalign -P 16) and
+    16 KB alignment of every load segment of every arm64-v8a library;
+    the size is at most 100 MB. It exits 0 only if every check passes
+    (an unsigned APK fails it). The third-party licence list is
+    docs/android_third_party_licenses.md, written by
+    scripts/android/licenses.mjs from the declared licence fields. The
+    CI workflow builds an unsigned release APK and fails if that APK
+    carries a signature; it holds no key and publishes nothing. The
+    release certificate digest is recorded when the key is created
+    (not in this contract).
+G.2 D2 ("secrets ONLY in OS keystore") is interim on Android as on
+    desktop; see the DC-25 amendment.

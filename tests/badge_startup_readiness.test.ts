@@ -21,10 +21,11 @@
 //   2. badge: first-call rejection -> "…" -> retry -> "0" (never "?");
 //   3. badge: all retries exhausted -> honest "?" (dead sidecar);
 //   4. copy: the sync-errors surface speaks plain user language.
-import { describe, expect, test, beforeEach, afterEach, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, beforeEach, afterEach, vi } from "vitest";
+import { buildSidecar, removeBuild } from "./real_sidecar.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncOp } from "../frontend/devices.ts";
@@ -41,17 +42,18 @@ vi.mock("../frontend/devices.ts", () => ({
 //    race window (the RPC layer itself is fine; the GUI race was the bug).
 // ---------------------------------------------------------------------------
 
-const SIDE_BUNDLE = join(import.meta.dirname, "..", "dist", "sidecar.mjs");
+// TD-082: built from the current source for this run, never a pre-existing dist/sidecar.mjs.
+let SIDE_BUNDLE = "";
+beforeAll(() => {
+  SIDE_BUNDLE = buildSidecar("badgecold");
+}, 180_000);
+afterAll(() => removeBuild("badgecold"));
 
 describe("TD-011: cold sidecar answers quarantine_stats immediately", () => {
   let child: ChildProcess;
   let dir: string;
 
   beforeEach(() => {
-    if (!existsSync(SIDE_BUNDLE)) {
-      console.warn("dist/sidecar.mjs missing — run `npm run sidecar:build`");
-      return;
-    }
     dir = mkdtempSync(join(tmpdir(), "tide-badge-cold-"));
     mkdirSync(join(dir, "data"), { recursive: true });
     const env = { ...process.env };
@@ -72,7 +74,6 @@ describe("TD-011: cold sidecar answers quarantine_stats immediately", () => {
   });
 
   test("stats op written to stdin BEFORE node finishes booting still gets ok:true active:0", async () => {
-    if (!child) return; // bundle not built: artifact guard covers this
     // Write the request IMMEDIATELY — the write lands in the pipe buffer
     // while node is still cold-booting, mirroring the GUI's first badge
     // call at app launch.

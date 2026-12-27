@@ -15,8 +15,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
   const b = makeDevice("CLI");
   pairDevices(a, b);
   for (let i = 0; i < 3; i++) mkEvent(a, `h-ev-${i}`);
-  const port = 41070;
-  const srv = await serveSync(a.identity.privateKey, port, (s) => {
+  const srv = await serveSync(a.identity.privateKey, 0, (s) => {
     const eng = createSyncEngine({ db: a.db, selfDeviceId: a.identity.deviceId, mutateEntity: makeEntityMutator() });
     eng.runSession(s.json as never).then(
       (st) => console.log("[srv] session done", JSON.stringify(st)),
@@ -24,7 +23,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
     );
   });
 
-  const s = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+  const s = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
   const t = Date.now();
   const gold = {
     change_id: `${b.identity.deviceId}:1`, device_id: b.identity.deviceId, local_seq: 1,
@@ -45,7 +44,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
   const infRaw = JSON.stringify(mkBad({ change_id: `${b.identity.deviceId}:1` })).replace('"title":"gold"', '"title":1e999');
   const infPayload = JSON.parse(infRaw);
 
-  await s.json.send({ v: 1, type: "HELLO", device_clock: { [b.identity.deviceId]: 1 } });
+  await s.json.send({ v: 1, type: "HELLO", device_clock: { [b.identity.deviceId]: 1 }, servable_upto: { [b.identity.deviceId]: 1 } });
   const seen: string[] = [];
   let gotRequest = false;
   for (let i = 0; i < 20 && !gotRequest; i++) {
@@ -57,7 +56,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
     seen.push((m as { type?: string }).type ?? "?");
     if ((m as { type?: string }).type === "CHANGES_REQUEST") gotRequest = true;
   }
-  await s.json.send({ v: 1, type: "CHANGES_BATCH", changes: [infPayload, ...bads, gold], remaining_ranges: [] });
+  await s.json.send({ v: 1, type: "CHANGES_BATCH", request_id: 1, changes: [infPayload, ...bads, gold] });
   await new Promise((r) => setTimeout(r, 300));
   s.done();
   await new Promise((r) => setTimeout(r, 300));
@@ -69,7 +68,7 @@ test("SC10 hostile payloads over real TCP mid-convergence", async () => {
   // follow-up HEALTHY session; race with timeout so evidence is always saved
   let stats2: unknown = "HUNG>5s (see F3)";
   try {
-    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
     const engCli = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
     stats2 = await Promise.race([
       engCli.runSession(s2.json as never),

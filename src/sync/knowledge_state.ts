@@ -120,10 +120,13 @@ export function advanceApplied(
   const skipped = skippedOf(k, deviceId);
   drained.push({ device_id: deviceId, local_seq: localSeq });
   const pend = k.pending.get(deviceId);
-  // A skipped seq is never buffered, but guard anyway: the frontier must
-  // never advance THROUGH a seq that still carries a skip row.
-  while (pend?.has(next + 1) && !skipped.has(next + 1)) {
-    next += 1;
+  pend?.delete(localSeq); // the arrival itself may be a buffered number that became next expected: it is applied now
+  // The drain steps over refused (skipped) numbers exactly like nextExpected does: a skip row is resolved, never a gap.
+  for (;;) {
+    let n = next + 1;
+    while (skipped.has(n)) n += 1;
+    if (!pend?.has(n)) break;
+    next = n;
     pend.delete(next);
     drained.push({ device_id: deviceId, local_seq: next });
   }
@@ -174,10 +177,13 @@ export function neededRanges(
     const havePending = k.pending.get(d) ?? new Set<number>();
     // TD-001: skipped seqs are never re-requested (receiver-local filter).
     const haveSkipped = skippedOf(k, d);
+    // A buffered number that is now the next expected one is stuck (the drain
+    // stopped at a skip row before it): ask for it again so it applies.
+    const nx = nextExpected(k, d);
     let lo = have + 1;
     for (let s = have + 1; s <= advSeq + 1; s++) {
       // close the current run when hitting a pending/skipped seq or the end
-      if (s === advSeq + 1 || havePending.has(s) || haveSkipped.has(s)) {
+      if (s === advSeq + 1 || (havePending.has(s) && s !== nx) || haveSkipped.has(s)) {
         if (lo < s) need.push({ device_id: d, lo, hi: s - 1 });
         lo = s + 1;
       }

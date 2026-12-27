@@ -20,7 +20,7 @@ function uid(): string {
 }
 
 export function makeChange(opts: Partial<ChangeRecord> & { device_id?: string; local_seq?: number; clock?: VectorClock; value?: unknown }): ChangeRecord {
-  const device_id = opts.device_id ?? `d-${uid()}`;
+  const device_id = opts.device_id ?? `d-${randomBytes(32).toString("hex")}`; // DC-01 3.5 a: d- plus 64 hex
   const local_seq = opts.local_seq ?? 1;
   const clock = opts.clock ?? { [device_id]: local_seq };
   return {

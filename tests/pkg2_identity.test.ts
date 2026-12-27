@@ -25,6 +25,7 @@
 //      restart persistence
 //   C. sync divergence — update followed by engine sessions to a second
 //      peer: no phantom propagation, full convergence
+import { testDeviceId } from "./helpers/batchb_ids.ts";
 import { describe, expect, test, afterEach } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -110,7 +111,7 @@ describe("Pkg2 A: dispatcher identity/shape contract (in-process)", () => {
   function setup(): void {
     dir = mkdtempSync(join(tmpdir(), "tide-pkg2-"));
     dbPath = join(dir, "tide.db");
-    core = new EventCore(dbPath);
+    core = new EventCore(dbPath, testDeviceId("core"));
     dispatch = makeDispatcher(core);
   }
 

@@ -1,6 +1,8 @@
 # TIDE DESIGN CONTRACT DC-22
 # Reminders and Local Notification Semantics
 Status: APPROVED by project owner (2026-09-01)
+Amendment 2026-11-27 (owner-approved design A1): 10.4 and 10.5; see the end
+of this file.
 
 OWNER DECISIONS (2026-09-01):
 - D1 missed-while-not-running: show-on-launch with missed-marking;
@@ -323,7 +325,7 @@ spirit): a lost notification loses nothing replicated.
      - Repeated scheduling converges on exactly ONE local schedule
        per (reminder, fire time).
 
-8.2  DELIVERED-ONCE GUARD (DECIDED)
+8.2  DELIVERED-ONCE GUARD (DECIDED; SUPERSEDED 2026-11-23 by the amendment at the end of this contract)
 
      Within one sidecar session, a schedule key that has FIRED is
      marked delivered and cannot fire again even if a rebuild
@@ -385,3 +387,298 @@ D11. All failure modes degrade DC-16-Tier-1 style: log, keep
      schedule, never crash the sidecar. DECIDED (§7).
 D12. Clock jumps and DST: rebuild on discontinuity; bounded missed
      policy; no catch-up storms. DECIDED (§5.5).
+
+10. AMENDMENT 2026-11-19
+
+10.1 Recurring events. A reminder set on a recurring event (series)
+     applies to EVERY occurrence. A moved occurrence keeps the same
+     offset: it fires minutes_before its NEW start. A cancelled
+     occurrence has no reminder. v1 has no per-occurrence reminder
+     overrides. A notification for an occurrence shows that
+     occurrence's own date and time (and its changed title, if any).
+
+10.2 Notification text. The start line shows the date and the time
+     ("Starts 2027-01-25 09:00"), not the time alone.
+     AMENDED 2026-12-08 (TD-112): the heading of an on-time reminder is
+     the title plus the lead time ("Dentist starts in 10 minutes",
+     whole-day: "Party is tomorrow"). Missed reminders are unchanged.
+
+10.3 Several reminders on one event. Two devices can each add a
+     reminder to the same event while offline; after sync the event
+     holds both and the alarm fires for each. The event dialog shows
+     ONE reminder, chosen by a fixed rule that is the same on every
+     device: the lowest reminder (member) id. When the event holds
+     more than one, the dialog says so before saving ("This event has
+     2 reminders. Saving keeps only this one."). Saving updates the
+     shown reminder and removes the others as ordinary member_remove
+     changes, so every device converges on one. Clearing the reminder
+     removes all of them; while "Remind me" is unticked the dialog
+     says so instead ("Saving removes all 2 reminders.").
+
+10.4 Synchronization. A reminder replicates as member changes
+     (member_add / member_update / member_remove) keyed by the event
+     id and the member id. A device applies them through the same
+     causal-readiness rule as every other change: a reminder whose
+     event is not here yet is held, then applied. A change that is
+     causally older than one already stored for the same reminder does
+     not overwrite it. Concurrent edits to one reminder are a conflict
+     (DC-03 3.7); the replay skips a reminder with an open conflict and
+     runs after the conflict back-fill. No timestamp decides between
+     changes. The reminder row keeps the timestamp of the change that
+     wrote it.
+     Reminder changes received before this amendment were stored but
+     never applied. On every start the device rebuilds its reminder
+     rows from the stored changes, in storage (arrival) order through
+     the same apply code and the same causal rule, so the result equals
+     what live sync wrote: causally later changes win, a reminder with
+     an open conflict is skipped and keeps its row, removals and the
+     event's delete are respected. A repeat run changes nothing and rewrites nothing. A
+     stored change that cannot be decided yet (its event is absent and
+     a change it depends on is missing or was rejected here) stays in
+     the history and is retried at the next start.
+
+10.5 Event delete. Deleting an event removes its reminders on every
+     device as a local consequence of applying the delete; no separate
+     reminder changes are written. If an incoming full-event change
+     arrives for an event that is absent here, the event is recreated
+     and that event's reminders are rebuilt from the stored changes
+     (same rebuild as 10.4, scoped to the event). A resolution toward the
+     edit restores the event, its repeat rule and its reminders
+     (DC-12 4.4, TD-085).
+
+10.6 Timer pickup. Changes that arrive through sync are picked up by
+     the alarm timer at its next check (at most 30 seconds). This is an
+     accepted deviation from the immediate rebuild of 3.1(c) and 6.4.
+
+10.7 All-day events. The reminder option is hidden for whole-day
+     events in this release. Saving a whole-day event leaves any
+     existing reminder unchanged and writes no reminder change. All-day
+     reminders do not fire yet; see docs/technical-debt.md (TD-081).
+
+==================================================
+AMENDMENT 2026-11-23 (approved by project owner) — REMINDERS FIRE ONCE; MISSED LABELS (TD-080). Replaces §8.2 and the missed decision rule.
+==================================================
+
+B.1 Replaces §8.2 (delivered-once guard). A reminder whose delivery was confirmed (existing rule:
+    marked only after the notification service confirmed it) is recorded in the local table
+    `delivered_reminders` (DC-07 amendment C.2) with its schedule key and the end time of its
+    appointment occurrence. The key always identifies ONE occurrence: for a recurring appointment
+    it includes the occurrence (never the plain event id alone), so a delivered reminder of one
+    occurrence never suppresses the reminder of another occurrence of the same series. At start-up the service loads this table into the guard, so a reminder
+    that already fired does not fire again after a restart of the service or of the app — for as
+    long as its appointment has not ended.
+
+B.2 Removal. A record is removed once its appointment occurrence has ended (checked at every
+    schedule rebuild), and when the appointment is deleted. Nothing in this table is synced,
+    exported or included in a full-state copy.
+
+B.3 Labels (replaces the "missed" decision rule; §3.3 D1 policy unchanged otherwise). With "now" the
+    time of the check, "start" the time the service started, and 30 s the check interval of §10.6:
+    a reminder is labelled MISSED exactly when its fire time is earlier than the later of (start)
+    and (now − 30 s); otherwise it is ON TIME. Consequences:
+    - fire time after start and within the first check: ON TIME (fixes the first mislabel);
+    - fire time that passed while checks were paused (sleep, suspended timer) and is delivered more
+      than 30 s late: MISSED, with its original time (fixes the second mislabel);
+    - fire time before the service started: MISSED (D1, unchanged).
+    - ACCEPTED BEHAVIOUR: a reminder due during the seconds of an automatic restart of the service
+      (DC-13 amendment A.4) is labelled MISSED, even if it is delivered only seconds late, because
+      its fire time lies before the new service's start.
+
+B.4 Testable requirements (simulated clock is enough here; T5 in A.7 covers the real restart):
+    R1  restart after a reminder fired, appointment still running -> no second notification;
+    R2  restart after the appointment ended -> record removed, nothing fires;
+    R3  fire time 10 s after start, first check at 30 s -> ON TIME;
+    R4  checks paused from 13:58 to 14:05, fire time 14:00 -> delivered once, MISSED, shows 14:00;
+    R5  appointment deleted -> its record removed.
+    R6  recurring appointment: occurrence 1's reminder delivered -> occurrence 2's reminder still
+        fires; a restart between the two changes nothing (occurrence 1 does not fire again,
+        occurrence 2 fires once).
+
+==================================================
+AMENDMENT 2026-11-23 (B) (approved by project owner) - ALL-DAY REMINDERS (TD-081). Replaces the 5.4 all-day bullet and the 5.4 "today" edge case and "No default time in v1"; replaces 10.7.
+==================================================
+
+C.1 Where the time lives. The time of day is an attribute of the reminder member, not of the event:
+    the reminder value becomes `{ minutes_before, enabled, at_time }`, `at_time` being "HH:MM"
+    (24-hour, zero-padded, 00:00-23:59) or absent/null. Stored locally in `reminders.at_time`
+    (DC-07 amendment D.1). `events.all_day_reminder_time` is no longer read or written (column
+    kept, unused: DC-07 2.5).
+C.2 Default time (owner 2026-11-23, replaces "No default time in v1" in 5.4). The default time of
+    day is 20:00 (`DEFAULT_ALL_DAY_REMINDER_TIME`, one value used by the alarm engine and the
+    dialog). A whole-day reminder whose `at_time` is absent or null is treated as 20:00 AT FIRE
+    TIME, on every device. Nothing is written to the database for this: no backfill, no change
+    record, no migration of data. The dialog shows 20:00 for such a reminder; saving writes the
+    value shown. Setting 20:00 explicitly later produces the same schedule key, so it never makes
+    a reminder ring twice.
+C.3 Fire moment. For a whole-day event (or occurrence) each enabled reminder fires at (the event's
+    first date minus one calendar day) at `at_time` (or the default). `minutes_before` is IGNORED
+    for whole-day reminders (owner 2026-11-24, Q1): a value left over from a timed event (C.8) or
+    written by another writer never shifts the moment; the moment is always the time the dialog shows.
+    One reminder moment per reminder per occurrence, also for multi-day events. Reminders are
+    "day before" only; no same-day option in v1 (owner Q3a).
+C.4 Time zone and day arithmetic. Whole-day events are floating (DC-07 2.3c). The fire instant is
+    computed in the local time zone of the device that fires it, at rebuild time; each device
+    derives its own instant (5.1 unchanged); a zone change rebuilds (5.2 unchanged). "Day before"
+    is the previous CALENDAR DATE, never "start minus 24 hours". If the wall time does not exist
+    (spring-forward gap) it resolves per the platform date library's documented rule (moves
+    forward by the gap, as timed events, 5.3); if it occurs twice (fall-back) the first occurrence
+    is used. Reminders never invent their own rule.
+C.5 Missed / on time. Step A B.3 applies unchanged to whole-day reminders that pass C.6: MISSED
+    exactly when fire time < max(service start, now - 30 s), otherwise ON TIME. The notification
+    shows the date only ("Starts 2027-01-25"). D1 discard (once the event has ended) unchanged.
+C.6 Created after the moment (i) versus known before the moment (ii) (owner Q4a*; whole-day
+    reminders). The device keeps a LOCAL-ONLY note per schedule key ONLY for reminder times that
+    reached this device after their moment (rule below): the time, by this device's own clock, of
+    that arrival (table `reminder_first_seen`, DC-07 amendment D.3). A schedule key already
+    contains the fire instant (8.1), so editing the reminder time or moving the event makes a NEW
+    key. The engine
+    decides, per key, with two numbers that both come from THIS device's clock:
+      first_seen_ms  = the note for the key, if any (see "When a note is written");
+      fire_at_ms     = the fire instant derived in this device's zone.
+    (i)  first_seen_ms - fire_at_ms > 30 s (the check interval of 10.6): the reminder or
+         appointment reached this device after its moment had passed. It is NEVER delivered and
+         never shown as missed. (Covers: created today after the moment; time edited to a past
+         moment; an appointment synced in after the moment.)
+    (ii) otherwise: the key was known here before (or within one check interval after) its moment.
+         Step A B.3 decides: ON TIME or MISSED, and D1 discard.
+    Why this is allowed by the project rule "never decide ownership/order by wall-clock
+    comparison": nothing is compared across devices. first_seen_ms and fire_at_ms are read from
+    the same device clock and compared only with each other, and the result stays on this device
+    (D9: delivery is local). The synced change's HLC is not read. Accepted consequences:
+    a device that was off and receives, by sync, an appointment whose moment has already passed
+    stays silent for it (it never knew of it; the device that was on rang); a rebuild that first
+    sees a key up to 30 s after its moment (the 10.6 timer deviation) still rings.
+    The 30 s margin is the same accepted deviation as 10.6, no extra constant.
+    Deliberate (owner 2026-11-24): a device that was offline when a reminder (or its appointment)
+    was created or moved elsewhere, and receives it only after its moment, NEVER shows it, even if
+    the appointment is still running.
+    When a note is written (owner 2026-11-24, Q2, simplified the same day). Notes are stored ON
+    DISK. A note is written ONLY in the same transaction in which a change is applied on this
+    device (a local edit or a synced change), and only for a reminder time that meets all three:
+      (a) the applied change makes it APPEAR. A reminder time "appears" when it was not among this
+          device's scheduled reminder times immediately before the change was applied. This covers:
+          a new reminder; a reminder switched back on; a reminder time or appointment moved (the
+          new time appears); a cancelled occurrence restored; a series (or one appointment)
+          arriving by sync. A change that leaves a reminder time in place (e.g. a title-only edit)
+          makes nothing appear and writes no note;
+      (b) its moment is already more than 30 s past on this device's clock (case (i));
+      (c) its appointment (occurrence) has not ended.
+    The note's first_seen_ms is this device's clock at that apply. There is no window and no note
+    is ever written for a reminder time whose moment is still ahead. An existing note is never
+    overwritten. A rebuild, a check (tick), an app start or an automatic restart of the background
+    service (Step A) NEVER writes a note, so a restart can never make a reminder look newly seen.
+    Same rule for single appointments and for every occurrence of a series: when a series arrives
+    or changes late, only the occurrences whose newly appearing reminder time has already passed
+    and that have not ended get a note (stay silent); every later occurrence has no note and fires
+    normally.
+    A reminder time that has NO note counts as seen long ago: case (ii), the Step A "missed / on
+    time" rule. This covers every reminder time that was known before its moment, reminders that
+    existed before the upgrade to schema 13 (no backfill), and reminder times that change because
+    this device's time zone changed (5.2; no change is applied, so no note).
+    Example (owner 2026-11-24): a reminder switched off before its moment and switched back on
+    after it, while the appointment still runs, stays SILENT (its time appears again, late).
+    Records of this table are removed when the occurrence has ended and when the appointment is
+    deleted (same moments as delivered_reminders, B.2). Never synced, exported or copied by
+    full-state sync.
+C.7 Editing after it fired. Changing the time gives a new key. A new moment still in the future
+    rings once at that moment (even if the old moment already rang); a new moment already past is
+    case (i) and silent; setting the time back to the moment that already rang adds no second
+    notification (the Step A ledger holds the old key until the event ended). Untick/clear removes
+    the member (10.3).
+C.8 Timed <-> whole-day. The reminder member is kept. Timed -> whole-day: no `at_time`, so it
+    counts as 20:00 (C.2); the dialog shows 20:00. Whole-day -> timed: `at_time` stays in the row
+    and is ignored; saving with "Remind me" ticked writes a member_update without `at_time`, which
+    clears it. A key that appears because of the flip is a new key (case (i) or (ii) by C.6).
+C.9 Recurring whole-day series (owner Q5a*). A reminder on a whole-day series applies to EVERY
+    occurrence (10.1). Keying is the Step A keying: `member_id | <event id>#<occurrence id> |
+    fire instant`; delivered_reminders and reminder_first_seen records are per occurrence. The
+    alarm tick expands whole-day series like timed series (occurrence ids from the series rule,
+    window 25 h back to one year ahead). Each occurrence has its own day-before moment, its own
+    notification and its own record: year 1, 2 and 3 of a yearly appointment each ring once,
+    across clock changes (C.4). A moved occurrence uses its new date; a cancelled occurrence has
+    none. No per-occurrence override of the time in v1.
+C.10 Replaces 10.7. Whole-day events offer "Remind me"; saving writes reminder changes like any
+     event. The 5.4 "today" edge case is replaced by C.6.
+C.11 No global setting is added (9, last bullet stays true).
+C.13 Timed reminders (owner decision 2a, 2026-11-23; text approved 2026-11-24). A timed reminder
+     first seen on this device more than 30 s after its fire moment is never delivered and never
+     shown as missed: same `reminder_first_seen` table, same note-writing rule and same
+     "no note = seen long ago" rule as C.6. The synced change's HLC (`reminders.updated_hlc`) is NOT
+     read for this decision. This also covers a reminder whose writer's clock was behind and that
+     arrives here after its moment (B17b): it stays silent, it is not shown as missed.
+C.12 Dialog. For a whole-day event the "Remind me" row reads
+     `[x] Remind me the day before at [ 20:00 ]` (time box only; the "minutes before" list is
+     hidden). Same control as Start: text "HH:MM", AM/PM toggle in 12-hour mode, shown via the
+     existing 24h/12h time-format setting (`formatTimeLabel` / `getTimeFormat`), stored 24-hour.
+     Pre-filled 20:00 when ticking on. Invalid text blocks Save with "Enter a time like 20:00."
+     Switching "Whole day" on/off swaps which control shows; the ticked state is kept. A reminder
+     without a time shows 20:00 (C.2), no extra note needed. The multi-reminder notices (10.3)
+     also apply to whole-day events. Out of scope: .ics export/import of this time (owner Q6a).
+     No jargon in these strings.
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): CONCURRENT REMINDER EDITS, RESTORE
+==================================================
+
+Changed: 10.4 (concurrent edits to one reminder are a conflict; the replay
+skips a reminder with an open conflict and runs after the conflict
+back-fill); 10.5 (a resolution toward the edit restores the event, its
+repeat rule and its reminders).
+The rebuild paragraph of 10.4 was rewritten in place to match.
+
+==================================================
+AMENDMENT 2026-12-25 (approved by project owner 2026-12-26) - ANDROID: THE HOST DELIVERS
+==================================================
+
+H.1 On Android the core never shows notifications and runs no reminder
+    timer. It lists the next reminders (at most 64, ascending, without
+    those already delivered) in a file in the data folder after every
+    data change and sync. The phone's alarm service shows them, with no
+    core running, using one exact alarm for the earliest.
+H.2 Delivered once. When the alarm service shows a reminder it writes
+    one small marker file per schedule key (temp file, fsync, rename).
+    The core imports the markers into delivered_reminders at start and
+    before every list, writes the new list, and only then deletes the
+    imported markers. B.1 to B.3 apply to the imported keys unchanged.
+H.3 Wording of "missed" is B.3's. Built (branch feat/android-wp7,
+    commit 5a1fe25). The list carries, for each reminder, the normal
+    and the missed wording. The alarm service chooses at the moment it
+    posts: the missed wording (with the original time) when the list
+    says missed or when the post is more than 30 seconds after the
+    reminder time. An overdue undelivered reminder is posted at once,
+    when the core announces a new list or the alarm is re-armed, with
+    no lower bound on the time. A reminder whose event has already
+    ended (phone was off) is discarded and not shown, by the same rule
+    as on the desktop (3.3): it is marked delivered with a "discarded"
+    flag and the core imports that marker. A list without an end time
+    for a reminder never discards it.
+H.4 Alarm and permissions. Built (same commit): the alarm service sets
+    one alarm with AlarmManager, for the earliest undelivered
+    reminder: an exact alarm that also fires in idle mode
+    (setExactAndAllowWhileIdle). If the system does not allow exact
+    alarms for the app (Android 12 and 12L until the user allows
+    "Alarms & reminders"), or refuses the exact alarm, an inexact alarm
+    is used instead and a flag file is written; the reminder may then
+    be up to one hour late. The flag is removed when an exact alarm is
+    set or the alarm is cancelled. The alarm is re-armed after boot,
+    app update, time change and time-zone change, and when the core
+    announces a new list. Re-arming and posting run under one lock
+    (thread lock plus file lock), so the app process and the core
+    process cannot overwrite each other's alarm. A delivered marker is
+    written for every reminder the alarm service handles, with a
+    "posted" field: a notification the system refuses (notifications
+    switched off for the app, or the Reminders channel blocked in the
+    system settings) counts as not delivered (posted: false), not as
+    shown. The host reports to the page the notification state
+    (enabled; needs_request on Android 13 and later when the permission
+    is missing; can_ask: the system dialog has not been shown yet; Tide
+    asks once) and the exact-alarm state (allowed;
+    fallback_in_use). The host can open the system settings for
+    notifications and, on Android 12 and 12L, for "Alarms &
+    reminders". The page uses these host commands: saving an
+    appointment with a reminder writes it first and then, once, shows
+    the system question; while notifications stay off (or only inexact
+    alarms are allowed) the editor and Options show a line with a
+    button to the system setting (DC-29 4.10e, 4.17a). Before the
+    question was shown, only Options shows the line; the editor stays
+    silent, because saving asks.

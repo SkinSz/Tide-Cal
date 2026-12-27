@@ -8,10 +8,10 @@
 //   3. B's events table must contain the event (applied through the entity
 //      mutator, not just stored as a change record)
 //   4. B mutates back; reverse session must converge both rows
-import { describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test } from "vitest";
 
 (globalThis as { __TIDE_SYNC_DEBUG?: boolean }).__TIDE_SYNC_DEBUG = true;
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -26,8 +26,6 @@ import {
 import {
   PairingSession,
   freshNonce,
-  encodePairingPayload,
-  decodePairingPayload,
   type PairingPayload,
 } from "../src/security/pairing.ts";
 import { sqlPeerStore } from "../src/network/pairing_manager.ts";
@@ -77,8 +75,14 @@ interface Device {
   identity: ReturnType<typeof loadOrCreateIdentity>;
 }
 
+const e2eDirs: string[] = [];
+afterAll(() => {
+  for (const d of e2eDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
 function makeDevice(tag: string): Device {
   const dir = mkdtempSync(join(tmpdir(), `tide-e2e-${tag}-`));
+  e2eDirs.push(dir);
   const dbPath = join(dir, "tide.db");
   // EventCore opens its own handle via openDatabase; identity beside it.
   const identity = loadOrCreateIdentity(dir);
@@ -118,7 +122,7 @@ async function pairDevices(a: Device, b: Device): Promise<void> {
   });
 
   const payloadFor = (d: Device): PairingPayload => ({
-    v: 1,
+    v: 2,
     device_id: d.identity.deviceId,
     public_key: Buffer.from(d.identity.publicKey).toString("base64"),
     nonce: Buffer.from(freshNonce()).toString("base64"),
@@ -156,7 +160,7 @@ async function pairDevices(a: Device, b: Device): Promise<void> {
       sqlPeerStore(self.core.db as never).store({
         deviceId: remoteDeviceId,
         publicKey: Buffer.from(remote.public_key, "base64"),
-        displayName: remote.device_id.slice(0, 10),
+        announcedName: null,
         pairedAtMs: Date.now(),
       }),
     );

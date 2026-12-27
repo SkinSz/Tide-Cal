@@ -8,9 +8,31 @@
 // The domain core itself is NOT modified — this file only supplies the
 // entity-row `mutate` callbacks and the mapping to/from CalendarEvent.
 
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { openDatabase, createLocalChange } from "../database.ts";
+import { createHash, randomUUID } from "node:crypto";
+
+/** The series id make_series gives an existing appointment: the same on every device. */
+export const makeSeriesId = (eventId: string): string => "ser-mk-" + createHash("sha256").update(`tide-mk-v1|${eventId}`).digest("hex").slice(0, 32);
+import { openDatabase, createLocalChange, assertEditingAllowed } from "../database.ts";
+import type { ChangeRecord } from "../../sync/change_record.ts";
+import {
+  Hist,
+  RestoreRefused,
+  baseEventOf,
+  creatingChange,
+  eventRepairPending,
+  hasLiveDelete,
+  makeCtx,
+  planRestore,
+  reconcileEventGroup,
+  reconcileSeriesGroup,
+  registerSelfDevice,
+  ruleRepairPending,
+  seriesOfBase,
+  type RestoreOverrides,
+} from "../conflict_state.ts";
+import { makeEntityMutator } from "./sync_service.ts";
+import { prep } from "../prepared.ts";
+import { LIMITS, checkRecordLimits, limitError } from "../../sync/record_limits.ts";
 
 export interface CalendarEvent {
   id: string;
@@ -39,7 +61,7 @@ export interface EventInput {
   recurrenceRule?: string;
 }
 
-const DEFAULT_CALENDAR_ID = "local";
+export const DEFAULT_CALENDAR_ID = "local";
 
 /**
  * Monotone hybrid-logical-clock ticker (ms resolution, presentation-only
@@ -53,16 +75,6 @@ export class HlcTicker {
     this.last = wall > this.last ? wall : this.last + 1;
     return this.last;
   }
-}
-
-function loadOrCreateDeviceId(dbPath: string): string {
-  const marker = `${dbPath}.device_id`;
-  if (existsSync(marker)) {
-    return readFileSync(marker, "utf8").trim();
-  }
-  const id = `dev-${randomUUID()}`;
-  writeFileSync(marker, id, "utf8");
-  return id;
 }
 
 /** Local-timezone calendar day (YYYY-MM-DD) for an epoch-ms instant. */
@@ -93,12 +105,18 @@ function inclusiveEndDateFromExclusiveMs(endMs: number): string {
   return localDateStr(endMs - 1);
 }
 
-function timezoneId(): string {
+// Building an Intl formatter costs about 50 microseconds; the zone only changes when process.env.TZ does.
+let tzCache: { env: string | undefined; id: string } | null = null;
+export function timezoneId(): string {
+  if (tzCache !== null && tzCache.env === process.env.TZ) return tzCache.id;
+  let id: string;
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    id = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   } catch {
-    return "UTC";
+    id = "UTC";
   }
+  tzCache = { env: process.env.TZ, id };
+  return id;
 }
 
 interface EventRow {
@@ -221,6 +239,11 @@ export function validateRRule(rule: unknown, op: string): string {
   if (typeof rule !== "string" || rule.trim().length === 0) {
     throw new Error(`${op}: recurrence_rule must be a non-empty RRULE string`);
   }
+  // Batch B (DC-01 3.5): the rule length limit is checked HERE, before any write, so a create with a too long rule never
+  // leaves its event row behind (the series record is written in a second transaction).
+  if (rule.length > LIMITS.recurrenceRule) {
+    throw limitError({ kind: "field_too_long", field: "recurrence_rule", limit: LIMITS.recurrenceRule, actual: rule.length }, "", null);
+  }
   const segments = rule.split(";");
   let sawFreq = false;
   for (const seg of segments) {
@@ -333,6 +356,60 @@ export type OverridePatch = Partial<{
   tz_id: string;
 }>;
 
+/**
+ * Row removal for an event delete in FK order (overrides -> series -> event).
+ * Shared by the local delete (EventCore.deleteEvent) and the remote apply
+ * (sync_service) so both materialize a delete identically.
+ */
+export function deleteEventRows(
+  db: import("better-sqlite3").Database,
+  eventId: string,
+  seriesId?: string,
+): void {
+  if (seriesId !== undefined) {
+    db.prepare("DELETE FROM occurrence_overrides WHERE series_id = ?").run(seriesId);
+    db.prepare("DELETE FROM series WHERE series_id = ?").run(seriesId);
+  }
+  // DC-22: an event's reminders go with the event. A local consequence of
+  // applying the delete (this function runs for the local delete AND for a
+  // remote one); no separate reminder-delete change records are written.
+  db.prepare("DELETE FROM reminders WHERE entity_id = ?").run(eventId);
+  db.prepare("DELETE FROM events WHERE event_id = ?").run(eventId);
+}
+
+/** DC-22 C.1: a reminder time of day, "HH:MM" 24-hour, zero-padded. */
+export function isReminderTime(v: unknown): v is string {
+  return typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+}
+
+/**
+ * The one row write for a reminder member (DC-22): used by EventCore.setReminder
+ * and by applying a remote member_add / member_update. Upsert by member_id;
+ * `hlc` is the ORIGIN change's hlc (never "now"), which the late-configuration
+ * discard in the alarm engine depends on. A member id that already belongs to
+ * another event is left untouched.
+ */
+export function upsertReminderRow(
+  db: import("better-sqlite3").Database,
+  r: { memberId: string; eventId: string; minutesBefore: number; enabled: boolean; hlc: number; atTime?: string | null },
+): void {
+  db.prepare(
+    `INSERT INTO reminders (member_id, entity_id, collection_path, minutes_before, enabled, updated_hlc, at_time)
+     VALUES (?, ?, 'reminders', ?, ?, ?, ?)
+     ON CONFLICT(member_id) DO UPDATE SET
+       minutes_before = excluded.minutes_before,
+       enabled = excluded.enabled,
+       updated_hlc = excluded.updated_hlc,
+       at_time = excluded.at_time
+     WHERE reminders.entity_id = excluded.entity_id`,
+  ).run(r.memberId, r.eventId, r.minutesBefore, r.enabled ? 1 : 0, r.hlc, r.atTime ?? null);
+}
+
+/** Delete one reminder member row (local clear / remote member_remove). */
+export function deleteReminderRow(db: import("better-sqlite3").Database, memberId: string): void {
+  db.prepare("DELETE FROM reminders WHERE member_id = ?").run(memberId);
+}
+
 /** occurrence_overrides row shape (the fields this bridge reads/writes). */
 interface OverrideRow {
   series_id: string;
@@ -350,14 +427,38 @@ export class EventCore {
   readonly dbPath: string;
   private readonly deviceId: string;
   private readonly hlc = new HlcTicker();
+  private readonly mutate = makeEntityMutator();
 
-  constructor(dbPath: string, deviceId?: string) {
+  /**
+   * DC-27 V3: the ONE hybrid logical clock of this process, the same ticker
+   * that stamps local change records (revoked_at_hlc must come from it).
+   */
+  hlcNow(): number {
+    return this.hlc.now();
+  }
+
+  constructor(dbPath: string, deviceId: string, opts: { silentDefaultCalendar?: boolean } = {}) {
     this.dbPath = dbPath;
-    this.db = openDatabase({ path: dbPath });
-    // Explicit id keeps one device = ONE identity across core + sync engine;
-    // the marker-file fallback stays for legacy/standalone constructions.
-    this.deviceId = deviceId ?? loadOrCreateDeviceId(dbPath);
-    this.ensureDefaultCalendar();
+    this.db = openDatabase({ path: dbPath, selfDeviceId: deviceId });
+    // TD-003: the id is required (one device = ONE identity across core + sync engine); no dev-* fallback.
+    this.deviceId = deviceId;
+    registerSelfDevice(this.db, this.deviceId);
+    if (opts.silentDefaultCalendar === true) this.ensureDefaultCalendarSilently();
+    else this.ensureDefaultCalendar();
+  }
+
+  /**
+   * A2 (Start fresh): the first start of a NEW identity writes no change at all (its calendar must hold exactly what
+   * the other devices send back, none under the new id). The default calendar row, which events reference, is created
+   * without a change record and with hlc 0, so the calendar change that arrives from the other devices wins.
+   */
+  private ensureDefaultCalendarSilently(): void {
+    this.db
+      .prepare(
+        `INSERT INTO calendars (calendar_id, title, color, created_hlc, updated_hlc)
+         VALUES (?, 'My Calendar', NULL, 0, 0) ON CONFLICT(calendar_id) DO NOTHING`,
+      )
+      .run(DEFAULT_CALENDAR_ID);
   }
 
   get selfDeviceId(): string {
@@ -368,59 +469,80 @@ export class EventCore {
   // DC-22: reminder members (collection members; replicate per D5).
   // -------------------------------------------------------------------------
 
-  /** Read one event's reminder member, or null. */
-  reminderFor(eventId: string): { minutesBefore: number; enabled: boolean } | null {
+  /**
+   * Read the event's reminder the dialog shows, or null. An event can hold
+   * several reminders (two devices adding offline); the dialog shows the one
+   * with the LOWEST member_id, the same on every device.
+   */
+  reminderFor(eventId: string): { minutesBefore: number; enabled: boolean; atTime: string | null } | null {
     const row = this.db
-      .prepare<[string], { minutes_before: number; enabled: number | null }>(
-        "SELECT minutes_before, enabled FROM reminders WHERE entity_id = ?",
+      .prepare<[string], { minutes_before: number; enabled: number | null; at_time: string | null }>(
+        "SELECT minutes_before, enabled, at_time FROM reminders WHERE entity_id = ? ORDER BY member_id LIMIT 1",
       )
       .get(eventId);
     if (row === undefined) return null;
-    return { minutesBefore: row.minutes_before, enabled: row.enabled !== 0 };
+    return { minutesBefore: row.minutes_before, enabled: row.enabled !== 0, atTime: row.at_time ?? null };
+  }
+
+  /** How many reminders the event holds (the dialog warns when more than one). */
+  reminderCountFor(eventId: string): number {
+    return (
+      this.db
+        .prepare<[string], { n: number }>("SELECT COUNT(*) AS n FROM reminders WHERE entity_id = ?")
+        .get(eventId)?.n ?? 0
+    );
+  }
+
+  /** Member ids of the event's reminders, lowest first (the dialog rule's order). */
+  private reminderMemberIds(eventId: string): string[] {
+    return this.db
+      .prepare<[string], { member_id: string }>(
+        "SELECT member_id FROM reminders WHERE entity_id = ? ORDER BY member_id",
+      )
+      .all(eventId)
+      .map((r) => r.member_id);
   }
 
   /**
-   * Create-or-update this event's reminder member (v1 UI: one member per
-   * event). Replicates as member_add / member_update (D5: disabled members
-   * are stored-but-inactive AND still replicate).
+   * Set this event's reminder (v1 UI: one reminder shown per event). Updates
+   * the lowest-member_id reminder (member_update) or creates one (member_add).
+   * Any EXTRA reminders (added concurrently on other devices) are removed as
+   * ordinary member_remove changes, so saving keeps exactly one everywhere.
    */
-  setReminder(eventId: string, reminder: { minutesBefore: number; enabled: boolean }): void {
+  setReminder(
+    eventId: string,
+    reminder: { minutesBefore: number; enabled: boolean; atTime?: string | null },
+    newMemberId?: string, // the id a NEW member gets (the importer derives it so two devices make the same one)
+  ): void {
     if (!Number.isInteger(reminder.minutesBefore) || reminder.minutesBefore < 0) {
       throw new Error("setReminder: minutes_before must be a non-negative integer");
+    }
+    // DC-22 C.1: at_time is "HH:MM" (24-hour) or absent/null; absent writes no time (and clears an old one).
+    const atTime = reminder.atTime ?? null;
+    if (atTime !== null && !isReminderTime(atTime)) {
+      throw new Error("setReminder: at_time must be HH:MM (24-hour) or empty");
     }
     // The event must exist — a reminder for a non-entity is an orphan.
     if (this.getEventRow(eventId) === undefined) {
       throw new Error(`setReminder: event not found: ${eventId}`);
     }
-    const existing = this.db
-      .prepare<[string], { member_id: string }>(
-        "SELECT member_id FROM reminders WHERE entity_id = ?",
-      )
-      .get(eventId);
+    const ids = this.reminderMemberIds(eventId);
+    const value = {
+      minutes_before: reminder.minutesBefore,
+      enabled: reminder.enabled ? 1 : 0,
+      ...(atTime !== null ? { at_time: atTime } : {}),
+    };
+    const keep = ids[0];
+    const memberId = keep ?? newMemberId ?? `rem-${randomUUID()}`;
     const hlc = this.hlc.now();
-    if (existing !== undefined) {
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: eventId,
-          entity_type: "reminder",
-          field_path: `reminders.${existing.member_id}`,
-          operation: "member_update",
-          payload: {
-            value: { minutes_before: reminder.minutesBefore, enabled: reminder.enabled ? 1 : 0 },
-          },
-          hlc_now: () => hlc,
-        },
-        (db) => {
-          db.prepare(
-            "UPDATE reminders SET minutes_before = ?, enabled = ?, updated_hlc = ? WHERE member_id = ?",
-          ).run(reminder.minutesBefore, reminder.enabled ? 1 : 0, hlc, existing.member_id);
-        },
-      );
+    if (this.liveDeleteFor(eventId)) {
+      // W1 (design-A1 6.5): the appointment has a stored delete nobody has superseded; the edit goes out as the restore bundle
+      this.writeBundle(eventId, {
+        members: new Map([[`reminders.${memberId}`, { minutes_before: reminder.minutesBefore, enabled: reminder.enabled, at_time: atTime }]]),
+      });
+      for (const extra of ids.slice(1)) this.removeReminderMember(eventId, extra);
       return;
     }
-    const memberId = `rem-${randomUUID()}`;
     createLocalChange(
       this.db,
       this.deviceId,
@@ -428,29 +550,31 @@ export class EventCore {
         entity_id: eventId,
         entity_type: "reminder",
         field_path: `reminders.${memberId}`,
-        operation: "member_add",
-        payload: {
-          value: { minutes_before: reminder.minutesBefore, enabled: reminder.enabled ? 1 : 0 },
-        },
+        operation: keep !== undefined ? "member_update" : "member_add",
+        payload: { value },
         hlc_now: () => hlc,
       },
       (db) => {
-        db.prepare(
-          `INSERT INTO reminders (member_id, entity_id, collection_path, minutes_before, enabled, updated_hlc)
-           VALUES (?, ?, 'reminders', ?, ?, ?)`,
-        ).run(memberId, eventId, reminder.minutesBefore, reminder.enabled ? 1 : 0, hlc);
+        upsertReminderRow(db, { memberId, eventId, minutesBefore: reminder.minutesBefore, enabled: reminder.enabled, hlc, atTime });
       },
     );
+    for (const extra of ids.slice(1)) this.removeReminderMember(eventId, extra);
   }
 
-  /** Remove the event's reminder member (member_remove). Idempotent. */
+  /** Remove ALL of the event's reminders (member_remove each). Idempotent. */
   clearReminder(eventId: string): void {
-    const existing = this.db
-      .prepare<[string], { member_id: string }>(
-        "SELECT member_id FROM reminders WHERE entity_id = ?",
-      )
-      .get(eventId);
-    if (existing === undefined) return;
+    assertEditingAllowed(this.db); // A2: refused while editing is off even when there is nothing to clear
+    const ids = this.reminderMemberIds(eventId);
+    this.db.transaction(() => {
+      if (ids.length > 0 && this.liveDeleteFor(eventId)) {
+        // W1 (design-A1 6.5): restore the appointment (and its repeat) first, then remove the reminders
+        this.writeBundle(eventId, { members: new Map(ids.map((m) => [`reminders.${m}`, null])) });
+      }
+      for (const memberId of ids) this.removeReminderMember(eventId, memberId);
+    })();
+  }
+
+  private removeReminderMember(eventId: string, memberId: string): void {
     const hlc = this.hlc.now();
     createLocalChange(
       this.db,
@@ -458,13 +582,13 @@ export class EventCore {
       {
         entity_id: eventId,
         entity_type: "reminder",
-        field_path: `reminders.${existing.member_id}`,
+        field_path: `reminders.${memberId}`,
         operation: "member_remove",
         payload: { value: null },
         hlc_now: () => hlc,
       },
       (db) => {
-        db.prepare("DELETE FROM reminders WHERE member_id = ?").run(existing.member_id);
+        deleteReminderRow(db, memberId);
       },
     );
   }
@@ -520,9 +644,15 @@ export class EventCore {
           `SELECT event_id, title, description, all_day, start_date, end_date,
                   start_wall, end_wall, utc_start_ms, utc_end_ms
            FROM events WHERE utc_start_ms IS NOT NULL
-             AND utc_start_ms < ? AND utc_end_ms > ?
+             AND utc_start_ms < ?
+             AND (utc_end_ms > ?
+                  OR event_id IN (SELECT base_event_id FROM series))
            ORDER BY utc_start_ms`,
         )
+        // TD-129: a series' stored row is its FIRST occurrence, so a series
+        // that began before the range end is returned even when its own
+        // first date is earlier than the range; the calendar's expansion
+        // step decides which (if any) occurrences fall inside the range.
         .all(range.toMs, range.fromMs);
     } else {
       rows = this.db
@@ -534,6 +664,44 @@ export class EventCore {
         .all();
     }
     return rows.map(rowToEvent).sort(byStart);
+  }
+
+  /** The series row + its change record (own conflict entity, DC-12 §3); shared by every path that makes a series. */
+  private insertSeries(baseEventId: string, rule: string): string {
+    // Derived from the appointment id on EVERY creation path, so two devices can never end up with two different series for one appointment.
+    const seriesId = makeSeriesId(baseEventId);
+    const seriesHlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      {
+        entity_id: seriesId,
+        entity_type: "series",
+        field_path: "recurrence_rule",
+        operation: "set",
+        // base_event_id lets a receiving device materialize the series row.
+        payload: { value: rule, base_event_id: baseEventId },
+        hlc_now: () => seriesHlc,
+      },
+      (db) => {
+        db.prepare(
+          `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(seriesId, baseEventId, rule, seriesHlc, seriesHlc);
+      },
+    );
+    return seriesId;
+  }
+
+  /** Make an existing single appointment repeat: same series change record as a create-time rule; the event is untouched. */
+  makeSeries(eventId: string, rule: string): { seriesId: string; recurrenceRule: string } {
+    if (typeof eventId !== "string" || eventId.length === 0) throw new Error("make_series: event_id must be a non-empty string");
+    const validated = validateRRule(rule, "make_series");
+    if (this.getEventRow(eventId) === undefined) throw new Error(`make_series: event not found: ${eventId}`);
+    if (this.db.prepare("SELECT 1 FROM series WHERE base_event_id = ?").get(eventId) !== undefined) {
+      throw new Error(`make_series: event already repeats: ${eventId}`);
+    }
+    return { seriesId: this.insertSeries(eventId, validated), recurrenceRule: validated };
   }
 
   createEvent(input: EventInput): CalendarEvent {
@@ -580,26 +748,7 @@ export class EventCore {
     // the rule is its own conflict entity, DC-12 §3) only after the event
     // write succeeded — a failed event create never leaves a dangling series.
     if (rule !== undefined) {
-      const seriesId = `ser-${randomUUID()}`;
-      const seriesHlc = this.hlc.now();
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: seriesId,
-          entity_type: "series",
-          field_path: "recurrence_rule",
-          operation: "set",
-          payload: { value: rule },
-          hlc_now: () => seriesHlc,
-        },
-        (db) => {
-          db.prepare(
-            `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
-             VALUES (?, ?, ?, ?, ?)`,
-          ).run(seriesId, event.id, rule, seriesHlc, seriesHlc);
-        },
-      );
+      this.insertSeries(event.id, rule);
     }
     return event;
   }
@@ -655,31 +804,12 @@ export class EventCore {
       },
     );
     if (rule !== undefined) {
-      const seriesId = `ser-${randomUUID()}`;
-      const seriesHlc = this.hlc.now();
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: seriesId,
-          entity_type: "series",
-          field_path: "recurrence_rule",
-          operation: "set",
-          payload: { value: rule },
-          hlc_now: () => seriesHlc,
-        },
-        (db) => {
-          db.prepare(
-            `INSERT INTO series (series_id, base_event_id, recurrence_rule, created_hlc, updated_hlc)
-             VALUES (?, ?, ?, ?, ?)`,
-          ).run(seriesId, event.id, rule, seriesHlc, seriesHlc);
-        },
-      );
+      this.insertSeries(event.id, rule);
     }
     return event;
   }
 
-  updateEvent(id: string, input: EventInput): CalendarEvent {
+  updateEvent(id: string, input: EventInput): CalendarEvent & { settles?: string[]; separated?: number } {
     // M-1/BND-01: the target identity is FROZEN to the op's `id` argument.
     // A client-supplied input.id is an explicit error (see
     // assertNoInjectedId) — never a silent re-target, and never a phantom
@@ -730,37 +860,101 @@ export class EventCore {
       },
     ];
 
-    for (const g of groups.filter((g) => g.changed)) {
-      const hlc = this.hlc.now();
-      createLocalChange(
-        this.db,
-        this.deviceId,
-        {
-          entity_id: id,
-          entity_type: "event",
-          field_path: g.field_path,
-          operation: "set",
-          payload: { value: g.value },
-          hlc_now: () => hlc,
-        },
-        (db) => {
-          // Row rewrite inside the same transaction as each change record;
-          // updated_hlc mirrors the record's HLC timestamp.
-          insertEventRow(db, updated, hlc, true);
-        },
-      );
+    const changed = groups.filter((g) => g.changed);
+    const settles = this.settlesOf(id, changed.map((g) => g.field_path));
+    let separated = 0;
+    this.db.transaction(() => {
+      // DC-01 3.5 f: with a repair pending, the save is ONE whole-appointment record carrying the STORED time (a changed
+      // time follows as its own schedule record), also when nothing was typed
+      const live = this.liveDeleteFor(id);
+      const whole = !live && this.repairWanted(id, { title: input.title, description: input.description, startMs: before.startMs, endMs: before.endMs, allDay: before.allDay });
+      let wroteWhole = whole;
+      if (whole) {
+        this.writeWhole(id, { title: input.title, description: input.description, startMs: before.startMs, endMs: before.endMs, allDay: before.allDay });
+        const t = groups[2]!;
+        if (t.changed) this.writeGroup(updated, t.field_path, t.value);
+      } else if (changed.length > 0 && live) {
+        // W1 (design-A1 6.5): the appointment has a stored delete nobody has superseded; the edit goes out as the
+        // restore bundle (whole appointment, repeat, reminders), so every device ends with the appointment and the new value.
+        const fields: NonNullable<RestoreOverrides["fields"]> = {};
+        for (const g of changed) fields[g.field_path as "title" | "description" | "schedule"] = g.value;
+        this.writeBundle(id, { fields });
+      } else {
+        for (const g of changed) this.writeGroup(updated, g.field_path, g.value);
+        // 1.3: an edit that settled the last open question leaves the repair to this save; the values the rows now show
+        if (settles.length > 0) {
+          const r = this.getEventRow(id);
+          if (r) {
+            const v = rowToEvent(r);
+            const val = { title: v.title, description: v.description, startMs: v.startMs, endMs: v.endMs, allDay: v.allDay };
+            if (this.repairWanted(id, val)) {
+              this.writeWhole(id, val);
+              wroteWhole = true;
+            }
+          }
+        }
+      }
+      // the whole-appointment record is a base-start change too: it can complete a rule/start pair (DC-12 R1)
+      if (wroteWhole || changed.some((g) => g.field_path === "schedule")) separated = this.reconcileGroup(id, "event");
+    })();
+    if (settles.length > 0 || separated > 0) {
+      return { ...updated, ...(settles.length > 0 ? { settles } : {}), ...(separated > 0 ? { separated } : {}) };
     }
     return updated;
+  }
+
+  /** One field-group record plus its row rewrite (the existing per-group write). */
+  private writeGroup(updated: CalendarEvent, fieldPath: string, value: unknown): void {
+    const hlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      { entity_id: updated.id, entity_type: "event", field_path: fieldPath, operation: "set", payload: { value }, hlc_now: () => hlc },
+      // Row rewrite inside the same transaction as each change record; updated_hlc mirrors the record's HLC timestamp.
+      (db) => insertEventRow(db, updated, hlc, true),
+    );
+  }
+
+  /** The whole-appointment record (the creating form) of `id` with `v`; the row follows it. */
+  private writeWhole(id: string, v: { title: string; description: string; startMs: number; endMs: number; allDay: boolean }): void {
+    const hlc = this.hlc.now();
+    createLocalChange(
+      this.db,
+      this.deviceId,
+      { entity_id: id, entity_type: "event", field_path: "event", operation: "set", payload: { value: v }, hlc_now: () => hlc },
+      (db) => insertEventRow(db, { id, ...v }, hlc, true),
+    );
+  }
+
+  /**
+   * DC-01 3.5 f (design B r5.3 1.1): write the whole-appointment record now? The repair of `id` is pending (history test, no
+   * row test), `id` is not a separate appointment, title, notes and time have no open question, and the record built from
+   * `v` fits the limits. A save without a pending repair never gets here.
+   */
+  private repairWanted(id: string, v: { title: string; description: string; startMs: number; endMs: number; allDay: boolean }): boolean {
+    if (id.startsWith("evt-sep-") || !eventRepairPending(new Hist(this.db), id)) return false;
+    if (this.settlesOf(id, ["title", "description", "schedule"]).length > 0) return false;
+    return checkRecordLimits({ entity_type: "event", entity_id: id, field_path: "event", operation: "set", payload: { value: v } }, { ids: false }) === null;
   }
 
   deleteEvent(id: string): void {
     const existing = this.getEventRow(id);
     if (!existing) return; // idempotent delete, matches shell-store behavior
+    this.deleteBundle(id);
+  }
+
+  /**
+   * The delete of an appointment: event `*` remove, plus the series `*` remove when it has a repeat (DC-12 4.2 D7).
+   * Also the winner of a resolution toward a delete (design-A1 6.4), where the rows may already be gone here.
+   * Returns the last change written.
+   */
+  deleteBundle(id: string): ChangeRecord {
     // Resolve the series identity BEFORE any delete (it is needed both for
     // the row cleanup below and for the D7 series tombstone record).
     const series = this.seriesForBaseEvent(id);
+    const seriesId = series?.series_id ?? seriesOfBase(this.db, id) ?? undefined;
     const hlc = this.hlc.now();
-    createLocalChange(
+    let last = createLocalChange(
       this.db,
       this.deviceId,
       {
@@ -778,33 +972,158 @@ export class EventCore {
         // its overrides — deterministic, NOT a conflict, even vs concurrent
         // override edits. One series-level remove record carries the
         // structure; no per-override records, no resurrection path.
-        if (series) {
-          db.prepare("DELETE FROM occurrence_overrides WHERE series_id = ?").run(
-            series.series_id,
-          );
-          db.prepare("DELETE FROM series WHERE series_id = ?").run(
-            series.series_id,
-          );
-        }
-        db.prepare("DELETE FROM events WHERE event_id = ?").run(id);
+        deleteEventRows(db, id, series?.series_id);
       },
     );
     // D7 series-level tombstone (own entity per DC-01 §6 / DC-12 §4.2).
-    if (series) {
+    if (seriesId !== undefined) {
       const seriesHlc = this.hlc.now();
-      createLocalChange(
+      last = createLocalChange(
         this.db,
         this.deviceId,
         {
-          entity_id: series.series_id,
+          entity_id: seriesId,
           entity_type: "series",
           field_path: "*",
           operation: "remove",
           payload: {},
           hlc_now: () => seriesHlc,
         },
+        (db) => {
+          db.prepare("DELETE FROM occurrence_overrides WHERE series_id = ?").run(seriesId);
+          db.prepare("DELETE FROM series WHERE series_id = ?").run(seriesId);
+        },
       );
     }
+    // 8.5: a delete of the repeat that saw its separate dates takes their own appointments with it (a local consequence)
+    this.reconcileGroup(id, "event");
+    return last;
+  }
+
+  // -------------------------------------------------------------------------
+  // design-A1 6.5 (W1-W4): restore bundle, resolution writer, settles
+  // -------------------------------------------------------------------------
+
+  /** W1: the appointment (or its series) has a stored delete that nothing has superseded. */
+  private liveDeleteFor(eventId: string): boolean {
+    return hasLiveDelete(new Hist(this.db), eventId);
+  }
+
+  /** Fields with an OPEN conflict that a write to `fields` of `id` settles (reported to the dialog, 6.11). */
+  private settlesOf(id: string, fields: string[]): string[] {
+    if (fields.length === 0) return [];
+    const rows = this.db
+      .prepare<[string], { field_path: string }>("SELECT field_path FROM conflicts WHERE entity_id = ? AND status = 'unresolved'")
+      .all(id);
+    return rows.map((r) => r.field_path).filter((f) => fields.includes(f));
+  }
+
+  /**
+   * The restore bundle (6.5), in ONE transaction, each change through createLocalChange WITH the entity mutator:
+   * the whole appointment from history (with the value being written applied on top), the repeat's creating form with
+   * the old series id, one explicit reminder re-assertion per reminder. Refused (nothing written) when a field, the
+   * rule or a reminder is disputed (W3). Returns the last change written.
+   */
+  writeBundle(eventId: string, ov: RestoreOverrides): ChangeRecord {
+    const plan = planRestore(new Hist(this.db), eventId, ov); // throws RestoreRefused before anything is written
+    let last: ChangeRecord | undefined;
+    const put = (input: { entity_id: string; entity_type: ChangeRecord["entity_type"]; field_path: string; operation: ChangeRecord["operation"]; payload: ChangeRecord["payload"] }): void => {
+      const hlc = this.hlc.now();
+      last = createLocalChange(this.db, this.deviceId, { ...input, hlc_now: () => hlc }, (db, rec) => this.mutate(db, rec));
+    };
+    this.db.transaction(() => {
+      if (plan.event !== null) put({ entity_id: eventId, entity_type: "event", field_path: "event", operation: "set", payload: { value: plan.event } });
+      if (plan.rule !== null) {
+        put({ entity_id: plan.rule.seriesId, entity_type: "series", field_path: "recurrence_rule", operation: "set", payload: { value: plan.rule.value, base_event_id: plan.rule.baseEventId } });
+      }
+      for (const m of plan.members) {
+        put({
+          entity_id: eventId,
+          entity_type: "reminder",
+          field_path: m.field,
+          operation: "member_update",
+          payload: { value: { minutes_before: m.value.minutes_before, enabled: m.value.enabled ? 1 : 0, ...(m.value.at_time !== null ? { at_time: m.value.at_time } : {}) } } as never,
+        });
+      }
+      // N3: the repeat's date changes are replayed from stored history; rows follow history
+      reconcileEventGroup(makeCtx(this.db, this.mutate), eventId);
+    })();
+    if (last === undefined) throw new RestoreRefused();
+    return last;
+  }
+
+  /**
+   * Resolution writer (6.3, 6.4): write the chosen participant's own change (same type, entity, field, operation and
+   * payload) through the entity mutator, so the resolver's own row changes in the same transaction. A winner that is
+   * a delete writes the appointment's remove and the repeat's remove. A write against an appointment with a stored,
+   * unsuperseded delete goes out as the restore bundle (W1).
+   */
+  resolveWrite(spec:
+    | { kind: "delete"; eventId: string }
+    | { kind: "change"; entity_type: ChangeRecord["entity_type"]; entity_id: string; field_path: string; operation: ChangeRecord["operation"]; payload: ChangeRecord["payload"] }): ChangeRecord {
+    if (spec.kind === "delete") return this.deleteBundle(spec.eventId);
+    const h = new Hist(this.db);
+    const x = baseEventOf(h, spec.entity_id, spec.entity_type);
+    if (x !== null && hasLiveDelete(h, x)) {
+      const ov: RestoreOverrides = {};
+      const v = (spec.payload as { value?: unknown }).value;
+      if (spec.entity_type === "event" && (spec.field_path === "title" || spec.field_path === "description" || spec.field_path === "schedule")) {
+        ov.fields = { [spec.field_path]: v };
+      } else if (spec.entity_type === "reminder") {
+        const o = (v ?? {}) as { minutes_before?: unknown; enabled?: unknown; at_time?: unknown };
+        ov.members = new Map([[spec.field_path, spec.operation === "member_remove" ? null : { minutes_before: o.minutes_before, enabled: !(o.enabled === 0 || o.enabled === false), at_time: (o.at_time as string | null | undefined) ?? null }]]);
+      } else if (spec.entity_type === "series" && spec.field_path === "recurrence_rule" && typeof v === "string") {
+        ov.rule = v;
+      }
+      // the restore bundle first, then the participant's OWN change (DC-03 4.4): a member_remove, a date change, ... is
+      // written as itself, in the same transaction (never only the bundle: N1)
+      let last!: ChangeRecord;
+      this.db.transaction(() => {
+        last = this.writeBundle(x, ov);
+        if (spec.entity_type === "occurrence_override" || spec.entity_type === "reminder") last = this.writeSpec(spec);
+        this.reconcileAnswered(spec);
+      })();
+      return last;
+    }
+    // DC-01 3.5 f / design B r5.3 1.3: the answer that leaves no question open on title, notes or time finishes a pending repair
+    const out = this.db.transaction(() => {
+      const rec = this.writeSpec(spec);
+      if (spec.entity_type === "event" && (spec.field_path === "title" || spec.field_path === "description" || spec.field_path === "schedule")) {
+        const r = this.getEventRow(spec.entity_id);
+        if (r) {
+          const v = rowToEvent(r);
+          const val = { title: v.title, description: v.description, startMs: v.startMs, endMs: v.endMs, allDay: v.allDay };
+          if (this.repairWanted(spec.entity_id, val)) this.writeWhole(spec.entity_id, val);
+        }
+      }
+      this.reconcileAnswered(spec);
+      return rec;
+    })();
+    return out;
+  }
+
+  /** After an answer: the group of the appointment, reminder, repeat or date it is about follows history now, in the same transaction (not at the next start). */
+  private reconcileAnswered(spec: { entity_type: ChangeRecord["entity_type"]; entity_id: string }): void {
+    if (spec.entity_type === "event" || spec.entity_type === "reminder") this.reconcileGroup(spec.entity_id, "event");
+    else if (spec.entity_type === "series" || spec.entity_type === "occurrence_override") this.reconcileGroup(spec.entity_id, "series");
+  }
+
+  private writeSpec(spec: { entity_type: ChangeRecord["entity_type"]; entity_id: string; field_path: string; operation: ChangeRecord["operation"]; payload: ChangeRecord["payload"] }): ChangeRecord {
+    const hlc = this.hlc.now();
+    return createLocalChange(
+      this.db,
+      this.deviceId,
+      { entity_id: spec.entity_id, entity_type: spec.entity_type, field_path: spec.field_path, operation: spec.operation, payload: spec.payload, hlc_now: () => hlc },
+      (db, rec) => this.mutate(db, rec),
+    );
+  }
+
+  /** Bring the appointment's group (repeat, dates, separate appointments) to what history says; returns the separate appointments created. */
+  private reconcileGroup(id: string, type: "event" | "series"): number {
+    const cx = makeCtx(this.db, this.mutate);
+    if (type === "event") reconcileEventGroup(cx, id);
+    else reconcileSeriesGroup(cx, id);
+    return cx.created.length;
   }
 
   private getEventRow(id: string): EventRow | undefined {
@@ -832,7 +1151,10 @@ export class EventCore {
    * entity (series_id, "recurrence_rule"); stored VERBATIM (validated first).
    * No-op (no change record) when the rule is byte-identical.
    */
-  updateSeriesRule(seriesId: string, rule: string): { seriesId: string; recurrenceRule: string } {
+  updateSeriesRule(
+    seriesId: string,
+    rule: string,
+  ): { seriesId: string; recurrenceRule: string; separated: number; settles?: string[] } {
     if (typeof seriesId !== "string" || seriesId.length === 0) {
       throw new Error("update_series_rule: series_id must be a non-empty string");
     }
@@ -844,27 +1166,40 @@ export class EventCore {
       .get(seriesId);
     if (!row) throw new Error(`series not found: ${seriesId}`);
     if (row.recurrence_rule === validated) {
-      return { seriesId, recurrenceRule: validated }; // idempotent no-op
+      return { seriesId, recurrenceRule: validated, separated: 0 }; // idempotent no-op
     }
-    const hlc = this.hlc.now();
-    createLocalChange(
-      this.db,
-      this.deviceId,
-      {
-        entity_id: seriesId,
-        entity_type: "series",
-        field_path: "recurrence_rule",
-        operation: "set",
-        payload: { value: validated },
-        hlc_now: () => hlc,
-      },
-      (db) => {
-        db.prepare(
-          `UPDATE series SET recurrence_rule = ?, updated_hlc = ? WHERE series_id = ?`,
-        ).run(validated, hlc, seriesId);
-      },
-    );
-    return { seriesId, recurrenceRule: validated };
+    const settles = this.settlesOf(seriesId, ["recurrence_rule"]);
+    let separated = 0;
+    this.db.transaction(() => {
+      const x = baseEventOf(new Hist(this.db), seriesId, "series");
+      if (x !== null && this.liveDeleteFor(x)) {
+        this.writeBundle(x, { rule: validated }); // W1
+      } else {
+        const hlc = this.hlc.now();
+        createLocalChange(
+          this.db,
+          this.deviceId,
+          {
+            entity_id: seriesId,
+            entity_type: "series",
+            field_path: "recurrence_rule",
+            operation: "set",
+            // DC-01 3.5 f: a pending rule repair (history test) writes the creating form, so a device that refused the
+            // original can create the series from it; the new rule fits (an own record over the limit is refused above)
+            payload: ruleRepairPending(new Hist(this.db), seriesId) && x !== null ? { value: validated, base_event_id: x } : { value: validated },
+            hlc_now: () => hlc,
+          },
+          (db) => {
+            db.prepare(
+              `UPDATE series SET recurrence_rule = ?, updated_hlc = ? WHERE series_id = ?`,
+            ).run(validated, hlc, seriesId);
+          },
+        );
+      }
+      // 8.7: dates that no longer fit become their own appointment, in the same transaction
+      separated = this.reconcileGroup(seriesId, "series");
+    })();
+    return { seriesId, recurrenceRule: validated, separated, ...(settles.length > 0 ? { settles } : {}) };
   }
 
   /**
@@ -956,6 +1291,13 @@ export class EventCore {
     // One change record per changed field (DC-01 §3.1), each atomic with the
     // merged row write. Field names in the entity paths use the DC-07 column
     // names verbatim (cancelled/title/start_wall/end_wall/tz_id).
+    // the W1 bundle, the date-field changes and the separation reconcile are ONE transaction
+    this.db.transaction(() => {
+    {
+      // W1 (design-A1 6.5): the repeat has a stored delete nobody has superseded: restore it first (one bundle)
+      const x = baseEventOf(new Hist(this.db), seriesId, "series");
+      if (x !== null && this.liveDeleteFor(x)) this.writeBundle(x, {});
+    }
     for (const field of OVERRIDE_FIELDS) {
       if (!(field in wanted)) continue;
       const fieldHlc = this.hlc.now();
@@ -996,6 +1338,11 @@ export class EventCore {
         },
       );
     }
+    // 8.6: a date edit written locally into a date that is already separated must not leave its values in the override
+    // row (the row stays cancelled with cleared values, as on every device that applies the same change); this also
+    // re-reads separation, which a local date edit can complete.
+    this.reconcileGroup(seriesId, "series");
+    })();
     return {
       seriesId,
       recurrenceId: rid,
@@ -1101,9 +1448,7 @@ export function insertEventRow(
     // all-day or the reverse) fails the CHECK no matter what values the
     // UPDATE would write. All-schedule-column UPDATEs are instead routed
     // through updateEventRowDerived / upsertEventRow.
-    const exists = !!db
-      .prepare("SELECT 1 FROM events WHERE event_id = ?")
-      .get(e.id);
+    const exists = !!prep(db, "SELECT 1 FROM events WHERE event_id = ?").get(e.id);
     if (!exists) {
       insertNewEventRow(db, e, hlc, derived);
     } else {
@@ -1143,7 +1488,7 @@ function insertNewEventRow(
   hlc: number,
   d: ReturnType<typeof derivedScheduleColumns>,
 ): void {
-  db.prepare(`INSERT INTO events (event_id, calendar_id, title, description,
+  prep(db, `INSERT INTO events (event_id, calendar_id, title, description,
       all_day, start_date, end_date, start_wall, end_wall, tz_id,
       utc_start_ms, utc_end_ms, created_hlc, updated_hlc)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(

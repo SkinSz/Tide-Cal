@@ -89,6 +89,8 @@ export interface EventStoreBridge {
     seriesId: string,
     rule: string,
   ): { seriesId: string; recurrenceRule: string } | Promise<{ seriesId: string; recurrenceRule: string }>;
+  /** An existing single appointment starts repeating (optional; same series record as a create-time rule). */
+  makeSeries?(eventId: string, rule: string): { seriesId: string; recurrenceRule: string } | Promise<{ seriesId: string; recurrenceRule: string }>;
   /**
    * DC-12 §2.2/§4.1 write path: create/edit one occurrence override keyed
    * (series_id, recurrence_id). Optional.
@@ -172,6 +174,9 @@ async function withFallback<T>(
   primary: () => Promise<T>,
   fallback: () => Promise<T>,
 ): Promise<T> {
+  // In the shell a backend error must reach the caller: a silent local copy would show events that never
+  // reach the database (same rule as makeSeries below). Only a plain browser degrades to localStorage.
+  if ("__TAURI_INTERNALS__" in globalThis) return primary();
   if (usingFallback) return fallback();
   try {
     return await primary();
@@ -236,8 +241,9 @@ export function listSeries(): Promise<SeriesRow[]> {
   return run().catch((e) => {
     // Plain-browser fallback store: return the LS series data (DC-12) when
     // there is no bridge at all; with a bridge, a failed lookup is simply
-    // "no indicators" (never poison event CRUD — see comment above).
-    if (!bridge) {
+    // "no indicators" (never poison event CRUD — see comment above). In the app a failed lookup is also
+    // "no indicators": never show series from a local copy there.
+    if (!bridge && !("__TAURI_INTERNALS__" in globalThis)) {
       return lsJson<LsSeries>(LS_SERIES_KEY).map((s) => ({
         seriesId: s.seriesId,
         baseEventId: s.baseEventId,
@@ -264,15 +270,22 @@ export function listSeries(): Promise<SeriesRow[]> {
 /** Read one event's reminder, or null (no reminder configured). */
 export function getReminder(
   eventId: string,
-): Promise<{ minutesBefore: number; enabled: boolean } | null> {
-  return invoke<{ minutesBefore: number; enabled: boolean } | null>("get_reminder", {
+): Promise<{ minutesBefore: number; enabled: boolean; atTime?: string | null; count?: number } | null> {
+  return invoke<{ minutesBefore: number; enabled: boolean; atTime?: string | null; count?: number } | null>("get_reminder", {
     event_id: eventId,
   });
 }
 
 /** Create-or-update the event's reminder member (DC-22 D5). */
-export function setReminder(eventId: string, minutesBefore: number): Promise<void> {
-  return invoke("set_reminder", { event_id: eventId, minutes_before: minutesBefore, enabled: true });
+export function setReminder(eventId: string, minutesBefore: number, atTime?: string | null): Promise<void> {
+  // atTime ("HH:MM", 24-hour) is for whole-day reminders (DC-22 C.1). Absent: the field is left out, and saving
+  // clears an earlier time.
+  return invoke("set_reminder", {
+    event_id: eventId,
+    minutes_before: minutesBefore,
+    enabled: true,
+    ...(atTime != null ? { at_time: atTime } : {}),
+  });
 }
 
 /** Remove the event's reminder member. */
@@ -345,7 +358,7 @@ function lsCreateEvent(input: EventInput): CalendarEvent {
 export function updateEvent(
   id: string,
   input: EventInput,
-): Promise<CalendarEvent> {
+): Promise<CalendarEvent & { separated?: number }> {
   // DC-12: recurrenceRule is CREATE-only — never sent on update (rule edits
   // go through updateSeriesRule; the sidecar rejects it otherwise).
   const { recurrenceRule: _drop, ...base } = input;
@@ -422,11 +435,11 @@ export function deleteEvent(id: string): Promise<void> {
 export function updateSeriesRule(
   seriesId: string,
   rule: string,
-): Promise<{ seriesId: string; recurrenceRule: string }> {
+): Promise<{ seriesId: string; recurrenceRule: string; separated?: number }> {
   const bridge = injectedBridge();
   const run = async () => {
     if (bridge?.updateSeriesRule) return bridge.updateSeriesRule(seriesId, rule);
-    return invoke<{ seriesId: string; recurrenceRule: string }>(
+    return invoke<{ seriesId: string; recurrenceRule: string; separated?: number }>(
       "update_series_rule",
       { series_id: seriesId, rule },
     );
@@ -447,6 +460,22 @@ export function updateSeriesRule(
     return withFallback(() => Promise.resolve(run()), fallback);
   }
   return withFallback(() => run(), fallback);
+}
+
+/** An existing single appointment starts repeating with `rule`; it keeps its id, title, time and reminders. */
+export function makeSeries(eventId: string, rule: string): Promise<{ seriesId: string; recurrenceRule: string }> {
+  const bridge = injectedBridge();
+  const fallback = () => {
+    const series: LsSeries = { seriesId: newId(), baseEventId: eventId, recurrenceRule: rule };
+    localStorage.setItem(LS_SERIES_KEY, JSON.stringify([...lsJson<LsSeries>(LS_SERIES_KEY), series]));
+    return Promise.resolve({ seriesId: series.seriesId, recurrenceRule: rule });
+  };
+  if (bridge?.makeSeries) return withFallback(() => Promise.resolve(bridge.makeSeries!(eventId, rule)), fallback);
+  // In the desktop shell a refusal must reach the user (no silent local copy); only a plain browser falls back.
+  if ("__TAURI_INTERNALS__" in globalThis) {
+    return invoke<{ seriesId: string; recurrenceRule: string }>("sync_op", { op: "make_series", args: { event_id: eventId, rule } });
+  }
+  return fallback();
 }
 
 export interface OccurrencePatch {

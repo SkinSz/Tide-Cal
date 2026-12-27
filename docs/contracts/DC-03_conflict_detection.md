@@ -7,6 +7,7 @@ Depends on: Architecture Spec v0.3 §8, §9, §13, §14, §30, §31; DC-01; DC-0
 Unblocks: DC-04 (collection merge), conflict-resolution UI (deferred #12),
           sync protocol conflict-record transport (deferred #11)
 Resolves: deferred decision #3 from Spec §30
+Amendment 2026-11-27 (owner-approved design A1): see the end of this file.
 Changelog: v2 (2026-08-30) — adds §3.2a closing the §3.3 fall-through for
            causally dominated incoming records (QA-1 P11). No prior rule
            changed; §3.1/3.2/3.3-3.7 semantics untouched.
@@ -60,6 +61,15 @@ silent decision. Detection never picks a winner.
      independently even if concurrent. (Recurrence-specific resolution
      semantics beyond this independence are deferred decision #5.)
 
+     RULE [A1]-2.1 (amendment 2026-11-27): A `remove` on
+     (entity_id, "*") is a participant of every conflict entity of that
+     entity that has a concurrent change, and is recorded under that
+     field, never under "*". A whole-event `event` set is a participant
+     of the conflict entities title, description and schedule of its
+     event, with the corresponding part of its value. A remove on a
+     SERIES is not a participant of its "overrides.*" entities
+     (DC-12 4.2); it is a participant of "recurrence_rule".
+
 2.2  Participant Change
 
      An already-applied, un-compacted change record L held locally that
@@ -100,13 +110,10 @@ device evaluates C against all participants L for C's conflict entity:
         locals = [L for L in applied_uncompacted_changes
                   if touches(L, E)]
 
-        // Rule 3.1: identical-value convergence first
-        if effectiveValue(C) == currentLocalValue(E):
-            apply nothing (no-op); return NO_CONFLICT
-
         // Rule 3.2: causal-after applies cleanly
         if for all L in locals: causallyBefore(L, C):
             apply C normally; return NO_CONFLICT
+            // any open record whose participants all precede C closes (4.3)
 
         // Rule 3.2a: stale causal-before = history only (v2)
         if any L in locals: causallyBefore(C, L):
@@ -114,22 +121,26 @@ device evaluates C against all participants L for C's conflict entity:
             store C in history (DC-02 §7) + merge clocks;
             return STALE_SUPERSEDED (no conflict record)
 
-        // Rule 3.3: concurrency check
-        conflicting = [L for L in locals if concurrent(C, L)
-                       and valuesDiffer(C, L)]
-        if conflicting is empty:
-            apply C normally; return NO_CONFLICT
-        else:
+        // Rule 3.3 / 3.8: participants from stored history
+        participants = non-dominated changes on E, including C
+        if count(participants) >= 2 and their values differ:
             do NOT overwrite;
-            create/update Conflict Record per section 4;
+            make the Conflict Record equal the participant set (section 4);
             return CONFLICT
+
+        // Rule 3.1: C equals the displayed value and nothing differing is
+        // concurrent: no-op for the displayed value (C stays a participant)
+        return NO_CONFLICT
 
 Rules in prose:
 
 3.1  IDEMPOTENT CONVERGENCE. If C's effective value equals the local
-     current value of the conflict entity, C is a no-op REGARDLESS of
-     concurrency. Two devices independently writing the same value have
+     current value of the conflict entity, C is a no-op for the displayed
+     value REGARDLESS of concurrency. Two devices independently writing the same value have
      converged; there is nothing to preserve.
+     A change equal to the local value never changes the displayed value;
+     it remains a participant of every conflict with which it is
+     concurrent (3.8).
 
 3.2  CAUSAL-AFTER. If C is causally after every participant (per DC-02
      sameOrDescendant), C applies normally. No conflict exists — later
@@ -187,6 +198,15 @@ Rules in prose:
      All remaining collection-wide semantics (ordering, bulk merge,
      member identity edge cases) are DC-04.
 
+3.8  PARTICIPANTS ARE DERIVED FROM STORED HISTORY (amendment 2026-11-27).
+     Participants are the changes on the conflict entity that no other
+     change on it dominates, computed from stored history and
+     recomputed whenever a change on the entity is stored. Arrival order
+     is not causal order; a change dominated by another stored change
+     never joins. A conflict exists while two or more participants have
+     differing values. When a conflict is not open, the stored row of
+     the entity equals the value of its non-dominated change.
+
 ==================================================
 4. CONFLICT RECORD
 ==================================================
@@ -209,7 +229,9 @@ participants        array    Every change record taking part, including
                                  "causality_clock": { ... },
                                  "payload":         ...
                                }
-                             Participants are immutable once added.
+                             Participants are recomputed (3.8); the record
+                             of an open conflict equals the current
+                             participant set.
 
 detected_at_hlc     integer  HLC of the DETECTING device at detection.
                              Presentation/ordering only (§5).
@@ -252,21 +274,26 @@ Rules:
      dropped, or auto-resolved by any timer, restart, sync cycle, or
      compaction pass.
 
-4.2  Conflict records are synchronizable metadata: other devices can
-     learn resolution outcomes so the same user does not resolve the same
-     conflict twice. They travel as data like any other synchronized
-     content. The exact wire transport and propagation semantics belong to
-     the sync protocol contract (deferred #11); this contract only fixes
-     the persisted shape.
+4.2  Resolution outcomes reach other devices as the resolution change
+     itself (4.4); no separate conflict-record message exists.
 
 4.3  Resolution transitions (unresolved -> resolved_*) are performed only
      through explicit resolution actions (UI contract, deferred #12) —
      never as a side effect of detection, application, or sync.
+     (Amendment 2026-11-27) A conflict never closes by timer, restart or
+     compaction. It closes when stored history contains a change that
+     dominates all its participants (a resolution, a later edit, a later
+     delete). Detection never picks a winner.
 
 4.4  On keep_local / keep_incoming / custom resolution, the winning value
      is written back as a NORMAL new change record (with fresh local_seq
      and causality clock) so that resolution itself propagates causally.
      The original participants remain referenced by the conflict record.
+     (Amendment 2026-11-27) The resolution replays the chosen
+     participant's own entity type, field path, operation and payload; a
+     delete is a remove of the whole entity; a write against an entity
+     that has an unsuperseded whole-entity remove is written as a
+     restore (DC-12 4.4).
 
 ==================================================
 5. PROHIBITION ON TIMESTAMP-BASED RESOLUTION
@@ -344,8 +371,11 @@ TR-4  Delete-vs-edit concurrency (set/remove and member-level variants)
 
 TR-5  Identical-value convergence: delivering a change whose effective
       value deep-equals the local current value — under any concurrency,
-      k>=1 times, in any order — results in no conflict record and no
-      state change beyond clock advancement (idempotent).
+      k>=1 times, in any order — never changes the displayed value and
+      creates no conflict record of its own (idempotent, no state change
+      beyond clock advancement). Where a differing concurrent change
+      exists, the identical-valued change is a participant of that one
+      conflict (3.1, 3.8), in every arrival order.
 
 TR-6  Series-rule vs override independence: a concurrent series-rule edit
       and occurrence-override edit produce NO conflict between them and
@@ -357,14 +387,16 @@ TR-7  No-LWW assertion: behavioral + static test that no execution path
       (INVARIANT 7, Spec [21]); every concurrent differing pair surfaces
       as an unresolved conflict record.
 
-TR-8  Persistence: conflict records survive process restart and
-      backup/restore cycles unresolved, byte-identical (modulo storage
-      encoding); none is dropped, auto-resolved, or re-detected as a
-      duplicate conflict_id.
+TR-8  Persistence: open conflict records survive process restart and
+      backup/restore cycles with the same conflict entity, participants
+      and values (modulo storage encoding), and equal the set recomputed
+      from stored history (3.8); none is dropped, auto-resolved, or
+      duplicated.
 
 TR-9  Multi-participant collapse: an incoming change concurrent with N
       local changes on the same conflict entity produces exactly one
-      conflict record listing all N+1 participants.
+      conflict record listing all N+1 participants (those that no other
+      stored change dominates, 3.8).
 
 TR-10 Member boundary cases: same-member differing-value adds conflict;
       same-member identical-value adds converge idempotently; different-
@@ -397,3 +429,19 @@ TR-10 Member boundary cases: same-member differing-value adds conflict;
   -> DC-04
 - How the UI enumerates and presents unresolved conflict records
   -> deferred #12
+
+==================================================
+AMENDMENT 2026-11-27 (owner-approved design A1): CONFLICTS FROM STORED HISTORY
+==================================================
+
+Changed: 2.1 (rule [A1]-2.1: whole-entity remove and whole-event set as
+participants; series remove vs rule); 3.1 (equal value is a no-op for
+display only, stays a participant); new 3.8 (participants derived from
+stored history); section 4 participants line (recomputed, not immutable);
+4.2 (replaced: no separate conflict-record message); 4.3 (closure rule);
+4.4 (replay of the chosen participant, restore).
+Consequence for the statuses in section 4: a conflict closed by a change
+that arrives from another device, or by a plain later edit, is recorded as
+"obsolete" (DC-14 7.1) rather than a resolved_* value.
+The 3.1 pseudocode order, TR-5, TR-8 and TR-9 were rewritten in place to
+match.

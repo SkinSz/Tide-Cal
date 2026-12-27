@@ -61,6 +61,13 @@ class DomEl {
   closed = false;
   draggable = false;
   listeners = new Map<string, Set<Listener>>();
+  attrs: Record<string, string> = {};
+  setAttribute(name: string, value: string): void {
+    this.attrs[name] = String(value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs[name] ?? null;
+  }
   constructor(public tagName = "div") {
     this.classList = new ClassList(this);
     allElements.add(this);
@@ -373,5 +380,123 @@ describe("week view: drag ghost shows the live snapped target time", () => {
       el.classList.contains("drag-ghost"),
     );
     expect(after).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Keyboard model in week view (owner report 2026-11-23: "week view doesn't
+// work at all"). Same rules as month view: one day column is the tab stop,
+// arrows move it, focus follows, a click makes the clicked day the stop.
+// ---------------------------------------------------------------------------
+
+function wkey(el: DomEl, k: string): void {
+  const e = { key: k, target: el, preventDefault() {}, stopPropagation() {} };
+  for (const fn of el.listeners.get("keydown") ?? []) fn(e);
+}
+const wsettle = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+};
+function weekStops(grid: DomEl): DomEl[] {
+  return grid.children.filter(
+    (c) => c.classList.contains("day-col") && (c as unknown as { tabIndex: number }).tabIndex === 0,
+  );
+}
+
+describe("week view keyboard", () => {
+  test("exactly one day column is the tab stop", async () => {
+    const grid = await renderWeek();
+    expect(weekStops(grid)).toHaveLength(1);
+  });
+
+  test("ArrowRight moves the tab stop and focus to the next day", async () => {
+    const grid = await renderWeek();
+    const cols = grid.children.filter((c) => c.classList.contains("day-col"));
+    const stop = weekStops(grid)[0]!;
+    const i = cols.indexOf(stop);
+    const focused: DomEl[] = [];
+    const orig = DomEl.prototype.focus;
+    DomEl.prototype.focus = function (this: DomEl) { focused.push(this); };
+    try {
+      wkey(stop, i < 6 ? "ArrowRight" : "ArrowLeft");
+      await wsettle();
+      const g2 = byId.get("calendar-grid")!;
+      const cols2 = g2.children.filter((c) => c.classList.contains("day-col"));
+      const stop2 = weekStops(g2)[0]!;
+      expect(cols2.indexOf(stop2)).toBe(i < 6 ? i + 1 : i - 1);
+      expect(focused.at(-1)).toBe(stop2);
+    } finally {
+      DomEl.prototype.focus = orig;
+    }
+  });
+
+  test("a mouse click on a day makes it the tab stop and keeps keyboard focus there", async () => {
+    const grid = await renderWeek();
+    const cols = grid.children.filter((c) => c.classList.contains("day-col"));
+    const stop = weekStops(grid)[0]!;
+    const other = cols.find((c) => c !== stop)!;
+    const focused: DomEl[] = [];
+    const orig = DomEl.prototype.focus;
+    DomEl.prototype.focus = function (this: DomEl) { focused.push(this); };
+    try {
+      other.dispatch("click");
+      await wsettle();
+      const g2 = byId.get("calendar-grid")!;
+      const stop2 = weekStops(g2)[0]!;
+      expect(stop2.dataset.date).toBe(other.dataset.date);
+      expect(focused.at(-1)).toBe(stop2);
+    } finally {
+      DomEl.prototype.focus = orig;
+    }
+  });
+});
+
+describe("week view keyboard: Up/Down walk the hours (owner report 2026-11-23)", () => {
+  function kbHour(col: DomEl): number[] {
+    return col.children
+      .filter((c) => c.classList.contains("hour-cell") && c.classList.contains("kb-hour"))
+      .map((c) => Number(c.dataset.hour));
+  }
+  test("Down/Up change the hour of the focused day, never the week", async () => {
+    const grid = await renderWeek();
+    const label = byId.get("cal-label")!.textContent;
+    const stop = weekStops(grid)[0]!;
+    const [h0] = kbHour(stop);
+    expect(h0).toBeTypeOf("number");
+    wkey(stop, h0! < 23 ? "ArrowDown" : "ArrowUp");
+    await wsettle();
+    const want = h0! < 23 ? h0! + 1 : h0! - 1;
+    expect(kbHour(stop)).toEqual([want]); // same column, next hour
+    expect(byId.get("cal-label")!.textContent).toBe(label); // the week did not move
+    expect(stop.getAttribute("aria-label")).toMatch(/\d{1,2}:00/);
+  });
+
+  test("Enter creates the appointment at the keyboard hour", async () => {
+    const grid = await renderWeek();
+    const stop = weekStops(grid)[0]!;
+    wkey(stop, "ArrowDown");
+    const [h] = kbHour(stop);
+    const got: string[] = [];
+    docListeners.set("tide:neweventat", new Set<Listener>([(e: unknown) => { got.push((e as { detail: string }).detail); }]));
+    wkey(stop, "Enter");
+    expect(got).toHaveLength(1);
+    expect(new Date(got[0]!).getHours()).toBe(h);
+  });
+});
+
+describe("week view click highlights like month view (owner report 2026-11-23)", () => {
+  test("clicking an hour slot marks the day as selected and the slot as picked", async () => {
+    const grid = await renderWeek();
+    const cols = grid.children.filter((c) => c.classList.contains("day-col"));
+    const target = cols.find((c) => !c.classList.contains("day-selected"))!;
+    const band = target.children.find((c) => c.classList.contains("hour-cell") && c.dataset.hour === "10")!;
+    target.dispatch("click", band);
+    expect(target.classList.contains("day-selected")).toBe(true);
+    expect(cols.filter((c) => c.classList.contains("day-selected"))).toEqual([target]);
+    const picked = grid.querySelectorAll(".picked-band").filter((b) => b.classList.contains("hour-cell"));
+    expect(picked).toEqual([band]);
+    // keyboard continues from the clicked slot
+    wkey(target, "ArrowDown");
+    const picked2 = grid.querySelectorAll(".picked-band").filter((b) => b.classList.contains("hour-cell"));
+    expect(picked2.map((b) => b.dataset.hour)).toEqual(["11"]);
   });
 });

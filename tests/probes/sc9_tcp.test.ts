@@ -1,4 +1,4 @@
-// SC9: real TCP end-to-end convergence x3 (Noise_XX over 127.0.0.1, ports 41000-41999)
+// SC9: real TCP end-to-end convergence x3 (Noise_XX over 127.0.0.1, OS-assigned ports)
 //
 // Pkg5b-completion anti-entropy diagnosis (docs/qa/remediation/pkg5b-report.md §6):
 // DC-08 §4 defines ONE session as bidirectional anti-entropy — "Both sides run the
@@ -59,9 +59,8 @@ test("SC9 real TCP full sessions x3: bidirectional convergence", async () => {
     pairDevices(a, b);
     for (let i = 0; i < 5; i++) mkEvent(a, `tcp-r${run}-srv-${i}`);
 
-    const port = 41060 + run;
     const serverSessions: Promise<unknown>[] = [];
-    const srv = await serveSync(a.identity.privateKey, port, (s) => {
+    const srv = await serveSync(a.identity.privateKey, 0, (s) => {
       const eng = createSyncEngine({ db: a.db, selfDeviceId: a.identity.deviceId, mutateEntity: makeEntityMutator() });
       // Pkg5b-completion: record the responder's session promise so the probe can
       // await it (DC-08 §4 independence of the two directions; see header note).
@@ -72,7 +71,7 @@ test("SC9 real TCP full sessions x3: bidirectional convergence", async () => {
     });
 
     // phase 1: A -> B over real TCP
-    const s1 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+    const s1 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
     const engCli1 = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
     const p1 = await Promise.race([
       engCli1.runSession(s1.json as never).then(() => "resolved", (e) => `rejected:${String(e).slice(0, 60)}`),
@@ -85,7 +84,7 @@ test("SC9 real TCP full sessions x3: bidirectional convergence", async () => {
     // phase 2: B creates, B -> A over real TCP
     mkEvent(b, `tcp-r${run}-cli-1`);
     mkEvent(b, `tcp-r${run}-cli-2`);
-    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", port);
+    const s2 = await connectSync(b.identity.privateKey, "127.0.0.1", srv.actualPort);
     const engCli2 = createSyncEngine({ db: b.db, selfDeviceId: b.identity.deviceId, mutateEntity: makeEntityMutator() });
     const p2 = await Promise.race([
       engCli2.runSession(s2.json as never).then(() => "resolved", (e) => `rejected:${String(e).slice(0, 60)}`),

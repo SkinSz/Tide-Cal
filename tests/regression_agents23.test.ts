@@ -15,6 +15,7 @@
 //                                 pending rows it covers.
 //   R5  knowledge loss on start — loadKnowledgeFromDb restores applied_upto
 //                                 + pending from durable tables.
+import { testDeviceId } from "./helpers/batchb_ids.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -116,7 +117,7 @@ describe("R1: single identity across EventCore + sync engine", () => {
 describe("R2: remote schedule changes survive allDay flips", () => {
   // EventCore ensures the default calendar exists (FK target for event rows).
   function freshCoreDb(): ReturnType<typeof openDatabase> {
-    return new EventCore(dbPath).db;
+    return new EventCore(dbPath, testDeviceId("core")).db;
   }
 
   function seedTimedEvent(db: ReturnType<typeof openDatabase>): void {

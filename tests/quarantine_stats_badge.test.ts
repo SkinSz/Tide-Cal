@@ -7,9 +7,8 @@
 // 16:27 "tide sidecar bundle not found"). With no sidecar, BOTH
 // quarantine_stats AND the list_quarantine fallback in
 // fetchQuarantineStats() fail, so refreshSyncErrorsBadge() degrades to "?".
-// dist/ is untracked, so a source-green tree can still ship a broken
-// runtime artifact — the bundle guard at the bottom of this file pins the
-// artifact to the current stats contract.
+// dist/ is untracked, so the bundle guard at the bottom of this file builds
+// the sidecar from the current source and pins it to the stats contract.
 //
 // This file pins three layers of the contract:
 //   1. source: quarantine_stats through the real stdio JSON-RPC envelope
@@ -17,10 +16,12 @@
 //      resolved_at_hlc (and after TD-008 retention pruning);
 //   2. source: the same result reached through the badge refresh path
 //      renders "0", while RPC failure renders "?" (causality pair);
-//   3. artifact: dist/sidecar.mjs (the bundle the Rust shell actually
-//      spawns) is not stale w.r.t. the stats contract.
-import { describe, expect, test, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+//   3. artifact: a bundle built from the current source (the build the Rust
+//      shell spawns) carries the stats contract.
+import { describe, expect, test, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import { buildSidecar, removeBuild } from "./real_sidecar.ts";
+import { EndpointCache } from "../src/network/endpoint_bridge.ts";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -110,7 +111,7 @@ function makeCoreWithAllRowsResolved(): EventCore {
 function makeDispatch(core: EventCore): Dispatcher {
   const identity = loadOrCreateIdentity(dir);
   const sync = new SyncManager(core, identity, dir);
-  return makeSyncDispatcher(sync, core);
+  return makeSyncDispatcher(sync, core, { endpointCache: new EndpointCache() });
 }
 
 describe("TD-badge: quarantine_stats after ALL rows are resolved (source)", () => {
@@ -153,7 +154,7 @@ describe("TD-badge: quarantine_stats after ALL rows are resolved (source)", () =
     const core = new EventCore(join(dir, "core.db"), "d-self");
     const identity = loadOrCreateIdentity(dir);
     const sync = new SyncManager(core, identity, dir);
-    const dispatch: Dispatcher = makeSyncDispatcher(sync, core);
+    const dispatch: Dispatcher = makeSyncDispatcher(sync, core, { endpointCache: new EndpointCache() });
 
     const line = JSON.parse(
       await handleLine(
@@ -244,21 +245,19 @@ describe("TD-badge: badge refresh causality (0 with fix, ? without)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Artifact guard: dist/sidecar.mjs is what the Rust shell actually spawns.
-// It is untracked, so a source-green tree can drift. If the bundle is stale
-// w.r.t. the stats contract, THIS fails — run `npm run sidecar:build`.
+// Artifact guard: a bundle built from the CURRENT source (per run, TD-082)
+// carries the stats contract. It does not inspect the shipped dist/ bundle:
+// a stale shipped bundle is caught by rebuilding before release.
 // ---------------------------------------------------------------------------
 
-const SIDECAR_PATH = join(import.meta.dirname ?? ".", "..", "dist", "sidecar.mjs");
+let SIDECAR_PATH = "";
 
-describe("TD-badge: shipped sidecar bundle is not stale (root-cause guard)", () => {
-  test("dist/sidecar.mjs contains the current quarantine_stats contract", () => {
-    if (!existsSync(SIDECAR_PATH)) {
-      console.warn(
-        "[td-badge-guard] dist/sidecar.mjs absent — skipping artifact check",
-      );
-      return;
-    }
+describe("TD-badge: a bundle built from the current source carries the quarantine_stats contract", () => {
+  beforeAll(() => {
+    SIDECAR_PATH = buildSidecar("qbadge"); // TD-082: built for this run, never a pre-existing dist/sidecar.mjs
+  }, 180_000);
+  afterAll(() => removeBuild("qbadge"));
+  test("a freshly built sidecar bundle contains the current quarantine_stats contract", () => {
     const bundle = readFileSync(SIDECAR_PATH, "utf8");
     const markers: Array<[string, string]> = [
       ['case "quarantine_stats"', "stats op wired into the sync dispatcher"],
@@ -274,7 +273,7 @@ describe("TD-badge: shipped sidecar bundle is not stale (root-cause guard)", () 
     for (const [marker, why] of markers) {
       expect(
         bundle.includes(marker),
-        `stale sidecar bundle: missing ${marker} (${why}) — run \`npm run sidecar:build\` and relaunch`,
+        `sidecar bundle from current source: missing ${marker} (${why}) (the source no longer produces the stats contract)`,
       ).toBe(true);
     }
   });

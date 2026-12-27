@@ -161,6 +161,13 @@ Properties that follow from these definitions:
 4.4  applied_upto advances only along contiguous application:
          apply(d, seq): if seq == applied_upto[d] + 1 then advance and
          drain consecutive members of pending; else buffer in pending.
+         (Amendment 2026-12-06, build round 4) A number that carries a
+         skip row (set aside, TD-001) is resolved, not a gap: "seq ==
+         applied_upto[d] + 1" reads "seq is the next number without a
+         skip row", and the drain steps over skip rows to the next
+         buffered member. A buffered number that is the next one in this
+         sense is requested again (neededRanges), so it cannot stay
+         buffered.
 
 ==================================================
 5. MISSING-CHANGE DETECTION
@@ -234,7 +241,8 @@ relays NEVER rewrite causality_clock or local_seq.
              -> duplicate: drop silently, still merge sender's clock (§4.2).
 
 7.2  Out-of-order arrival. seq > applied_upto + 1 -> store in pending;
-     do not apply. When the gap fills, drain consecutively.
+     do not apply. When the gap fills, drain consecutively
+     (numbers with a skip row are stepped over, 4.4).
 
 7.3  Gap handling. If a needed range does not arrive within normal
      operation, the missing-change computation (§5) re-reports it on the

@@ -14,7 +14,7 @@
 //
 // Usage:
 //   node tests/probes/three_device_harness.mjs [--scenario=NAME|all]
-//        [--port-base=41900] [--keep] [--inject-failure] [--report-dir=DIR]
+//        [--port-base=31900] [--keep] [--inject-failure] [--report-dir=DIR]
 //        [--seed=N]
 //
 // Exit code 0 = all requested scenarios PASS, 1 = any FAIL.
@@ -36,7 +36,14 @@ const SIDECAR = path.join(REPO_ROOT, "dist", "sidecar.mjs");
 const HARNESS_VERSION = "3dev-harness-1.0";
 
 // --- determinism controls ---------------------------------------------------
-const DEFAULT_PORT_BASE = 41900; // reserved band 41900-41999 (proposal)
+// TD-013: the band sits BELOW every common OS ephemeral (outbound) port
+// range (Linux default 32768-60999, Windows/macOS 49152-65535). The old band
+// 41900-41999 lay inside the Linux range, so a sidecar's own outbound sync
+// or pairing socket (or one in TIME_WAIT) could occupy a port a later
+// scenario then had to listen on: transient EADDRINUSE that nothing held a
+// moment later. Ports stay deterministic per run: scenario i uses
+// PORT_BASE + 10*i + device index.
+const DEFAULT_PORT_BASE = 31900; // reserved band 31900-31999
 const BIND_VERIFY_TIMEOUT_MS = 10000; // fail fast if a bind lost a port race
 const RPC_TIMEOUT_MS = 15000; // per-op deadline (covers sidecar scheduling)
 const SYNC_RPC_TIMEOUT_MS = 22000; // sync_now: >= engine idle bound (15s) + margin
@@ -190,12 +197,33 @@ async function assertPortFree(port, label) {
   if (!ok) throw new Error(`port ${port} for ${label} already in use — refusing to race (fast-fail)`);
 }
 
+/** One TCP connect to the device's sync listener; resolves true if accepted. */
+function listenerAccepts(port) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: "127.0.0.1", port });
+    sock.once("connect", () => {
+      sock.destroy(); // handshake never starts: the sidecar just drops it
+      resolve(true);
+    });
+    sock.once("error", () => resolve(false));
+  });
+}
+
+const BIND_FAILURE_MARK = "sync listener failed to start";
+
 async function waitHealthy(dev) {
-  // device_info forces listener startup; verify the advertised port matches
-  // ours so a lost bind race fails the run immediately.
+  // device_info forces listener startup. Its listening_port only echoes the
+  // REQUESTED port (the bind is async and a failure is merely logged), so a
+  // matching number proves nothing (TD-013). Proof of a bound listener is a
+  // real TCP accept on that port. If the bind failed, the next device_info
+  // makes the sidecar try again: this loop is that bounded bind-retry
+  // (BIND_VERIFY_TIMEOUT_MS), and every failed attempt is logged.
   const deadline = Date.now() + BIND_VERIFY_TIMEOUT_MS;
   let lastErr;
+  let attempt = 0;
+  let bindFailuresSeen = 0;
   while (Date.now() < deadline) {
+    attempt++;
     try {
       const info = await dev.rpc("device_info", {}, 4000);
       dev.deviceId = info.device_id;
@@ -204,13 +232,42 @@ async function waitHealthy(dev) {
           `${dev.name}: listener on ${info.listening_port}, expected ${dev.port} (bind lost race?)`,
         );
       }
-      return info;
+      if (await listenerAccepts(dev.port)) {
+        if (attempt > 1) log(`  [bind] ${dev.name}: port ${dev.port} accepting after ${attempt} attempts`);
+        return info;
+      }
+      const failures = dev.stderrTail.filter((l) => l.includes(BIND_FAILURE_MARK));
+      const fresh = failures.slice(bindFailuresSeen);
+      bindFailuresSeen = failures.length;
+      throw new Error(
+        `${dev.name}: nothing accepting on port ${dev.port}` +
+          (fresh.length > 0 ? ` (sidecar: ${fresh[fresh.length - 1]})` : ""),
+      );
     } catch (e) {
       lastErr = e;
+      log(`  [bind] ${dev.name}: attempt ${attempt} not ready: ${e.message ?? e}`);
       await new Promise((r) => setTimeout(r, 150));
     }
   }
-  throw new Error(`${dev.name}: device_info failed within ${BIND_VERIFY_TIMEOUT_MS}ms: ${lastErr}`);
+  throw new Error(`${dev.name}: listener not verified within ${BIND_VERIFY_TIMEOUT_MS}ms: ${lastErr}`);
+}
+
+/**
+ * TD-013: refuse (loudly) a port band that overlaps this host's ephemeral
+ * range; outbound sockets could take a band port at any moment.
+ */
+function ephemeralRange() {
+  try {
+    const [lo, hi] = fs
+      .readFileSync("/proc/sys/net/ipv4/ip_local_port_range", "utf8")
+      .trim()
+      .split(/\s+/)
+      .map(Number);
+    if (Number.isInteger(lo) && Number.isInteger(hi)) return { lo, hi, source: "linux" };
+  } catch {
+    /* not Linux */
+  }
+  return { lo: 49152, hi: 65535, source: "IANA default" };
 }
 
 // --- pairing (real DC-05 over real Noise_XX TCP) -----------------------------
@@ -246,7 +303,15 @@ async function pair(a, b) {
 const pace = (ms = INTER_SESSION_PACE_MS) => new Promise((r) => setTimeout(r, ms));
 
 async function syncNow(from, to) {
-  const stats = await from.rpc("sync_now", { host: "127.0.0.1", port: to.port }, SYNC_RPC_TIMEOUT_MS);
+  // Same path as the product: the shell's mDNS answer for `to` (all addresses
+  // + shared port) reaches `from`, then sync_now {device_id} dials it.
+  const toInfo = await to.rpc("device_info");
+  await from.rpc("mdns_event", {
+    kind: "added", instance_name: toInfo.instance_name, hosts: ["127.0.0.1"], port: to.port,
+    interface: "lo", observed_at: Date.now(), ttl_ms: 120000,
+  });
+  const res = await from.rpc("sync_now", { device_id: to.deviceId }, SYNC_RPC_TIMEOUT_MS);
+  const stats = res.session;
   return {
     from: from.name,
     to: to.name,
@@ -704,6 +769,105 @@ SCENARIOS.stall_repro = async (rec, portBase) => {
   }
 };
 
+SCENARIOS.unpair_propagation = async (rec, portBase) => {
+  // Batch C (owner 2026-12-10) on the BUILT bundle: A unpairs B and ONLY the direct A-B link is cut.
+  // B is refused by A; B still syncs with C; B's later event reaches A through C; B cannot
+  // re-pair with A under its old id.
+  const [a, b, c] = await spawnAndPair(rec, portBase, 3);
+  rec.pairing.push(await pair(b, c)); // full mesh: C must trust B for the refusal to matter
+  const expected = new ExpectedState();
+  rec.stages = [];
+  await mkEvent(b, expected, "from-B-before", 1, 9);
+  rec.sync_sessions = [];
+  rec.sync_sessions.push(await syncAttempt(b, a, false));
+  rec.sync_sessions.push(await syncAttempt(b, c, false));
+  rec.sync_sessions.push(await syncAttempt(c, a, false));
+  await pace();
+  let noConfirm = null;
+  try {
+    await a.rpc("unpair_device", { device_id: b.deviceId });
+  } catch (e) {
+    noConfirm = String(e.message ?? e);
+  }
+  rec.stages.push(`unpair without confirm: ${noConfirm}`);
+  if (!noConfirm || !noConfirm.includes("ERR_CONFIRM")) throw new Error("unpair_device ran without confirm:true");
+  const res = await a.rpc("unpair_device", { device_id: b.deviceId, confirm: true });
+  rec.unpair_result = { already: res.already, peers_to_tell: res.peers_to_tell };
+  if (res.already !== false || "peers_to_tell" in res) throw new Error(`unexpected unpair result ${JSON.stringify(rec.unpair_result)}`);
+  await pace(1500);
+  await mkEvent(b, expected, "from-B-after", 1, 11);
+  const toC = await syncAttempt(b, c);
+  const toA = await syncAttempt(b, a);
+  rec.sync_sessions.push(toA, toC);
+  const refused = (s) => typeof s.error === "string" && s.error.includes("The other device refused the connection");
+  if (!refused(toA)) throw new Error(`B was not refused by A: A=${toA.error ?? "ok"}`);
+  if (toC.error) throw new Error(`B must still sync with C: ${toC.error}`);
+  rec.sync_sessions.push(await syncAttempt(c, a, false)); // B's later event reaches A through C
+  await pace();
+  const bDevices = await b.rpc("list_paired_devices");
+  const hint = (bDevices.devices ?? []).find((d) => d.device_id === a.deviceId)?.refused_us === true;
+  rec.stages.push(`P6 hint on B for A: ${hint}`);
+  const aDevices = await a.rpc("list_paired_devices");
+  if ((aDevices.devices ?? []).some((d) => d.device_id === b.deviceId)) throw new Error("B still listed on A");
+  if (!((await c.rpc("list_paired_devices")).devices ?? []).some((d) => d.device_id === b.deviceId)) throw new Error("B must stay paired on C");
+  // same-id re-pair refused (P10)
+  let repair = null;
+  try {
+    const offer = await a.rpc("pairing_offer", { name: a.name });
+    await b.rpc("pairing_accept", { qr_text: offer.qr_text, name: b.name });
+  } catch (e) {
+    repair = String(e.message ?? e);
+  }
+  rec.stages.push(`same-id re-pair: ${repair}`);
+  const repairRefused = repair !== null && repair.includes("This device was unpaired earlier. To pair it again, start it fresh first.");
+  a._lastListEvents = await readEvents(a);
+  c._lastListEvents = await readEvents(c);
+  rec.expected_events = expected.array();
+  rec.result = verifyDevices([a, c], expected);
+  rec.pass = rec.result.ok && hint && repairRefused;
+  if (!rec.pass) rec.error = rec.result.detail.join(" | ") || `hint=${hint} repairRefused=${repairRefused}`;
+};
+
+SCENARIOS.large_backlog = async (rec, portBase) => {
+  // TD-064 on the BUILT bundle: a backlog far above one 256-record batch,
+  // with realistic event payloads (~1 KB per record), created on A and then
+  // synced to B and C. Batches are byte-sized and larger than one Noise
+  // transport message, so this exercises the fragment path (DC-08
+  // Appendix C); a failed session must not report success.
+  const [a, b, c] = await spawnAndPair(rec, portBase, 3);
+  const expected = new ExpectedState();
+  const N = 1500;
+  rec.expected_state = `A creates ${N} events with realistic descriptions; B and C must reach exactly that state`;
+  const desc = (i) =>
+    `Agenda #${i}: Quartalsplanung mit dem Team Nord — Budget, Roadmap, Urlaubsplanung. ` +
+    `Bitte vorher die Unterlagen im geteilten Ordner lesen (Präsentation v3, Zahlen Q3). ` +
+    `Dial-in: +49 30 1234567, PIN 4711#. Ort: Gebäude B, Raum 3.14, 3. OG, links neben der Küche. ` +
+    `Notes: bring laptop, charger; parking at the rear entrance. Follow-up actions owner: Jürgen, Ana, Søren. ` +
+    `Reminder: café order by 09:30 ☕. Links: https://example.invalid/meetings/${i}/notes?ref=calendar&lang=de`;
+  for (let i = 0; i < N; i++) {
+    await mkEvent(a, expected, `Planning session ${i} — Büro Nord`, 1 + (i % 60), 8 + (i % 10), desc(i));
+  }
+  rec.sync_sessions = [];
+  const drive = await driveToConvergence(
+    a, b, c,
+    async (devices) => {
+      for (const d of devices) d._lastListEvents = await readEvents(d);
+      return verifyDevices(devices, expected).ok;
+    },
+    rec.sync_sessions,
+  );
+  rec.drive_rounds = drive.rounds;
+  rec.event_counts = Object.fromEntries([a, b, c].map((d) => [d.name, (d._lastListEvents ?? []).length]));
+  rec.stages = [`event counts after drive: ${JSON.stringify(rec.event_counts)}`];
+  rec.result = verifyDevices([a, b, c], expected);
+  rec.pass = rec.result.ok && drive.converged;
+  if (!rec.pass) {
+    rec.error =
+      `not converged: counts ${JSON.stringify(rec.event_counts)} (expected ${N} each); ` +
+      `sessions ${JSON.stringify(rec.sync_sessions.map((s) => [s.from, s.to, s.receivedApplied ?? s.error]))}`;
+  }
+};
+
 // --- report formatting -------------------------------------------------------
 function markdownDigest(run) {
   const L = [];
@@ -821,6 +985,15 @@ async function main() {
 
   // Fast failure for port races: verify the whole band up-front.
   const maxOffset = requested.length * 10 + 4;
+  const eph = ephemeralRange();
+  if (PORT_BASE <= eph.hi && PORT_BASE + maxOffset - 1 >= eph.lo) {
+    console.error(
+      `port band ${PORT_BASE}-${PORT_BASE + maxOffset - 1} overlaps the ephemeral range ` +
+        `${eph.lo}-${eph.hi} (${eph.source}); outbound sockets can steal band ports ` +
+        `(TD-013). Choose --port-base below ${eph.lo}.`,
+    );
+    process.exit(2);
+  }
   for (let i = 0; i < maxOffset; i++) {
     await assertPortFree(PORT_BASE + i, `port band +${i}`);
   }

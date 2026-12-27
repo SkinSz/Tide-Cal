@@ -1,0 +1,67 @@
+name: android
+
+# TD-149 WP 1: build-only check that the Android shell compiles and packages.
+# Debug APKs for the emulator (x86_64) and the phone (aarch64), plus an unsigned release build check. No signing, no publishing.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Android SDK and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          NDK_BIN=$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android31-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CC_x86_64_linux_android=$NDK_BIN/x86_64-linux-android31-clang" >> "$GITHUB_ENV"
+          echo "AR_x86_64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+
+      - run: npm ci
+
+      # Gitignored placeholder; the Android config removes the resource, this keeps the desktop build script happy.
+      - run: mkdir -p src-tauri/resources/runtime-node && touch src-tauri/resources/runtime-node/node.exe
+
+      # TD-149 WP 3a: libnode.so and libbetter_sqlite3.so are built by hand (WP 0) and are not in the repository,
+      # so this APK has the shell and the JNI glue but NO core: it builds and packages, it cannot start the core.
+      - run: echo "::warning::APK built without libnode.so, libbetter_sqlite3.so and the core bundle (scripts/android_prepare_native.sh needs the local WP 0 build output)"
+
+      - run: npx tauri android build --debug --target x86_64 --target aarch64 --apk
+
+      # TD-149 WP 10: proves an UNSIGNED release build still compiles (no keystore.properties here, no secrets).
+      - run: npx tauri android build --target aarch64 --apk
+
+      - name: Unsigned release APK exists and is not signed
+        run: |
+          apk=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk | head -1)
+          echo "$apk"
+          if "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"; then echo "::error::release APK is signed in CI"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tide-android-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk

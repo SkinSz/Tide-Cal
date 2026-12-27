@@ -5,7 +5,8 @@
 // by the test driver from its own operation log, never from
 // buildSnapshot/applySnapshot/sweep outputs (see
 // docs/qa/remediation/pkg1-diagnosis.md §6/§8).
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { afterAll } from "vitest";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -18,6 +19,16 @@ import { createHash } from "node:crypto";
 
 let runCounter = 0;
 
+/**
+ * Snapshots are off by default in the engine. A test file whose subject is
+ * snapshot / offer traffic calls useSnapshots() once so the engines this
+ * helper builds opt in (`snapshots: true`). The default stays off.
+ */
+let snapshotsOptIn = false;
+export function useSnapshots(on = true): void {
+  snapshotsOptIn = on;
+}
+
 export interface Device {
   tag: string;
   dir: string;
@@ -26,12 +37,27 @@ export interface Device {
   identity: ReturnType<typeof loadOrCreateIdentity>;
 }
 
+// TD-109: every device folder is removed when the importing test file ends.
+const madeDevices: Device[] = [];
+afterAll(() => {
+  for (const d of madeDevices.splice(0)) {
+    try {
+      d.core.db.close();
+    } catch {
+      /* already closed */
+    }
+    rmSync(d.dir, { recursive: true, force: true });
+  }
+});
+
 export function makeDevice(tag: string): Device {
   runCounter++;
   const dir = mkdtempSync(join(tmpdir(), `tide-pkg1-${process.pid}-${tag}-${runCounter}-`));
   const identity = loadOrCreateIdentity(dir);
   const core = new EventCore(join(dir, "tide.db"), identity.deviceId);
-  return { tag, dir, core, db: core.db as Database.Database, identity };
+  const d: Device = { tag, dir, core, db: core.db as Database.Database, identity };
+  madeDevices.push(d);
+  return d;
 }
 
 /** Restart a device: close the DB and reopen it under the same identity. */
@@ -120,11 +146,13 @@ export async function sessionOnce(
     db: from.db,
     selfDeviceId: from.identity.deviceId,
     mutateEntity: makeEntityMutator(),
+    snapshots: snapshotsOptIn,
   });
   const engTo = createSyncEngine({
     db: to.db,
     selfDeviceId: to.identity.deviceId,
     mutateEntity: makeEntityMutator(),
+    snapshots: snapshotsOptIn,
   });
   let fromStats: Record<string, number> = {};
   let toStats: Record<string, number> = {};

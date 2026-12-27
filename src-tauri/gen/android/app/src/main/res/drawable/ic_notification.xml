@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Tide badge as a one-colour shape: Android uses only the outline of a notification icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FFF" android:strokeWidth="1.4" android:strokeLineCap="round"
+        android:pathData="M17.3,3.52A10,10 0 0 0 3.52,17.3M20.48,6.7A10,10 0 0 1 6.7,20.48"/>
+    <path android:fillColor="#FFF"
+        android:pathData="M17.37,4.93a1.7,1.7 0 1 0 3.4,0a1.7,1.7 0 1 0 -3.4,0ZM3.23,19.07a1.7,1.7 0 1 0 3.4,0a1.7,1.7 0 1 0 -3.4,0ZM8.8,5.4h1.2v2h-1.2ZM14,5.4h1.2v2h-1.2Z"/>
+    <path android:fillColor="#FFF" android:fillType="evenOdd"
+        android:pathData="M7.7,7H16.3A1.2,1.2 0 0 1 17.5,8.2V16.3A1.2,1.2 0 0 1 16.3,17.5H7.7A1.2,1.2 0 0 1 6.5,16.3V8.2A1.2,1.2 0 0 1 7.7,7ZM7.5,9.4h9v0.9h-9ZM8,11.5h1.9v1.8h-1.9ZM11.05,11.5h1.9v1.8h-1.9ZM14.1,11.5h1.9v1.8h-1.9ZM8,14.4h1.9v1.8h-1.9ZM11.05,14.4h1.9v1.8h-1.9ZM14.1,14.4h1.9v1.8h-1.9Z"/>
+</vector>

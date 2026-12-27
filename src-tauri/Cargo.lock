@@ -3576,8 +3576,11 @@ dependencies = [
 
 [[package]]
 name = "tide"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
+ "gio",
+ "jni",
+ "libc",
  "log",
  "mdns-sd",
  "rusqlite",
@@ -3588,6 +3591,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-log",
  "toml 0.8.2",
+ "winreg",
 ]
 
 [[package]]

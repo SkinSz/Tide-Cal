@@ -1,46 +1,36 @@
 // Tide calendar grid: month view and week view, vanilla TS DOM rendering.
+import { EDITING_OFF_LINE, isEditingOff } from "./editing_state.ts";
 import type { CalendarEvent } from "./store.ts";
-import { listEvents, listSeries, updateEvent, deleteEvent, type SeriesRow } from "./store.ts";
+import { listEvents, listSeries, updateEvent, updateOccurrence, deleteEvent, type SeriesRow } from "./store.ts";
+import { askScope } from "./scope_question.ts";
+import { wallStamp } from "./recurrence_edit.ts";
 import { recurrenceBadge, type SeriesInfo } from "./recurrence.ts";
 import { expandOccurrences } from "../src/domain/recurrence_conflicts.ts";
+import { msFromWallId, baseStartWall } from "../src/domain/wall_time.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
+import { uiLocale } from "./device-label.ts";
+import { comingUpOn, lsRead, lsWrite } from "./local_choices.ts";
+import { isPhone } from "./phone.ts";
+import { addDays, dayName, sameDay, startOfDay, startOfWeek } from "./day_math.ts";
+
+export { addDays, startOfDay, startOfWeek };
+import {
+  buildPhoneBody,
+  COMING_UP_STEP_DAYS,
+  dayKey,
+  periodLabel,
+  phoneMonthDays,
+  phoneWeekDays,
+} from "./calendar_phone.ts";
 
 export type ViewMode = "month" | "week";
 
 const DAY_MS = 86_400_000;
 
-export function startOfDay(d: Date): Date {
-  const c = new Date(d);
-  c.setHours(0, 0, 0, 0);
-  return c;
-}
-
-/** Monday-based week start. */
-export function startOfWeek(d: Date): Date {
-  const c = startOfDay(d);
-  const dow = (c.getDay() + 6) % 7; // Mon=0..Sun=6
-  c.setDate(c.getDate() - dow);
-  return c;
-}
-
 function startOfMonth(d: Date): Date {
   const c = startOfDay(d);
   c.setDate(1);
   return c;
-}
-
-export function addDays(d: Date, n: number): Date {
-  const c = new Date(d);
-  c.setDate(c.getDate() + n);
-  return c;
-}
-
-function sameDay(a: Date, b: Date): boolean {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
 }
 
 function fmtTime(ms: number): string {
@@ -71,14 +61,67 @@ export function getSelectedDate(): Date {
 }
 
 export function setViewMode(m: ViewMode): void {
+  const shownMode = mode;
   mode = m;
+  comingUpDays = COMING_UP_STEP_DAYS;
+  if (isPhone()) {
+    const box = document.getElementById("calendar-grid");
+    if (box && m !== shownMode) box.scrollTop = 0; // the other view starts at its top, not where this list was
+    lsWrite(VIEW_KEY, m); // desktop keeps its own habit: it starts on Month
+    current = new Date(selectedDate); // the period shown must hold the selected day (DC-29 4.8c, 4.4h)
+  }
   render();
 }
 
+// DC-29 4.4g: the phone keeps the chosen view for the next start.
+const VIEW_KEY = "tide.view_mode";
+const FIRST_START_KEY = "tide.first_start_card_hidden";
+if (isPhone() && lsRead(VIEW_KEY) === "week") mode = "week";
+
+/** How many days the phone's coming-up list covers (DC-29 4.7f). */
+let comingUpDays = COMING_UP_STEP_DAYS;
+let phoneHooks: { pairedCount: () => Promise<number> } | null = null;
+/** main.ts hands in what the phone body needs from other modules (keeps this file free of their imports). */
+export function setPhoneHooks(hooks: { pairedCount: () => Promise<number> }): void {
+  phoneHooks = hooks;
+}
+
+/** Phone: show the month of `target` with the same day number selected, clamped to the month length. */
+function selectInMonth(target: Date): void {
+  const last = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  target.setDate(Math.min(selectedDate.getDate(), last));
+  selectedDate = startOfDay(target);
+  current = startOfMonth(target);
+}
+
+/** The month the month list marks, in the year the label shows (a week over New Year: the year it ends in). */
+export function shownMonth(): { year: number; month: number } {
+  const d = mode === "month" ? current : addDays(startOfWeek(current), 6);
+  return { year: d.getFullYear(), month: d.getMonth() };
+}
+
+/** Jump the month view to a month (the caller has switched to the month view). */
+export function goToMonth(year: number, month: number): void {
+  comingUpDays = COMING_UP_STEP_DAYS;
+  const target = new Date(year, month, 1);
+  if (isPhone()) selectInMonth(target);
+  else current = target;
+  void render();
+}
+
 export function navigate(dir: -1 | 1 | 0): void {
+  comingUpDays = COMING_UP_STEP_DAYS;
   if (dir === 0) {
     current = new Date();
     selectedDate = startOfDay(new Date());
+  } else if (isPhone()) {
+    // DC-29 4.8c: the selected day follows the period, so the list never shows a day outside it.
+    if (mode === "month") {
+      selectInMonth(new Date(selectedDate.getFullYear(), selectedDate.getMonth() + dir, 1));
+    } else {
+      selectedDate = startOfDay(addDays(selectedDate, dir * 7));
+      current = addDays(current, dir * 7);
+    }
   } else if (mode === "month") {
     current = new Date(current.getFullYear(), current.getMonth() + dir, 1);
   } else {
@@ -177,27 +220,6 @@ function wallIdFromMs(ms: number): string {
   );
 }
 
-/** Epoch ms from a 'YYYYMMDD[THHMMSS]' wall-clock id (local time). */
-function msFromWallId(id: string): number {
-  const digits = id.replace(/\D/g, "");
-  const y = +digits.slice(0, 4);
-  const mo = +digits.slice(4, 6);
-  const dd = +digits.slice(6, 8);
-  const hh = +digits.slice(8, 10) || 0;
-  const mi = +digits.slice(10, 12) || 0;
-  const ss = +digits.slice(12, 14) || 0;
-  return new Date(y, mo - 1, dd, hh, mi, ss, 0).getTime();
-}
-
-/** 'YYYY-MM-DDTHH:MM' naive wall clock from epoch ms (SeriesState form). */
-function baseStartWall(ms: number): string {
-  const d = new Date(ms);
-  return (
-    `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}` +
-    `T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
-  );
-}
-
 /** Per-chip occurrence metadata consumed by decorateRecurrence (✎ marker). */
 export interface OccurrenceMeta {
   recurrenceId: string;
@@ -206,6 +228,16 @@ export interface OccurrenceMeta {
 }
 
 const occurrenceMeta = new WeakMap<CalendarEvent, OccurrenceMeta>();
+
+/** The repeat info of an appointment, from the last draw (the row's repeat line). */
+export function seriesInfoFor(eventId: string): SeriesInfo | undefined {
+  return seriesLookup?.get(eventId);
+}
+
+/** The series row an appointment belongs to (a base event or one of its occurrences), from the last draw. */
+export function seriesRowFor(eventId: string): SeriesRow | undefined {
+  return seriesRowsCache.find((r) => r.baseEventId === eventId);
+}
 
 /** Occurrence metadata for a chip event, if it came from series expansion. */
 export function occurrenceOf(ev: CalendarEvent): OccurrenceMeta | undefined {
@@ -257,8 +289,11 @@ export function expandSeriesEvents(
     }
     if (occIds.length === 0) {
       // Rule yields nothing in-window (e.g. base predates an edited rule) —
-      // keep the base chip so the event never silently disappears.
-      out.push(ev);
+      // keep the base chip so the event never silently disappears, but ONLY
+      // when the base event itself lies in this window. The range load also
+      // returns series that began earlier (TD-129); an ended series must
+      // not leave a stray base chip in a later view.
+      if (ev.startMs < rangeEnd.getTime() && ev.endMs > rangeStart.getTime()) out.push(ev);
       continue;
     }
     const overrides = new Map(row.overrides.map((o) => [o.recurrenceId, o]));
@@ -285,8 +320,15 @@ export function expandSeriesEvents(
   return out;
 }
 
+// Drawn icons (one stroke family) instead of emoji, which WebKit renders as
+// colour pictograms that ignore the theme. Constant markup, never user data.
+export const ICON_REPEAT =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>';
+export const ICON_EDITED =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+
 /**
- * Append the read-only recurrence indicator to a chip: 🔁 glyph + tooltip
+ * Append the read-only recurrence indicator to a chip: repeat icon + tooltip
  * with the plain-language rule (raw RRULE fallback), plus a "changed
  * occurrence" marker when overrides exist (DC-12 §2.2).
  * `occurrence` (set on series-expansion chips) scopes the ✎ marker to THAT
@@ -303,14 +345,14 @@ function decorateRecurrence(
   const badge = recurrenceBadge(info);
   const glyph = document.createElement("span");
   glyph.className = "recurrence-glyph";
-  glyph.textContent = badge.glyph;
+  glyph.innerHTML = ICON_REPEAT;
   glyph.title = badge.tooltip;
   chip.appendChild(glyph);
   const showOverride = occurrence ? occurrence.edited : badge.hasOverride;
   if (showOverride) {
     const marker = document.createElement("span");
     marker.className = "override-marker";
-    marker.textContent = "✎";
+    marker.innerHTML = ICON_EDITED;
     marker.title = badge.tooltip;
     chip.appendChild(marker);
   }
@@ -325,15 +367,24 @@ function eventChip(
   const chip = document.createElement("div");
   chip.className = allDayStyle ? "chip chip-allday" : "chip";
   chip.dataset.eventId = ev.id;
+  // DC-26 §3.3 (review MAJOR-1): a redraw keeps the selection when the
+  // selected appointment (same event, same occurrence) is still shown.
+  if (selectedEvent && selectionKey(selectedEvent) === selectionKey(ev)) {
+    chip.classList.add("chip-selected");
+    selectedEvent = ev; // fresh data after a sync
+    selectionSeen = true;
+  }
   chip.textContent = allDayStyle ? ev.title : `${fmtTime(ev.startMs)} ${ev.title}`;
   chip.title = ev.title;
   // Every occurrence chip carries the 🔁 glyph + tooltip (occurrence metadata
   // scopes the ✎ "changed occurrence" marker to the overridden occurrence).
   decorateRecurrence(chip, ev, series, occurrenceOf(ev));
+  chip.title += "\nDouble-click to open";
   // UX contract (owner rule): single-click SELECTS, double-click OPENS the
   // edit dialog. Never open on single click. Delete key deletes (with the
   // dialog's two-step confirm), drag moves (week view).
   chip.tabIndex = 0;
+  chip.setAttribute("role", "button");
   chip.addEventListener("click", (e) => {
     e.stopPropagation();
     selectChip(chip);
@@ -348,6 +399,17 @@ function eventChip(
     const key = (e as KeyboardEvent).key;
     if (chip.dataset.deleteArmed === "1" && key !== "Delete" && key !== "Backspace") {
       disarmDelete(chip); // any other key cancels the armed delete
+      return;
+    }
+    // Keyboard equivalent of double-click: Enter/Space select AND open the
+    // appointment (PRODUCT.md: everything doable without a mouse).
+    if (key === "Enter" || key === " ") {
+      e.preventDefault();
+      e.stopPropagation();
+      selectChip(chip);
+      selectedEvent = ev;
+      document.dispatchEvent(new CustomEvent("tide:eventselect", { detail: ev }));
+      onEventClick(ev);
       return;
     }
     if (key !== "Delete" && key !== "Backspace") return;
@@ -367,8 +429,21 @@ function eventChip(
 // ---------------------------------------------------------------------------
 
 let selectedEvent: CalendarEvent | null = null;
+/** Set during render() when the selected appointment was drawn again. */
+let selectionSeen = false;
+
+/** Identity of a chip for selection: event id + occurrence (series). */
+function selectionKey(ev: CalendarEvent): string {
+  return `${ev.id}|${occurrenceOf(ev)?.recurrenceId ?? ""}`;
+}
+
+/** DC-26 (review MINOR-2): true while a chip is being dragged. */
+export function isDragging(): boolean {
+  return dragEvent !== null;
+}
 
 function deleteSelected(chip: HTMLElement): void {
+  if (isEditingOff()) return; // A2: no deleting while editing is off
   const ev = selectedEvent;
   if (!ev || chip.dataset.eventId !== ev.id) return;
   if (chip.dataset.deleteArmed !== "1") {
@@ -410,6 +485,7 @@ function disarmDelete(chip: HTMLElement): void {
       : `${fmtTime(ev.startMs)} ${ev.title}`;
     chip.title = ev.title;
     decorateRecurrence(chip, ev, seriesLookup ?? new Map(), occurrenceOf(ev));
+    chip.title += "\nDouble-click to open";
   }
 }
 
@@ -474,6 +550,10 @@ function updateDragGhost(col: HTMLElement, clientY: number, durMin: number): voi
 function wireDrag(chip: HTMLElement, ev: CalendarEvent): void {
   chip.draggable = true;
   chip.addEventListener("dragstart", (e) => {
+    if (isEditingOff()) {
+      e.preventDefault(); // A2: no moving while editing is off
+      return;
+    }
     dragEvent = ev;
     e.dataTransfer?.setData("text/plain", ev.id);
     if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
@@ -530,6 +610,51 @@ function updateAllDayGhost(col: HTMLElement, ev: CalendarEvent): void {
   dragGhost.title = "Release to move the whole-day appointment to this day";
 }
 
+/**
+ * Write a drag-move. A plain appointment just moves. A chip of a repeating
+ * appointment asks first: this date only (a change to that one date) or the
+ * whole series (every date shifts by the same amount). Returns false when the
+ * user cancelled (nothing written).
+ */
+export async function moveChip(ev: CalendarEvent, startMs: number, endMs: number): Promise<boolean> {
+  const meta = occurrenceOf(ev);
+  if (!meta) {
+    await updateEvent(ev.id, {
+      title: ev.title,
+      description: ev.description,
+      startMs,
+      endMs,
+      allDay: ev.allDay,
+    });
+    return true;
+  }
+  const choice = await askScope("move");
+  if (choice === null) return false;
+  if (choice === "occurrence") {
+    const row = (await listSeries()).find((s) => s.baseEventId === ev.id);
+    if (!row) throw new Error("series not found");
+    await updateOccurrence(row.seriesId, meta.recurrenceId, {
+      start_wall: wallStamp(startMs),
+      end_wall: wallStamp(Math.max(endMs, startMs)),
+    });
+    return true;
+  }
+  // Whole series: shift the stored first date by the same distance the chip
+  // moved (the chip's own date is NOT the series' first date), keeping the
+  // series' own title and notes (the chip may show a single date's override).
+  const base = (await listEvents({ fromMs: 0, toMs: Date.now() + 3_155_760_000_000 })).find(
+    (e) => e.id === ev.id,
+  );
+  await updateEvent(ev.id, {
+    title: base?.title ?? ev.title,
+    description: base?.description ?? ev.description,
+    startMs: (base?.startMs ?? ev.startMs) + (startMs - ev.startMs),
+    endMs: (base?.endMs ?? ev.endMs) + (endMs - ev.endMs),
+    allDay: ev.allDay,
+  });
+  return true;
+}
+
 function wireWeekColumnDrop(col: HTMLElement, cell: DayCell): void {
   col.addEventListener("dragover", (e) => {
     if (!dragEvent) return; // only accept our own chips
@@ -555,13 +680,7 @@ function wireWeekColumnDrop(col: HTMLElement, cell: DayCell): void {
       if (startMs === ev.startMs) return; // no-op drop
       void (async () => {
         try {
-          await updateEvent(ev.id, {
-            title: ev.title,
-            description: ev.description,
-            startMs,
-            endMs: startMs + dur,
-            allDay: true,
-          });
+          if (!(await moveChip(ev, startMs, startMs + dur))) return;
           selectedEvent = null;
           document.dispatchEvent(new CustomEvent("tide:refresh"));
         } catch (err) {
@@ -581,13 +700,7 @@ function wireWeekColumnDrop(col: HTMLElement, cell: DayCell): void {
     if (startMs === ev.startMs) return; // no-op drop
     void (async () => {
       try {
-        await updateEvent(ev.id, {
-          title: ev.title,
-          description: ev.description,
-          startMs,
-          endMs: startMs + dur,
-          allDay: ev.allDay,
-        });
+        if (!(await moveChip(ev, startMs, startMs + dur))) return;
         selectedEvent = null;
         document.dispatchEvent(new CustomEvent("tide:refresh"));
       } catch (err) {
@@ -627,18 +740,26 @@ function dayColumn(
 
   const list = document.createElement("div");
   list.className = "day-events";
-  for (const ev of events.filter((e) => {
-    const s = new Date(e.startMs);
-    const en = new Date(e.endMs - 1);
-    return s <= endOfDay(cell.date) && en >= startOfDay(cell.date);
-  })) {
-    const chip = eventChip(ev, ev.allDay || !sameDay(new Date(ev.startMs), cell.date), series);
-    list.appendChild(chip);
+  const dayEvents = events
+    .filter((e) => {
+      const s = new Date(e.startMs);
+      const en = new Date(e.endMs - 1);
+      return s <= endOfDay(cell.date) && en >= startOfDay(cell.date);
+    })
+    .map((ev) => ({ ev, banner: ev.allDay || !sameDay(new Date(ev.startMs), cell.date) }))
+    // Whole-day banners first, then by start time (the list arrives in storage order).
+    .sort((a, b) => Number(b.banner) - Number(a.banner) || a.ev.startMs - b.ev.startMs || a.ev.endMs - b.ev.endMs);
+  for (const { ev, banner } of dayEvents) {
+    list.appendChild(eventChip(ev, banner, series));
   }
   col.appendChild(list);
+  wireDayKeyboard(col, cell);
 
   col.addEventListener("click", () => {
     selectedDate = startOfDay(cell.date);
+    // The redraw replaces this element; keep keyboard focus on the clicked
+    // day so the arrow keys continue from where the mouse left off.
+    focusGridAfterRender = true;
     render();
     document.dispatchEvent(
       new CustomEvent("tide:dayclick", { detail: cell.date.toISOString() }),
@@ -668,7 +789,38 @@ let renderSeq = 0;
 export async function render(): Promise<void> {
   const root = document.getElementById("calendar-grid");
   if (!root) return;
+  if (isPhone()) return renderPhone(root);
+  root.classList.remove("phone-body");
   const seq = ++renderSeq;
+  // Fetch BEFORE clearing (review MINOR-4): the old grid stays on screen
+  // while data loads, so a background refresh never flashes an empty grid
+  // or resets the scroll position.
+  const cells = mode === "month" ? monthGrid() : weekCells();
+  tabStopDate = chooseTabStop(cells);
+  const rangeStart = cells[0]!.date;
+  const rangeEnd = addDays(cells[cells.length - 1]!.date, 1);
+  const [baseEvents, series] = await Promise.all([
+    eventsForRange(rangeStart, rangeEnd),
+    seriesByBaseEvent(),
+  ]);
+  // Re-check: async gap may mean the user navigated meanwhile.
+  if (seq !== renderSeq) {
+    return;
+  }
+  seriesLookup = series;
+  // DC-12: expand recurring series into per-occurrence chips (cancelled
+  // occurrences dropped, edited occurrences carry their override fields).
+  const events = expandSeriesEvents(baseEvents, seriesRowsCache, rangeStart, rangeEnd);
+  const scrollBox = root.closest("main");
+  const scrollTop = scrollBox?.scrollTop ?? 0;
+  selectionSeen = false;
+  // Review r1 M4: a redraw (paging, Today, a sync refresh, Save) replaces the
+  // focused day. If keyboard focus was in the grid, put it back afterwards.
+  const active = typeof document !== "undefined" ? (document as Document).activeElement : null;
+  const wasInGrid =
+    !!active && active !== root && typeof root.contains === "function" && root.contains(active);
+  if (wasInGrid) focusGridAfterRender = true;
+
   root.replaceChildren();
   root.classList.toggle("week", mode === "week");
 
@@ -685,22 +837,6 @@ export async function render(): Promise<void> {
     root.appendChild(h);
   }
 
-  const cells = mode === "month" ? monthGrid() : weekCells();
-  const rangeStart = cells[0]!.date;
-  const rangeEnd = addDays(cells[cells.length - 1]!.date, 1);
-  const [baseEvents, series] = await Promise.all([
-    eventsForRange(rangeStart, rangeEnd),
-    seriesByBaseEvent(),
-  ]);
-  seriesLookup = series;
-  // DC-12: expand recurring series into per-occurrence chips (cancelled
-  // occurrences dropped, edited occurrences carry their override fields).
-  const events = expandSeriesEvents(baseEvents, seriesRowsCache, rangeStart, rangeEnd);
-  // Re-check: async gap may mean the user navigated meanwhile.
-  if (seq !== renderSeq) {
-    return;
-  }
-
   if (mode === "week") {
     renderHourRuler(root);
     for (const cell of cells) {
@@ -715,6 +851,30 @@ export async function render(): Promise<void> {
     }
   }
   document.getElementById("cal-label")!.textContent = label();
+  // The selected appointment no longer exists (or is out of view): clear
+  // the selection so Delete can't act on a stale event (DC-26 §3.3).
+  if (!selectionSeen) selectedEvent = null;
+  if (scrollBox) scrollBox.scrollTop = scrollTop;
+  if (focusGridAfterRender) {
+    focusGridAfterRender = false;
+    // Never steal focus from something the user moved to meanwhile (a
+    // toolbar button, a dialog): only take it back when it was lost.
+    const now = typeof document !== "undefined" ? (document as Document).activeElement : null;
+    // Lost = nothing focused, the body, still inside the grid, or the very
+    // element focused before the redraw (it was replaced and is detached).
+    if (
+      !now ||
+      now === (document as Document).body ||
+      (wasInGrid && now === active) || // the focused day itself was replaced
+      (typeof root.contains === "function" && root.contains(now))
+    ) {
+      findTabStopDay(root)?.focus({ preventScroll: true }); // r3 n1: keep the scroll position
+    }
+  }
+  // TD-031 / DC-26 TR-8: listeners (conflicts badge) re-read their state
+  // on every completed redraw, so a conflict created by a sync or any
+  // other path is visible without a restart.
+  document.dispatchEvent(new CustomEvent("tide:rendered"));
 }
 
 // --- Week view: time-grid ---------------------------------------------------
@@ -736,21 +896,25 @@ function pad(n: number): string {
 function renderHourRuler(root: HTMLElement): void {
   const ruler = document.createElement("div");
   ruler.className = "hour-ruler";
-  // Owner layout (2026-08-31, refined): 24 slots, one label per bar —
-  // 01:00 centred in the FIRST bar, 24:00 in the last, right after 23:00.
-  // Slot-centred (not on the line) so the ruler starts at the top edge.
-  for (let h = 1; h <= 24; h++) {
+  // Owner layout v3 (2026-10-12, W2 follow-up): labels sit ON their hour
+  // line (Outlook-style) — h:00 centred at top = h/24 — instead of
+  // centred in the slot above. The old slot-centred placement made the
+  // "02:00" label float over the 01:00–02:00 band, so dblclicking "02:00"
+  // opened 01:00–02:00 and the "01:00" label landed in band 0 (midnight →
+  // 09:00 default). Labels ON the line remove the ambiguity.
+  for (let h = 0; h <= 24; h++) {
     const lbl = document.createElement("div");
     lbl.className = "hour-label";
     lbl.textContent = fmtRulerLabel(h);
-    lbl.style.top = `${((h - 0.5) / 24) * 100}%`;
+    lbl.style.top = `${(h / 24) * 100}%`;
     ruler.appendChild(lbl);
   }
   root.appendChild(ruler);
 }
 
-/** Ruler label for the h:00 line; h=24 is the day boundary (00:00/24:00). */
+/** Ruler label for the h:00 line; h=0 is 00:00, h=24 is the day boundary. */
 function fmtRulerLabel(h: number): string {
+  if (h === 0) return getTimeFormat() === "12h" ? "12:00 AM" : "00:00";
   if (h === 24) return getTimeFormat() === "12h" ? "12:00 AM" : "24:00";
   return fmtHour(h);
 }
@@ -902,7 +1066,12 @@ function weekDayColumn(
   for (let h = 0; h < 24; h++) {
     const band = document.createElement("div");
     band.className = "hour-cell";
-    if (h === clickedHour) band.classList.add("picked-band");
+    // Picked slot: the selected day at the picked hour, once the user has
+    // picked one (click or arrow keys); survives redraws (Left/Right).
+    if (h === clickedHour || (hourPicked && h === weekHour && sameDay(cell.date, selectedDate))) {
+      band.classList.add("picked-band");
+    }
+    if (h === weekHour) band.classList.add("kb-hour"); // keyboard hour (visible while focused)
     band.dataset.hour = String(h);
     const startMin = h * 60;
     band.style.top = `${(startMin / MINUTES_PER_DAY) * 100}%`;
@@ -923,8 +1092,16 @@ function weekDayColumn(
     const target = e.target as HTMLElement;
     if (target.closest(".chip")) return; // chip handler owns that click
     selectedDate = startOfDay(cell.date);
+    // No redraw here (it would break double-click), so move the keyboard
+    // tab stop to the clicked day in place and keep focus on it.
+    makeTabStop(col);
     const cellDiv = target.closest(".hour-cell") as HTMLElement | null;
     clickedHour = cellDiv ? Number(cellDiv.dataset.hour) : null;
+    markSelectedInPlace(col);
+    if (clickedHour != null) {
+      hourPicked = true;
+      setWeekHour(col, cell, clickedHour); // keyboard continues here
+    }
     document.dispatchEvent(
       new CustomEvent("tide:dayclick", { detail: cell.date.toISOString() }),
     );
@@ -942,7 +1119,188 @@ function weekDayColumn(
       new CustomEvent("tide:neweventat", { detail: d.toISOString() }),
     );
   });
+  wireDayKeyboard(col, cell); // last: chips must exist to set their tab stops
   return col;
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard model for the grid (PRODUCT.md: everything doable without a
+// mouse). One day is the tab stop: the selected day. Left/Right move one
+// day. Up/Down move one week in month view and one hour in week view; the
+// shown month or week follows when the selection leaves it. Enter/Space
+// start a new appointment on that day (week view: at that hour), like a
+// double-click. Tab from the day goes to that day's
+// appointments only, so the grid is never a long chain of tab stops.
+// ---------------------------------------------------------------------------
+
+let focusGridAfterRender = false;
+/** Week view: the hour the keyboard points at (Up/Down move it, Enter uses it). */
+let weekHour: number = new Date().getHours();
+/** True once an hour was picked (click or Up/Down): the slot stays highlighted. */
+let hourPicked = false;
+/** The day that carries the grid's tab stop in the current render. */
+let tabStopDate: Date = startOfDay(new Date());
+
+/**
+ * The selected day when it is on screen; otherwise today when on screen;
+ * otherwise the first day of the shown month/week. Without this, paging to
+ * another month left NO day reachable by Tab.
+ */
+function chooseTabStop(cells: DayCell[]): Date {
+  const inView = (d: Date) => cells.some((c) => sameDay(c.date, d));
+  if (inView(selectedDate)) return startOfDay(selectedDate);
+  const today = new Date();
+  if (inView(today)) return startOfDay(today);
+  const first = cells.find((c) => c.inMonth) ?? cells[0]!;
+  return startOfDay(first.date);
+}
+
+function dayAriaLabel(d: Date): string {
+  const text = dayName(d);
+  return sameDay(d, new Date()) ? `${text}, today` : text;
+}
+
+/** Walk an element tree (works on the real DOM and on test doubles). */
+function eachDescendant(el: Element, fn: (child: HTMLElement) => void): void {
+  for (const child of Array.from(el.children ?? []) as HTMLElement[]) {
+    fn(child);
+    eachDescendant(child, fn);
+  }
+}
+
+function findTabStopDay(root: Element): HTMLElement | null {
+  let found: HTMLElement | null = null;
+  eachDescendant(root, (c) => {
+    if (!found && c.classList?.contains("day-col") && c.tabIndex === 0) found = c;
+  });
+  return found;
+}
+
+function wireDayKeyboard(col: HTMLElement, cell: DayCell): void {
+  const isStop = sameDay(cell.date, tabStopDate);
+  col.tabIndex = isStop ? 0 : -1;
+  // A group, not a button: a button's children are hidden from screen
+  // readers, which made every appointment inside the day unreachable.
+  col.setAttribute("role", "group");
+  col.setAttribute("aria-label", dayLabelFor(cell));
+  // Only the selected day's appointments are in the Tab order.
+  eachDescendant(col, (c) => {
+    if (c.classList?.contains("chip")) c.tabIndex = isStop ? 0 : -1;
+  });
+  col.addEventListener("keydown", (e) => {
+    if (e.target !== col) return; // chips handle their own keys
+    const key = (e as KeyboardEvent).key;
+    // Week view: Up/Down walk the hours of the focused day (no week jump).
+    if (mode === "week" && (key === "ArrowUp" || key === "ArrowDown")) {
+      e.preventDefault();
+      hourPicked = true;
+      setWeekHour(col, cell, Math.min(23, Math.max(0, weekHour + (key === "ArrowUp" ? -1 : 1))));
+      return;
+    }
+    const step =
+      key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : key === "ArrowUp" ? -7 : key === "ArrowDown" ? 7 : 0;
+    if (step !== 0) {
+      e.preventDefault();
+      selectedDate = startOfDay(cell.date); // move from the day that has focus
+      moveSelection(step);
+      return;
+    }
+    if (key === "Enter" || key === " ") {
+      e.preventDefault();
+      const d = new Date(cell.date);
+      // Week view: the appointment starts at the hour the keyboard points at.
+      if (mode === "week") d.setHours(weekHour, 0, 0, 0);
+      document.dispatchEvent(new CustomEvent("tide:neweventat", { detail: d.toISOString() }));
+    }
+  });
+}
+
+function hourLabel(h: number): string {
+  return formatTimeLabel(`${pad(h)}:00`, getTimeFormat());
+}
+
+/** Screen-reader name of a day; in week view it includes the keyboard hour. */
+function dayLabelFor(cell: DayCell): string {
+  return mode === "week" ? `${dayAriaLabel(cell.date)}, ${hourLabel(weekHour)}` : dayAriaLabel(cell.date);
+}
+
+/**
+ * Week view: point the keyboard at hour `h` of `col` in place (no redraw):
+ * moves the .kb-hour band on every column, renames the focused column so a
+ * screen reader announces the new time.
+ */
+function setWeekHour(col: HTMLElement, cell: DayCell, h: number): void {
+  weekHour = h;
+  const grid = col.parentElement;
+  for (const day of (grid ? Array.from(grid.children ?? []) : [col]) as HTMLElement[]) {
+    if (!day.classList?.contains("day-col")) continue;
+    eachDescendant(day, (c) => {
+      if (!c.classList?.contains("hour-cell")) return;
+      const hit = Number(c.dataset.hour) === h;
+      c.classList.toggle("kb-hour", hit);
+      c.classList.toggle("picked-band", hourPicked && hit && day === col);
+    });
+  }
+  col.setAttribute("aria-label", dayLabelFor(cell));
+}
+
+/** Week view click: move the selected-day outline in place (no redraw). */
+function markSelectedInPlace(col: HTMLElement): void {
+  const grid = col.parentElement;
+  for (const day of (grid ? Array.from(grid.children ?? []) : [col]) as HTMLElement[]) {
+    if (day.classList?.contains("day-col")) day.classList.toggle("day-selected", day === col);
+  }
+}
+
+/**
+ * Review r1 M4: when the appointment dialog closes and focus has nowhere to
+ * go (the day that opened it was replaced by a redraw), return it to the
+ * grid's tab stop instead of leaving it on the page body.
+ */
+export function returnFocusToGridIfLost(): void {
+  if (typeof document === "undefined") return;
+  // Review r2 N1: no flag for a later redraw here (a stale flag stole focus
+  // from the toolbar). If focus is lost, take it now; a redraw that follows
+  // a Save then sees focus inside the grid and keeps it there.
+  const active = (document as Document).activeElement;
+  if (active && active !== (document as Document).body) return;
+  const root = document.getElementById("calendar-grid");
+  if (isPhone()) {
+    // Phone: the selected day's cell, else the period label (DC-29 4.21c).
+    const target = (root?.querySelector(".pday-selected") ?? document.getElementById("cal-label")) as HTMLElement | null;
+    target?.focus?.({ preventScroll: true });
+    return;
+  }
+  if (root) findTabStopDay(root)?.focus({ preventScroll: true }); // r3 n1: keep the scroll position
+}
+
+/** Make `col` the grid's only day tab stop without a redraw (week view click). */
+function makeTabStop(col: HTMLElement): void {
+  const grid = col.parentElement;
+  if (grid) {
+    for (const day of Array.from(grid.children ?? []) as HTMLElement[]) {
+      if (!day.classList?.contains("day-col")) continue;
+      const on = day === col;
+      day.tabIndex = on ? 0 : -1;
+      eachDescendant(day, (c) => {
+        if (c.classList?.contains("chip")) c.tabIndex = on ? 0 : -1;
+      });
+    }
+  }
+  col.focus();
+}
+
+function moveSelection(days: number): void {
+  selectedDate = startOfDay(addDays(selectedDate, days));
+  const shown = mode === "month" ? monthGrid() : weekCells();
+  const first = shown[0]!.date;
+  const last = shown[shown.length - 1]!.date;
+  if (selectedDate < startOfDay(first) || selectedDate > startOfDay(last)) {
+    current = mode === "month" ? startOfMonth(selectedDate) : new Date(selectedDate);
+  }
+  focusGridAfterRender = true;
+  void render();
+  document.dispatchEvent(new CustomEvent("tide:dayclick", { detail: selectedDate.toISOString() }));
 }
 
 function weekCells(): DayCell[] {
@@ -958,4 +1316,127 @@ function onEventClick(ev: CalendarEvent): void {
   document.dispatchEvent(
     new CustomEvent("tide:eventclick", { detail: ev }),
   );
+}
+
+// ---------------------------------------------------------------------------
+// Phone form (DC-29 4.4 to 4.8, 4.18): the same data as above, drawn as a month
+// of marks plus a day list, or a week strip plus seven day sections.
+// ---------------------------------------------------------------------------
+
+async function renderPhone(root: HTMLElement): Promise<void> {
+  const seq = ++renderSeq;
+  const days = mode === "month" ? phoneMonthDays(current) : phoneWeekDays(current);
+  let rangeStart = days[0]!;
+  let rangeEnd = addDays(days[days.length - 1]!, 1);
+  if (mode === "month") {
+    // The coming-up list may reach past the grid (and the selected day may lie before it).
+    const listEnd = addDays(startOfDay(selectedDate), comingUpOn() ? comingUpDays : 1);
+    if (listEnd > rangeEnd) rangeEnd = listEnd;
+    if (selectedDate < rangeStart) rangeStart = startOfDay(selectedDate);
+  }
+  const [baseEvents, series, pairedCount] = await Promise.all([
+    eventsForRange(rangeStart, rangeEnd),
+    seriesByBaseEvent(),
+    phoneHooks ? phoneHooks.pairedCount().catch(() => -1) : Promise.resolve(-1),
+  ]);
+  if (seq !== renderSeq) return; // the user moved on while the data loaded
+  seriesLookup = series;
+  const events = expandSeriesEvents(baseEvents, seriesRowsCache, rangeStart, rangeEnd);
+  const scrollBox = root.closest("main");
+  const scrollTop = scrollBox?.scrollTop ?? 0;
+  const refocus = phoneFocusKey(root);
+
+  const today = new Date();
+  root.classList.remove("week");
+  root.classList.add("phone-body");
+  root.replaceChildren();
+  buildPhoneBody(root, {
+    mode,
+    current,
+    selected: selectedDate,
+    today,
+    events,
+    series,
+    occurrenceOf,
+    fmtTime,
+    editingOff: isEditingOff(),
+    editingOffReason: EDITING_OFF_LINE,
+    comingUpDays: comingUpOn() ? comingUpDays : 0,
+    pairedCount,
+    firstStartCardHidden: lsRead(FIRST_START_KEY) === "1",
+    iconRepeat: ICON_REPEAT,
+    iconEdited: ICON_EDITED,
+    select: phoneSelect,
+    // A tap opens the read-only details sheet (DC-29 4.9); its Edit button fires tide:eventclick.
+    open: (ev) => document.dispatchEvent(new CustomEvent("tide:eventdetails", { detail: ev })),
+    newEvent: () => document.getElementById("btn-new")?.click(),
+    showMore: () => {
+      comingUpDays += COMING_UP_STEP_DAYS;
+      void render();
+    },
+    pairDevice: () => document.getElementById("btn-devices")?.click(),
+    hideFirstStartCard: () => {
+      lsWrite(FIRST_START_KEY, "1");
+      document.getElementById("first-start-card")?.remove();
+    },
+  });
+
+  const label = periodLabel(mode, current, today);
+  const labelEl = document.getElementById("cal-label")!;
+  labelEl.textContent = label.text;
+  labelEl.setAttribute("aria-label", label.full);
+  const noun = mode === "month" ? "month" : "week";
+  document.getElementById("btn-prev")?.setAttribute("aria-label", `Previous ${noun}`);
+  document.getElementById("btn-next")?.setAttribute("aria-label", `Next ${noun}`);
+
+  selectedEvent = null; // no selection highlight on the phone: a tap opens (DC-29 4.7d)
+  if (scrollBox) scrollBox.scrollTop = scrollTop;
+  // A redraw gives focus back to the very element that had it, and never moves it elsewhere (DC-29 4.21).
+  if (refocus) (root.querySelector(refocus) as HTMLElement | null)?.focus({ preventScroll: true });
+  // The paired-device question doubles as "is the background service up yet?". Just after a start it is not, and
+  // the lists above came back empty: draw again a few times until it answers.
+  if (pairedCount === -1 && phoneHooks && phoneRetries < PHONE_RETRY_MAX) {
+    phoneRetries++;
+    setTimeout(() => {
+      if (seq === renderSeq) void render();
+    }, PHONE_RETRY_MS);
+  } else if (pairedCount !== -1) {
+    phoneRetries = 0;
+  }
+  document.dispatchEvent(new CustomEvent("tide:rendered"));
+}
+const PHONE_RETRY_MAX = 6;
+const PHONE_RETRY_MS = 2000;
+let phoneRetries = 0;
+
+/** A selector that finds, after a redraw, the element of the body that has focus now (null when none has). */
+function phoneFocusKey(root: HTMLElement): string | null {
+  const a = document.activeElement as HTMLElement | null;
+  if (!a || a === root || !root.contains(a)) return null;
+  const el = a.closest("button");
+  if (!el) return null;
+  const q = (v: string): string => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(v) : v.replace(/["\\\]]/g, "\\$&"));
+  if (el.dataset.date) return `.pday[data-date="${q(el.dataset.date)}"]`;
+  if (el.dataset.eventId) {
+    // An appointment past midnight has a row on two days: keep the day too, or focus lands on the other one.
+    const sec = el.closest("section.day-section");
+    const row = `.day-row[data-event-id="${q(el.dataset.eventId)}"]`;
+    return sec?.id ? `#${q(sec.id)} ${row}` : row;
+  }
+  for (const c of ["coming-up-more", "day-empty-new"]) if (el.classList.contains(c)) return `.${c}`;
+  return null;
+}
+
+function phoneSelect(d: Date): void {
+  selectedDate = startOfDay(d);
+  comingUpDays = COMING_UP_STEP_DAYS;
+  // A day of the neighbouring month shows that month; the day stays selected.
+  if (mode === "month" && (d.getMonth() !== current.getMonth() || d.getFullYear() !== current.getFullYear())) {
+    current = startOfMonth(d);
+  }
+  void render().then(() => {
+    const sec = document.getElementById(`phone-day-${dayKey(selectedDate)}`);
+    sec?.scrollIntoView?.({ block: mode === "week" ? "start" : "nearest" });
+  });
+  document.dispatchEvent(new CustomEvent("tide:dayclick", { detail: selectedDate.toISOString() }));
 }

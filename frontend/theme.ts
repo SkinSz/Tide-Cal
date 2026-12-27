@@ -3,6 +3,7 @@
 // right at startup, while config.toml (via Tauri settings) is the
 // authoritative store. The theme is a plain manual Light/Dark choice —
 // deliberately no system-follow, no auto-detection.
+import { PHONE_MQ } from "./phone.ts";
 export type Theme = "dark" | "light";
 export type TimeFormat = "24h" | "12h";
 
@@ -42,6 +43,15 @@ export function setTheme(theme: Theme): void {
 export function applyTheme(theme: Theme): void {
   if (typeof document === "undefined") return; // bare test/non-DOM context
   document.documentElement.dataset.theme = theme;
+  tellShellTheme(theme);
+}
+
+/** DC-29 4.2d: on a phone the system bars take icons that match the theme (the shell does it; no-op elsewhere). */
+function tellShellTheme(theme: Theme): void {
+  if (!("__TAURI_INTERNALS__" in globalThis) || typeof matchMedia !== "function" || !matchMedia(PHONE_MQ).matches) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) => invoke("set_system_bars", { theme }))
+    .catch((err) => console.warn("[tide] system bars unavailable:", err));
 }
 
 export function getTimeFormat(): TimeFormat {

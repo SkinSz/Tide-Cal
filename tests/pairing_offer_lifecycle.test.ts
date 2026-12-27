@@ -7,14 +7,20 @@
 // anyone holding the QR payload). Now offers are tracked on the SyncManager,
 // closed on stdin-EOF shutdown, superseded one-for-one, and cancellable via
 // the explicit cancel_pairing_offer op (allow-listed in lib.rs).
-import { describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, connect } from "node:net";
+import { buildSidecar, removeBuild } from "./real_sidecar.ts";
 
-const SIDE_BUNDLE = join(import.meta.dirname, "..", "dist", "sidecar.mjs");
+// TD-082: built from the current source for this run, never a pre-existing dist/sidecar.mjs.
+let SIDE_BUNDLE = "";
+beforeAll(() => {
+  SIDE_BUNDLE = buildSidecar("pairoffer");
+}, 180_000);
+afterAll(() => removeBuild("pairoffer"));
 
 function spawnSidecar(dbDir: string): ChildProcess {
   // loadOrCreateIdentity writes device_identity.key under TIDE_DATA_DIR and
@@ -24,9 +30,10 @@ function spawnSidecar(dbDir: string): ChildProcess {
   delete env.VITEST; // sidecar auto-run guard checks process.env.VITEST
   env.TIDE_DB_PATH = join(dbDir, "tide-domain.db");
   env.TIDE_DATA_DIR = join(dbDir, "data");
-  // Random port for the MAIN sync listener — this file exercises the
-  // pairing-offer listener (ephemeral), so no contention by construction.
-  env.TIDE_SYNC_PORT = String(40000 + Math.floor(Math.random() * 20000));
+  // OS-assigned port (0) for the MAIN sync listener: this file exercises the
+  // pairing-offer listener and never dials the main port, so nothing needs to
+  // know it, and no number is drawn that another process could also draw.
+  env.TIDE_SYNC_PORT = "0";
   return spawn("node", [SIDE_BUNDLE], {
     env,
     stdio: ["pipe", "pipe", "pipe"],

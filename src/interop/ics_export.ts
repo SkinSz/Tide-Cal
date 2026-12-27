@@ -16,7 +16,7 @@
 //   §3.4 recurrence: RRULE verbatim, RECURRENCE-ID override VEVENTs,
 //        cancelled occurrence -> STATUS:CANCELLED (SEQUENCE stays 0 per §3.7;
 //        SEQUENCE:0 on every VEVENT in v1 — see the cancellation note below)
-//   §3.5 reminders NOT exported
+//   §3.5 reminders: replaced by Appendix A (VALARM / X-TIDE-REMINDER-OFF)
 //   §3.6 UID stability: re-export produces byte-identical UIDs
 //   §3.7 DTSTAMP = export time (differs per run — correct); SEQUENCE:0
 //   §3.8 tombstones not exported (caller-side selection)
@@ -36,6 +36,7 @@
 
 import type { EventCore } from "../persistence/bridges/event_core.ts";
 import { isIANAZoneGuard } from "./ics_shared.ts";
+import { expandOccurrences } from "../domain/recurrence_conflicts.ts";
 
 // ---------------------------------------------------------------------------
 // Input model (built by the caller from DB rows — the exporter touches no DB)
@@ -84,11 +85,22 @@ export interface IcsCalendar {
   title: string;
 }
 
+/** DC-18 A: the reminder the dialog shows for an appointment (lowest member id). */
+export interface IcsReminder {
+  event_id: string;
+  minutes_before: number;
+  enabled: boolean;
+  /** "HH:MM" of a whole-day reminder; null = the 20:00 default. */
+  at_time: string | null;
+}
+
 export interface ExportInput {
   calendars: IcsCalendar[];
   events: IcsEvent[];
   series: IcsSeries[];
   overrides: IcsOverride[];
+  /** Absent = no reminders (an export of rows without any). */
+  reminders?: IcsReminder[];
   /**
    * §3.7 DTSTAMP: export time as epoch ms. The caller stamps this so the
    * exporter stays a pure function (deterministic for tests).
@@ -134,6 +146,27 @@ export function foldLine(line: string): string {
 
 /** Two-digit zero pad. */
 const p2 = (n: number) => String(n).padStart(2, "0");
+
+/** DC-18 A.2: the TRIGGER of a switched-on reminder; a whole-day one counts back from 00:00 of the first day. */
+export function reminderTrigger(allDay: boolean, minutesBefore: number, atTime: string | null): string {
+  if (!allDay) return minutesBefore === 0 ? "PT0S" : `-PT${minutesBefore}M`;
+  const [h, m] = (atTime ?? "20:00").split(":").map(Number);
+  const before = 1440 - (h! * 60 + m!); // minutes from the time on the day before until 00:00
+  if (before >= 1440) return "-P1D";
+  const hh = Math.floor(before / 60);
+  const mm = before % 60;
+  return `-PT${hh > 0 ? `${hh}H` : ""}${mm > 0 ? `${mm}M` : ""}`;
+}
+
+/** DC-18 A.1/A.3: the X- property of a switched-off reminder (A.3) and the VALARM of a switched-on one (A.1). */
+function reminderParts(r: IcsReminder | undefined, allDay: boolean, title: string): { off: string[]; alarm: string[] } {
+  if (r === undefined) return { off: [], alarm: [] };
+  if (!r.enabled) return { off: [`X-TIDE-REMINDER-OFF:${allDay ? (r.at_time ?? "20:00") : r.minutes_before}`], alarm: [] };
+  return {
+    off: [],
+    alarm: ["BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${escapeText(title)}`, `TRIGGER:${reminderTrigger(allDay, r.minutes_before, r.at_time)}`, "END:VALARM"],
+  };
+}
 
 /** "YYYYMMDD" + "T" + "HHMMSS" from a UTC epoch-ms instant, "Z" appended. */
 function utcStamp(ms: number): string {
@@ -243,6 +276,13 @@ export function exclusiveEndDate(inclusiveYYYYMMDD: string): string {
   return `${dt.getUTCFullYear()}-${p2(dt.getUTCMonth() + 1)}-${p2(dt.getUTCDate())}`;
 }
 
+/** DC-18 A.6: the EXCLUSIVE DTEND of a whole-day date of a series: that date plus the length of the series' appointment. */
+function dateEndOf(occurrenceDate: string, base: IcsEvent): string {
+  const ms = (d: string) => Date.parse(`${d}T00:00:00Z`);
+  const spanDays = Math.round((ms(base.end_date!) - ms(base.start_date ?? base.end_date!)) / 86_400_000);
+  return exclusiveEndDate(new Date(ms(occurrenceDate) + spanDays * 86_400_000).toISOString().slice(0, 10));
+}
+
 /**
  * VTIMEZONE for a referenced IANA zone, computed from the REAL zone rules:
  * the next STANDARD and (if the zone has DST) DAYLIGHT transitions after
@@ -349,9 +389,25 @@ function fmtOffset(ms: number): string {
 // Exporter
 // ---------------------------------------------------------------------------
 
+/** The rule dates among `keys`, expanded once per series; null = cannot tell (then every key is written). */
+function ruleDatesAmong(e: IcsEvent, rule: string, keys: string[]): Set<string> | null {
+  if (keys.length === 0) return new Set();
+  const dayOf = (k: string) => `${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6, 8)}`;
+  const sorted = [...keys].sort();
+  const date = e.all_day ? e.start_date : isIANAZone(e.tz_id) && e.utc_start_ms != null ? localDateOf(e.utc_start_ms, e.tz_id) : null;
+  if (!date) return null;
+  const start = `${date}T${e.all_day ? "00:00:00" : (e.start_wall ?? "00:00:00").slice(0, 8)}`;
+  try {
+    return new Set(expandOccurrences({ series_id: "", base_start_wall: start, tz_id: e.tz_id ?? "", recurrence_rule: rule }, dayOf(sorted[0]!), dayOf(sorted[sorted.length - 1]!)));
+  } catch {
+    return null; // unknown: keep the old behaviour and write them
+  }
+}
+
 export function exportToIcs(input: ExportInput): string {
   const calendars = new Map(input.calendars.map((c) => [c.calendar_id, c.title]));
   const seriesByBase = new Map(input.series.map((s) => [s.base_event_id, s]));
+  const remByEvent = new Map((input.reminders ?? []).map((r) => [r.event_id, r]));
   const overridesBySeries = new Map<string, IcsOverride[]>();
   for (const o of input.overrides) {
     let list = overridesBySeries.get(o.series_id);
@@ -377,13 +433,18 @@ export function exportToIcs(input: ExportInput): string {
   for (const e of input.events) {
     const series = seriesByBase.get(e.event_id);
     const calTitle = calendars.get(e.calendar_id);
-    lines.push(...vevent(e, calTitle, dtstamp, series?.recurrence_rule));
+    lines.push(...vevent(e, calTitle, dtstamp, series?.recurrence_rule, remByEvent.get(e.event_id)));
     if (!series) continue;
 
     // §3.4: one VEVENT per non-cancelled/ALL override (cancelled exported as
     // the cancellation representation — that is DATA, not deletion, §3.8).
-    for (const o of overridesBySeries.get(series.series_id) ?? []) {
-      lines.push(...overrideVevent(e, series, o, calTitle, dtstamp));
+    const ovs = overridesBySeries.get(series.series_id) ?? [];
+    const ruleDates = ruleDatesAmong(e, series.recurrence_rule, ovs.filter((o) => o.cancelled).map((o) => o.recurrence_id));
+    for (const o of ovs) {
+      // a cancelled key that is no date of the rule (left behind when the date became its own appointment, DC-12 R1)
+      // means nothing in a file; written, it would come back as a removed date that cannot be matched
+      if (o.cancelled && ruleDates !== null && !ruleDates.has(o.recurrence_id)) continue;
+      lines.push(...overrideVevent(e, series, o, calTitle, dtstamp, remByEvent.get(e.event_id)));
     }
   }
 
@@ -443,6 +504,7 @@ function vevent(
   calTitle: string | undefined,
   dtstamp: string,
   recurrenceRule?: string,
+  reminder?: IcsReminder,
 ): string[] {
   const lines: string[] = ["BEGIN:VEVENT"];
   lines.push(`UID:${escapeText(e.event_id)}`); // §3.6 verbatim (TEXT-escaped for safety)
@@ -514,6 +576,8 @@ function vevent(
     lines.push(`X-TIDE-ERROR${anomalies.length > 1 ? `-${i + 1}` : ""}:${escapeText(anomalies[i]!)}`);
   }
 
+  const rem = reminderParts(reminder, e.all_day, e.title);
+  lines.push(...rem.off, ...rem.alarm);
   lines.push("END:VEVENT");
   return lines;
 }
@@ -524,6 +588,7 @@ function overrideVevent(
   o: IcsOverride,
   calTitle: string | undefined,
   dtstamp: string,
+  reminder?: IcsReminder,
 ): string[] {
   const lines: string[] = ["BEGIN:VEVENT"];
   lines.push(`UID:${escapeText(base.event_id)}`); // same UID as the series base (§3.4)
@@ -544,7 +609,12 @@ function overrideVevent(
 
   // RECURRENCE-ID = the ORIGINAL occurrence start, canonical wall form.
   // The override row itself may shift start_wall; the ID stays original (R2).
-  lines.push(`RECURRENCE-ID:${o.recurrence_id}`);
+  // DC-18 A.6: the same form as the series' DTSTART (RFC 5545 3.8.4.4): TZID, DATE, or UTC.
+  lines.push(
+    base.all_day ? `RECURRENCE-ID;VALUE=DATE:${ridDate}`
+      : isIANAZone(base.tz_id) ? `RECURRENCE-ID;TZID=${base.tz_id}:${o.recurrence_id}`
+      : `RECURRENCE-ID:${o.recurrence_id}Z`,
+  );
 
   if (o.cancelled) {
     // §3.4 cancellation representation (see header note re SEQUENCE).
@@ -553,7 +623,7 @@ function overrideVevent(
     // time-of-day — consumers key on RECURRENCE-ID; DTSTART is still required.
     if (base.all_day && base.end_date) {
       lines.push(`DTSTART;VALUE=DATE:${occurrenceDate.replace(/-/g, "")}`);
-      lines.push(`DTEND;VALUE=DATE:${exclusiveEndDate(base.end_date).replace(/-/g, "")}`);
+      lines.push(`DTEND;VALUE=DATE:${dateEndOf(occurrenceDate, base).replace(/-/g, "")}`);
     } else if (base.utc_start_ms != null && base.utc_end_ms != null) {
       const baseUtcDate = new Date(base.utc_start_ms).toISOString().slice(0, 10);
       const [by, bm, bd] = baseUtcDate.split("-").map(Number);
@@ -576,9 +646,16 @@ function overrideVevent(
       // original occurrence start). DTEND stays the base's inclusive span
       // expressed from the occurrence date when the base is single-day.
       if (base.start_date && base.end_date) {
-        void base.start_date; // date basis = occurrenceDate (below)
-        lines.push(`DTSTART;VALUE=DATE:${occurrenceDate.replace(/-/g, "")}`);
-        lines.push(`DTEND;VALUE=DATE:${exclusiveEndDate(base.end_date).replace(/-/g, "")}`);
+        // A date moved to another day (start_wall "YYYY-MM-DDT00:00") keeps the series' length there.
+        const day = o.start_wall && o.start_wall.includes("T") ? o.start_wall.slice(0, 10) : occurrenceDate;
+        // its own end (last day at 23:59, or the exclusive 00:00 form) is kept; without one the series' length applies
+        let endEx = dateEndOf(day, base);
+        if (o.end_wall && o.end_wall.includes("T")) {
+          const ed = o.end_wall.slice(0, 10);
+          endEx = o.end_wall.slice(11, 16) === "00:00" && ed > day ? ed : exclusiveEndDate(ed);
+        }
+        lines.push(`DTSTART;VALUE=DATE:${day.replace(/-/g, "")}`);
+        lines.push(`DTEND;VALUE=DATE:${endEx.replace(/-/g, "")}`);
       } else {
         anomalies.push("modified all-day override: base missing date columns");
       }
@@ -589,11 +666,27 @@ function overrideVevent(
       // columns — DC-07). Recompute the shifted UTC instants from the
       // override wall times in the effective zone, anchored on the
       // RECURRENCE-ID date (the occurrence's own date, NOT the base's).
-      const s = zonedEpochMs(occurrenceDate, startWall, tz);
-      const en = zonedEpochMs(occurrenceDate, endWall, tz);
+      // DC-18 A.6: a wall is "YYYY-MM-DDTHH:MM" (its own day, which may differ from the original date, and the end
+      // may be on a later day); a time alone (older imports) is a time on the original date, the end on the start's.
+      const splitWall = (w: string, day: string) => {
+        const i = w.indexOf("T");
+        const time = i < 0 ? w : w.slice(i + 1);
+        return { day: i < 0 ? day : w.slice(0, i), time: time.length === 5 ? `${time}:00` : time };
+      };
+      const sp = splitWall(startWall, occurrenceDate);
+      let ep = splitWall(endWall, sp.day);
+      // A time alone that is earlier than the start ends on the next day (an appointment past midnight).
+      if (!endWall.includes("T") && ep.time < sp.time) ep = { ...ep, day: new Date(Date.parse(`${sp.day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) };
+      const s = zonedEpochMs(sp.day, sp.time, tz);
+      if (o.end_wall == null && Number.isFinite(s) && base.utc_start_ms != null && base.utc_end_ms != null) {
+        // A date without an end of its own is its start plus the series' length, also over several days (A.6).
+        const w = localWallStamp(s + (base.utc_end_ms - base.utc_start_ms), tz);
+        ep = { day: `${w.slice(0, 4)}-${w.slice(4, 6)}-${w.slice(6, 8)}`, time: `${w.slice(9, 11)}:${w.slice(11, 13)}:${w.slice(13, 15)}` };
+      }
+      const en = zonedEpochMs(ep.day, ep.time, tz);
       if (Number.isFinite(s) && Number.isFinite(en)) {
-        lines.push(`DTSTART;TZID=${tz}:${wallStamp(occurrenceDate, startWall)}`);
-        lines.push(`DTEND;TZID=${tz}:${wallStamp(occurrenceDate, endWall)}`);
+        lines.push(`DTSTART;TZID=${tz}:${wallStamp(sp.day, sp.time)}`);
+        lines.push(`DTEND;TZID=${tz}:${wallStamp(ep.day, ep.time)}`);
       } else {
         anomalies.push("modified override: wall times not resolvable");
       }
@@ -622,6 +715,8 @@ function overrideVevent(
     lines.push(`X-TIDE-ERROR${anomalies.length > 1 ? `-${i + 1}` : ""}:${escapeText(anomalies[i]!)}`);
   }
 
+  // DC-18 A.4: a changed date carries its series' alarm; a cancelled date none.
+  if (!o.cancelled) lines.push(...reminderParts(reminder, base.all_day, o.title ?? base.title).alarm);
   lines.push("END:VEVENT");
   return lines;
 }
@@ -689,5 +784,14 @@ export function buildExportInput(core: EventCore, nowMs: number): ExportInput {
     )
     .all()
     .map((o) => ({ ...o, cancelled: o.cancelled !== 0 }));
-  return { calendars, events, series, overrides, nowMs };
+  // The reminder the dialog shows: lowest member id per appointment (EventCore.reminderFor).
+  const reminders = core.db
+    .prepare<[], Omit<IcsReminder, "enabled"> & { enabled: number | null }>(
+      `SELECT entity_id AS event_id, minutes_before, enabled, at_time FROM reminders r
+       WHERE member_id = (SELECT MIN(member_id) FROM reminders WHERE entity_id = r.entity_id)
+         AND entity_id IN (SELECT event_id FROM events)`,
+    )
+    .all()
+    .map((r) => ({ ...r, enabled: r.enabled !== 0 }));
+  return { calendars, events, series, overrides, reminders, nowMs };
 }

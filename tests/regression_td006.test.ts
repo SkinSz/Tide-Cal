@@ -2,7 +2,9 @@
 // minimal Paired Devices surface. Deterministic: injectable clocks in the
 // tracker, fixed ids/seqs, no sleeps (transport polls resolve on queue
 // emptiness like tests/regression_td001.test.ts).
+import { runScripted } from "./session_helpers.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
+import { EndpointCache } from "../src/network/endpoint_bridge.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,10 +52,11 @@ import {
 } from "../frontend/paired_devices.ts";
 import type { ChangeRecord, VectorClock } from "../src/sync/change_record.ts";
 import type { Database } from "better-sqlite3";
+import { seedEvent } from "./sync_seed_helpers.ts";
 
 const T0 = Date.UTC(2026, 8, 1, 9, 0, 0);
-const BAD = "d-bad";
-const SELF = "d-self";
+const BAD = "d-9e5d74fae10d84e111dba9bd0930c1a07b9aba428de02f91d0d2709704582989";
+const SELF = "d-5e783d6a00f1dac01f7459004153e24c5179d6185325d1d2b0457b11164aa588";
 
 let dir: string;
 let dbPath: string;
@@ -145,14 +148,14 @@ async function pullSession(
   batches: ChangeRecord[],
 ): Promise<SessionStats> {
   const inbox: SyncMessage[] = [
-    { v: 1, type: "HELLO", device_clock: { [BAD]: hi } as VectorClock },
-    { v: 1, type: "CHANGES_BATCH", changes: batches },
+    { v: 1, type: "HELLO", device_clock: { [BAD]: hi } as VectorClock, servable_upto: { [BAD]: hi } as VectorClock },
+    { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: batches },
   ];
   const transport: SyncTransport = {
     async send() {},
     receive: () => poll(inbox),
   };
-  return makeEngine(database, tracker).runSession(transport);
+  return runScripted(makeEngine(database, tracker), transport);
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +383,35 @@ describe("TD-006 Tier 2 — hard block (>5,000 per 10-min window, ratio-independ
 // ---------------------------------------------------------------------------
 
 describe("TD-006 engine integration", () => {
+  test("TD-119: served changes dropped on arrival are reported as not accepted, never as waiting on a change", async () => {
+    const tracker = new PeerMisbehaviorTracker(FAST_CFG, Date.now);
+    const records = Array.from({ length: 20 }, (_, i) => invalidRecord(i + 1));
+    await pullSession(db, tracker, 20, records); // 1..3 set aside, the rest dropped, the device blocked
+    const inbox: SyncMessage[] = [
+      { v: 1, type: "HELLO", device_clock: { [BAD]: 20 } as VectorClock, servable_upto: { [BAD]: 20 } as VectorClock },
+      { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: records.slice(3) },
+      { v: 1, type: "CHANGES_END", request_id: 1, ranges: [{ device_id: BAD, lo: 4, hi: 20, count: 17, served_upto: 20 }] },
+      { v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true },
+    ];
+    const stats = await runScripted(makeEngine(db, tracker), { async send() {}, receive: () => poll(inbox) });
+    expect(stats.outcome).toEqual({ state: "incomplete", needed: 17, received: 0, reason: "not_accepted" });
+  });
+
+  test("TD-119 m1: a served range that never arrived, with nothing dropped here, is not reported as not accepted", async () => {
+    const tracker = new PeerMisbehaviorTracker(FAST_CFG, Date.now);
+    const inbox: SyncMessage[] = [
+      { v: 1, type: "HELLO", device_clock: { [BAD]: 5 } as VectorClock, servable_upto: { [BAD]: 5 } as VectorClock },
+      // the peer says it served BAD 1..5 but the records in the batch belong to another device
+      { v: 1, type: "CHANGES_BATCH", request_id: 1, changes: [1, 2, 3, 4, 5].map((i) => makeRecord(i, "d-" + "ab".repeat(32))) },
+      { v: 1, type: "CHANGES_END", request_id: 1, ranges: [{ device_id: BAD, lo: 1, hi: 5, count: 5, served_upto: 5 }] },
+      { v: 1, type: "CHANGES_ACK", applied_upto: {}, complete: true },
+    ];
+    const stats = await runScripted(makeEngine(db, tracker), { async send() {}, receive: () => poll(inbox) });
+    expect(stats.receivedDroppedIntake).toBe(0);
+    expect(stats.outcome?.state).toBe("incomplete");
+    expect(stats.outcome?.reason).not.toBe("not_accepted");
+  });
+
   test("throttle intake-drop semantics: no quarantine rows/skips, one aggregated counter, requests still answered", async () => {
     const tracker = new PeerMisbehaviorTracker(FAST_CFG, Date.now);
     // 20 invalid records: L2 trips at the 3rd breach evaluation; the rest
@@ -408,12 +440,13 @@ describe("TD-006 engine integration", () => {
     ).toBe(quarantined);
 
     // Requests FROM the throttled peer are still answered (receive-side
-    // only): the peer asks for SELF's ranges and gets a CHANGES_BATCH.
+    // only): the peer asks for SELF's ranges and gets its answer (CHANGES_END).
     const inbox: SyncMessage[] = [
-      { v: 1, type: "HELLO", device_clock: { [BAD]: 1 } as VectorClock },
+      { v: 1, type: "HELLO", device_clock: { [BAD]: 1 } as VectorClock, servable_upto: { [BAD]: 1 } as VectorClock },
       {
         v: 1,
         type: "CHANGES_REQUEST",
+        request_id: 1,
         ranges: [{ device_id: SELF, lo: 1, hi: 5 }],
       },
     ];
@@ -424,13 +457,16 @@ describe("TD-006 engine integration", () => {
       },
       receive: () => poll(inbox),
     };
-    await makeEngine(db, tracker).runSession(transport);
+    await runScripted(makeEngine(db, tracker), transport);
+    // M2: an answer is zero or more batches and then one CHANGES_END; nothing is
+    // stored for SELF's range here, so the answer is the CHANGES_END alone.
     expect(
-      sent.some((m) => m.type === "CHANGES_BATCH"),
+      sent.some((m) => m.type === "CHANGES_END" && m.request_id === 1),
     ).toBe(true);
   });
 
   test("suspension (Level 3) drops intake for the session; a restart (fresh tracker) re-opens it", async () => {
+    seedEvent(db, "evt-td006");
     // Pre-arm the tracker to Level 3 with a deterministic fake clock (the
     // engine path only CONSUMES the gate; escalation timings are unit-tested
     // above without real-time dependence).
@@ -494,7 +530,7 @@ describe("TD-006 engine integration", () => {
       causality_clock: { [BAD]: i + 1 },
     }));
     const inbox: SyncMessage[] = [
-      { v: 1, type: "HELLO", device_clock: {} as VectorClock },
+      { v: 1, type: "HELLO", device_clock: {} as VectorClock, servable_upto: {} as VectorClock },
       {
         v: 1,
         type: "FULL_STATE_SNAPSHOT",
@@ -529,7 +565,7 @@ describe("TD-006 dispatcher ops (peer_state / reset / unblock / list_paired_devi
     const core = new EventCore(join(dir, "core.db"), SELF);
     const identity = loadOrCreateIdentity(dir);
     const sync = new SyncManager(core, identity, dir);
-    return { core, sync, dispatch: makeSyncDispatcher(sync, core) };
+    return { core, sync, dispatch: makeSyncDispatcher(sync, core, { endpointCache: new EndpointCache() }) };
   }
 
   function seedPeer(database: Database): void {
@@ -588,7 +624,9 @@ describe("TD-006 dispatcher ops (peer_state / reset / unblock / list_paired_devi
     const devices = line.result.devices as PeerStateRow[];
     expect(devices).toHaveLength(1);
     expect(devices[0]!.device_id).toBe(BAD);
-    expect(devices[0]!.display_name).toBe("Laptop");
+    // DC-28: display_name is the local nickname; the sidecar computes label.
+    expect(devices[0]!.nickname).toBe("Laptop");
+    expect(devices[0]!.label).toBe("Laptop");
     expect(devices[0]!.paired).toBe(true);
     expect(devices[0]!.hard_block).not.toBeNull();
     expect(devices[0]!.hard_block!.trigger_count).toBe(1);
@@ -614,7 +652,12 @@ describe("TD-006 UI shaping (pure layers)", () => {
     window_ratio: 700 / 900,
     dropped_while_throttled: 1234,
     paired: true,
-    display_name: null,
+    // DC-28 §4.9: the sidecar always sends a label ("Device <short id>"
+    // when the device has no name; a legacy id shape uses its first 8).
+    label: "Device x519dead",
+    short_id: "x519dead",
+    nickname: null,
+    announced_name: null,
     paired_at: 1700000000000,
     ladder_label: "throttle",
     hard_block: null,
@@ -624,10 +667,10 @@ describe("TD-006 UI shaping (pure layers)", () => {
   test("Sync-Errors per-peer state: Level 0 peers are silent, notable peers show verbatim numbers", () => {
     const [view] = shapePeerStates([row]);
     expect(view!.notable).toBe(true);
-    expect(view!.display).toBe("x519deadbeef0123…"); // truncated id
-    expect(view!.summary).toContain("level 2 (throttle)");
-    expect(view!.summary).toContain("700 invalid / 900 received (78%)");
-    expect(view!.summary).toContain("1234 dropped while throttled");
+    expect(view!.display).toBe("Device x519dead"); // DC-28 short id, no "…"
+    expect(view!.summary).toContain("(level 2)");
+    expect(view!.summary).toContain("700 of 900 recent changes couldn't be used (78%)");
+    expect(view!.summary).toContain("1234 ignored while paused");
     const [quiet] = shapePeerStates([
       { ...row, level: 0, ladder_label: "observe" },
     ]);
@@ -645,7 +688,8 @@ describe("TD-006 UI shaping (pure layers)", () => {
       },
     ]);
     expect(hard!.notable).toBe(true);
-    expect(hard!.summary).toContain("HARD BLOCKED");
+    expect(hard!.summary).toContain("blocked since");
+    expect(hard!.summary).toContain("triggered 2 times");
     expect(hard!.recommend_unpair).toBe(false);
   });
 
@@ -661,20 +705,22 @@ describe("TD-006 UI shaping (pure layers)", () => {
       },
     ]);
     const v = devices[0]!;
-    // Redesign 2026-08-27: unlabeled devices now show the truncated id
-    // (honest) instead of a generic invented placeholder.
-    expect(v.display).toBe("x519deadbeef0123…");
-    expect(v.truncated_id).toBe("x519deadbeef0123…");
+    // DC-28 §4.7 (supersedes the 2026-08-27 truncated id): an unnamed
+    // device shows "Device <short id>", a complete token without "…".
+    expect(v.display).toBe("Device x519dead");
+    expect(v.short_id).toBe("x519dead");
     expect(v.hard_blocked).toBe(true);
-    expect(v.hard_block_summary).toContain("2 trigger(s)");
+    expect(v.hard_block_summary).toContain("triggered 2 times");
     // Two-step confirm state machine: idle -> confirm -> execute.
     expect(unblockNextStep("idle")).toBe("confirm");
     expect(unblockNextStep("confirm")).toBe("execute");
     expect(unblockNextStep("execute")).toBe("idle");
     // §4.2 text states why + when + the re-exposure warning.
     const warn = unblockWarningText(v);
-    expect(warn).toContain("flood of invalid sync records");
-    expect(warn).toContain(new Date(T0).toISOString());
-    expect(warn).toContain("re-exposes");
+    expect(warn).toContain("flood of sync data that couldn't be used");
+    expect(warn).toContain(new Date(T0).toLocaleString(undefined, {
+      year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+    }));
+    expect(warn).toContain("lets that flood reach this device again");
   });
 });

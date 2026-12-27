@@ -1,8 +1,12 @@
 // Tide DC-23 §13: parser/planner unit tests (pure — no fs, no DB).
 // Each test cites its contract clause / instruction item.
 
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
+import { setTz } from "./helpers/stepb_helpers.ts";
 import { parseIcs, planImport, type ExistingIndex } from "../src/interop/ics_import.ts";
+
+const ownTz = process.env.TZ;
+afterEach(() => { if (ownTz === undefined) delete process.env.TZ; else process.env.TZ = ownTz; });
 
 const EMPTY: ExistingIndex = { liveIds: new Set(), tombstonedIds: new Set(), seriesByBase: new Map(), tzByBase: new Map() };
 
@@ -84,7 +88,7 @@ describe("T2: timezone handling", () => {
     expect(skipped.some((s) => s.kind === "timezone" && s.detail.includes("Mars/Olympus"))).toBe(true);
   });
 
-  test("UTC Z form parses directly; floating (no TZID) is UTC", () => {
+  test("UTC Z form parses directly (a time without zone is a local time of the device: A.7.2, see ics_move.test.ts)", () => {
     const { events } = parseIcs(icsOf(
       "BEGIN:VEVENT\r\nUID:evt-88888888-8888-4888-8888-888888888888\r\nDTSTART:20260910T120000Z\r\nDTEND:20260910T130000Z\r\nSUMMARY:UTC\r\nEND:VEVENT",
     ));
@@ -132,8 +136,11 @@ describe("T3: RRULE subset", () => {
       "BEGIN:VEVENT\r\nUID:evt-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\r\nDTSTART:20260907T090000Z\r\nDTEND:20260907T093000Z\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=13\r\nSUMMARY:Friday 13th\r\nEND:VEVENT",
     ));
     const { plan, notices } = planImport(parsed, EMPTY);
+    // CHANGED (DC-23 A.6, A.9.2): the old notice wording is gone; the meaning (stored as ONE single appointment, reported by
+    // title under losses kind "repeat") is asserted at report level in dc23_import_integration.test.ts (T3 meaning).
     expect(plan.actions[0]!.kind).toBe("create_event");
-    expect(notices.some((n) => n.includes("recurrence simplified") || n.includes("NON-RECURRING"))).toBe(true);
+    expect((plan.actions[0] as { rrule: string | null }).rrule).toBeNull();
+    void notices;
   });
 });
 
@@ -164,10 +171,13 @@ describe("T4: recurrence overrides", () => {
     expect(kinds.filter((k) => k === "override").length).toBe(2);
   });
 
-  test("override referencing an unknown series -> skip with reason", () => {
+  // CHANGED (DC-23 A.5 d): a removed date without a series writes nothing; a changed one becomes a single appointment.
+  test("a date of an unknown series: removed -> nothing is written, changed -> a single appointment", () => {
     const parsed = parseIcs(icsOf(cancelled));
     const { plan } = planImport(parsed, EMPTY);
-    expect(plan.actions[0]!.kind).toBe("skip");
+    expect(plan.actions).toEqual([]);
+    const other = planImport(parseIcs(icsOf(modified)), EMPTY).plan.actions;
+    expect(other.map((a) => a.kind)).toEqual(["create_event"]);
   });
 });
 
@@ -244,7 +254,9 @@ describe("T7: unsupported components / hard failure", () => {
       "BEGIN:VEVENT\r\nUID:evt-2b2b2b2b-2b2b-42b2-82b2-2b2b2b2b2b2b\r\nDTSTART:20260910T120000Z\r\nDTEND:20260910T130000Z\r\nSUMMARY:With extras\r\nEXDATE:20260917T120000Z\r\nATTENDEE:mailto:x@y.z\r\nX-FOO:bar\r\nEND:VEVENT",
     ));
     expect(events).toHaveLength(1);
-    for (const name of ["EXDATE", "ATTENDEE", "X-FOO"]) {
+    // CHANGED (DC-23 A.5 replaces the 3.1 skip of EXDATE): EXDATE is read now, so it is no longer an ignored property.
+    expect(skipped.some((s) => s.detail.startsWith("EXDATE"))).toBe(false);
+    for (const name of ["ATTENDEE", "X-FOO"]) {
       expect(skipped.some((s) => s.detail.startsWith(name))).toBe(true);
     }
   });
@@ -343,14 +355,22 @@ describe("identity resolution (§4 cases)", () => {
     expect(a.eventId).toBe(uid);
   });
 
-  test("Case C: foreign UID -> fresh evt- id; foreign uid never in plan id", () => {
+  // CHANGED (DC-23 A.2.1 replaces D2 / Case C): a foreign UID gets the DERIVED id, not a fresh one; the old "fresh id,
+  // re-importing duplicates" notice is gone (A.9.2). Expected id computed with python3 (sha256 of "tide-ics-v1|<UID>").
+  test("Case C (A.2.1): foreign UID -> derived evt- id; no 'fresh id / duplicate' notice", () => {
     const parsed = parseIcs(icsOf(vevent("abc123@group.calendar.google.com", "Foreign")));
     const { plan, notices } = planImport(parsed, EMPTY);
     const a = plan.actions[0] as { kind: string; eventId: string };
     expect(a.kind).toBe("create_event");
-    expect(a.eventId).toMatch(/^evt-[0-9a-f-]{36}$/);
-    expect(a.eventId).not.toBe("abc123@group.calendar.google.com");
-    expect(notices.some((n) => n.includes("foreign id"))).toBe(true);
+    expect(a.eventId).toBe("evt-971a6a5c-6054-8dba-986d-61e5bcf4eb89");
+    expect(notices.some((n) => /foreign id|fresh|duplicate/i.test(n))).toBe(false);
+  });
+
+  test("Case A on a derived id (A.2.3): the live derived id is an UPDATE", () => {
+    const derived = "evt-971a6a5c-6054-8dba-986d-61e5bcf4eb89";
+    const parsed = parseIcs(icsOf(vevent("abc123@group.calendar.google.com", "Again")));
+    const existing: ExistingIndex = { liveIds: new Set([derived]), tombstonedIds: new Set(), seriesByBase: new Map(), tzByBase: new Map() };
+    expect(planImport(parsed, existing).plan.actions[0]!.kind).toBe("update_event");
   });
 
   test("Case D: tombstone match -> skip, never resurrect", () => {
@@ -370,6 +390,7 @@ describe("override time resolution (blind-review majors)", () => {
   const base = `BEGIN:VEVENT\r\nUID:${baseUid}\r\nDTSTART;TZID=Europe/Berlin:20260907T090000\r\nDTEND;TZID=Europe/Berlin:20260907T093000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nSUMMARY:Standup\r\nEND:VEVENT`;
 
   test("MAJOR-1: Z-form override times are NOT silently dropped", () => {
+    setTz("Europe/Berlin"); // walls are stored in the zone of the device (A.7.5)
     // Google-style: base TZID-qualified, override in UTC Z form.
     const zOverride = `BEGIN:VEVENT\r\nUID:${baseUid}\r\nRECURRENCE-ID:20260914T090000\r\nDTSTART:20260914T100000Z\r\nDTEND:20260914T103000Z\r\nSUMMARY:Moved to UTC time\r\nEND:VEVENT`;
     const parsed = parseIcs(icsOf(base + "\r\n" + zOverride));
@@ -379,11 +400,13 @@ describe("override time resolution (blind-review majors)", () => {
       | undefined;
     expect(ov).toBeDefined();
     // 10:00Z = 12:00 CEST on Sep 14. The wall times must be present.
-    expect(ov!.startWall).toBe("12:00:00");
-    expect(ov!.endWall).toBe("12:30:00");
+    // CHANGED (DC-23 A.5 a): a changed date is stored as the full wall clock the window writes, not a time alone.
+    expect(ov!.startWall).toBe("2026-09-14T12:00");
+    expect(ov!.endWall).toBe("2026-09-14T12:30");
   });
 
   test("MAJOR-2: override TZID differing from base tz is re-expressed in base zone", () => {
+    setTz("Europe/Berlin"); // walls are stored in the zone of the device (A.7.5)
     // Base in Berlin; override says the same wall clock but in London.
     const londonOverride = `BEGIN:VEVENT\r\nUID:${baseUid}\r\nRECURRENCE-ID:20260914T090000\r\nDTSTART;TZID=Europe/London:20260914T090000\r\nDTEND;TZID=Europe/London:20260914T093000\r\nSUMMARY:London input\r\nEND:VEVENT`;
     const parsed = parseIcs(icsOf(base + "\r\n" + londonOverride));
@@ -393,8 +416,9 @@ describe("override time resolution (blind-review majors)", () => {
       | undefined;
     expect(ov).toBeDefined();
     // 09:00 London (BST, UTC+1) = 08:00Z = 10:00 CEST on Sep 14.
-    expect(ov!.startWall).toBe("10:00:00");
-    expect(ov!.endWall).toBe("10:30:00");
-    expect(notices.some((n) => n.includes("re-expressed"))).toBe(true);
+    expect(ov!.startWall).toBe("2026-09-14T10:00"); // CHANGED (A.5 a): full wall clock
+    expect(ov!.endWall).toBe("2026-09-14T10:30");
+    // CHANGED (A.9.2): the old "re-expressed" notice is not asserted; the stored wall time is (dc23_import_integration, MAJOR-2).
+    void notices;
   });
 });

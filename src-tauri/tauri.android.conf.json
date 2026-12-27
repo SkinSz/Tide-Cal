@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/runtime-node/node.exe": null,
+      "resources/sidecar.mjs": null,
+      "resources/better-sqlite3/": null,
+      "resources/bindings/": null,
+      "resources/file-uri-to-path/": null,
+      "resources/noise-c.wasm/": null
+    },
+    "android": {
+      "minSdkVersion": 31
+    }
+  }
+}

@@ -23,10 +23,27 @@
 // the OS desktop notification service with the returned payloads. This
 // module stays platform-neutral and testable.
 
+/** DC-22 C.2: the default time of day of a whole-day reminder without a time. One value, used by the engine and the dialog. */
+export const DEFAULT_ALL_DAY_REMINDER_TIME = "20:00";
+
+/** DC-23 A.4.10: the editor's wording for a reminder value, also for one the list does not offer (an imported 120 minutes). */
+export function reminderMinutesLabel(m: number): string {
+  if (m === 0) return "At the start";
+  const unit = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"} before`;
+  if (m % 1440 === 0) return unit(m / 1440, "day");
+  if (m % 60 === 0) return unit(m / 60, "hour");
+  return unit(m, "minute");
+}
+
+/** DC-22 C.6: the check interval (10.6), also the margin of the first-seen rule. */
+export const FIRST_SEEN_MARGIN_MS = 30_000;
+
 export interface ReminderRow {
   member_id: string;
   entity_id: string;
   minutes_before: number;
+  /** DC-22 C.1: "HH:MM" time of day of a whole-day reminder; null/absent = default (C.2). */
+  at_time?: string | null;
   /**
    * Smoke-test fix (2026-09-03): the reminder member's last-write HLC (epoch
    * ms). Drives the late-configuration rule: a reminder CREATED after its
@@ -47,8 +64,8 @@ export interface EventRow {
   /** Local wall-clock end; null = derive from duration. */
   end_wall: string | null;
   all_day: 0 | 1;
-  /** Per-event day-before reminder time for all-day events (§5.4, "HH:MM"). */
-  all_day_reminder_time: string | null;
+  /** Legacy column, no longer read (DC-22 C.1, DC-07 2.5). */
+  all_day_reminder_time?: string | null;
   /**
    * pkg10 F3: authoritative start INSTANT for timed events (epoch ms, from
    * the events table's utc_start_ms — already tz_id-resolved). When present,
@@ -69,10 +86,14 @@ export interface ScheduledFire {
   title: string;
   /** Wall-clock rendering of the event start (D6: title + time only). */
   event_start_label: string;
+  /** TD-112: how far away the start is when the reminder fires on time ("starts in 10 minutes"). */
+  lead_text: string;
   /** Epoch ms this reminder should fire. */
   fire_at_ms: number;
   /** True when this is a missed-while-not-running surface (D1). */
   missed: boolean;
+  /** End of the appointment occurrence (epoch ms); the delivered ledger removes the key then. */
+  event_end_ms?: number;
 }
 
 /**
@@ -99,7 +120,22 @@ export function rebuildSchedule(
    * a delayed/overrun tick never mislabels a live-fire as missed.
    */
   lastTickMs?: number | null,
+  /**
+   * DC-22 B.3: when given, replaces the lastTickMs test: a fire is MISSED exactly when its fire
+   * time is earlier than this cutoff, the later of (service start) and (now - 30 s).
+   */
+  onTimeFromMs?: number,
+  /**
+   * DC-22 C.6/C.13: this device's first-seen notes (schedule key -> first_seen_ms). A key whose note is more than
+   * 30 s after its fire moment is never delivered. No note = seen long ago (Step A rule). Read-only here: the
+   * engine never writes a note.
+   */
+  firstSeen?: ReadonlyMap<string, number>,
 ): ScheduledFire[] {
+  const lateKey = (key: string, fireAt: number): boolean => {
+    const seen = firstSeen?.get(key);
+    return seen !== undefined && seen - fireAt > FIRST_SEEN_MARGIN_MS;
+  };
   const out: ScheduledFire[] = [];
   const byEntity = new Map(events.map((e) => [e.entity_id, e]));
   for (const rem of reminders) {
@@ -123,37 +159,32 @@ export function rebuildSchedule(
 
     let fireAt: number;
     if (ev.all_day === 1) {
-      // D2/§5.4: fire the DAY BEFORE at the picked time. No picked time in
-      // the row = reminder not configured (opt-in) → not scheduled.
-      if (!ev.all_day_reminder_time) continue;
-      const dayBefore = new Date(startMs - 86_400_000);
-      fireAt = wallToMs(
-        `${isoDate(dayBefore)}T${ev.all_day_reminder_time}`,
-      );
+      // DC-22 C.2-C.4: the DAY BEFORE (previous calendar date, never "start minus 24 h") at the reminder's
+      // own time of day, default 20:00. minutes_before is ignored (C.3).
+      const at = rem.at_time ?? DEFAULT_ALL_DAY_REMINDER_TIME;
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(at)) continue;
+      const first = new Date(startMs);
+      const dayBefore = new Date(first.getFullYear(), first.getMonth(), first.getDate() - 1);
+      fireAt = wallToMs(`${isoDate(dayBefore)}T${at}`);
       if (!Number.isFinite(fireAt)) continue;
-      // §5.4 edge: all-day event created for TODAY, day-before moment
-      // already passed → fires immediately as missed (D1).
+      const endMs = endMsFor(startMs + 86_400_000);
       if (fireAt > nowMs) {
-        out.push(makeFire(rem, ev, fireAt, false));
-      } else {
-        // Missed unless the event itself has already ended (D1 discard rule).
-        const endMs = endMsFor(startMs + 86_400_000);
-        if (endMs > nowMs) out.push(makeFire(rem, ev, fireAt, true));
+        out.push(makeFire(rem, ev, fireAt, false, endMs));
+      } else if (endMs > nowMs) {
+        // C.6 (i): first seen here more than 30 s after its moment -> never delivered, never missed.
+        if (lateKey(fireKey(rem, fireAt), fireAt)) continue;
+        out.push(makeFire(rem, ev, fireAt, onTimeFromMs !== undefined ? fireAt < onTimeFromMs : true, endMs));
       }
       continue;
     }
 
     fireAt = startMs - rem.minutes_before * 60_000;
     if (fireAt > nowMs) {
-      out.push(makeFire(rem, ev, fireAt, false));
+      out.push(makeFire(rem, ev, fireAt, false, endMsFor(startMs + 3_600_000)));
       continue;
     }
     // Missed path (D1): fire_at passed while not running. Show-on-launch
     // UNLESS the event itself has already ended (discard = noise).
-    // Smoke-test refinement (2026-09-03): a reminder CONFIGURED after its
-    // fire moment (updated_hlc_ms > fireAt) is a late configuration, not a
-    // missed-while-not-running surface — the user set it up knowingly, an
-    // instant fire is pure noise. The event-ends discard below still applies.
     // D1 on-time test (owner question 2026-09-04, replaces the earlier
     // fixed-30s grace): was the engine TICKING when the moment passed?
     // If the PREVIOUS tick ran before fireAt, this tick is the first
@@ -162,14 +193,22 @@ export function rebuildSchedule(
     // null) or a moment older than the previous tick = the moment passed
     // while the engine was down → genuinely missed. Self-adjusting: no
     // grace constant to tune, correct under arbitrary tick delay.
-    if (rem.updated_hlc_ms != null && rem.updated_hlc_ms > fireAt) continue;
+    // DC-22 C.13: a reminder first seen here more than 30 s after its moment stays silent (this device's own
+    // first-seen note; the synced change's HLC is not read).
+    if (lateKey(fireKey(rem, fireAt), fireAt)) continue;
     const endMs = endMsFor(startMs + 3_600_000);
     if (endMs > nowMs) {
-      const onTime = lastTickMs != null && lastTickMs < fireAt;
-      out.push(makeFire(rem, ev, fireAt, !onTime));
+      const onTime =
+        onTimeFromMs !== undefined ? fireAt >= onTimeFromMs : lastTickMs != null && lastTickMs < fireAt;
+      out.push(makeFire(rem, ev, fireAt, !onTime, endMs));
     }
   }
   return out.sort((a, b) => a.fire_at_ms - b.fire_at_ms);
+}
+
+/** §8.1: deterministic schedule key. */
+function fireKey(rem: ReminderRow, fireAtMs: number): string {
+  return `${rem.member_id}|${rem.entity_id}|${fireAtMs}`;
 }
 
 function makeFire(
@@ -177,9 +216,10 @@ function makeFire(
   ev: EventRow,
   fireAtMs: number,
   missed: boolean,
+  eventEndMs: number,
 ): ScheduledFire {
   return {
-    key: `${rem.member_id}|${rem.entity_id}|${fireAtMs}`,
+    key: fireKey(rem, fireAtMs),
     member_id: rem.member_id,
     entity_id: rem.entity_id,
     title: ev.title,
@@ -188,9 +228,19 @@ function makeFire(
     event_start_label: ev.all_day === 1
       ? ev.start_wall.replace("T", " ").slice(0, "YYYY-MM-DD".length)
       : ev.start_wall.replace("T", " "),
+    lead_text: ev.all_day === 1 ? "is tomorrow" : leadText(rem.minutes_before),
     fire_at_ms: fireAtMs,
     missed,
+    event_end_ms: eventEndMs,
   };
+}
+
+/** TD-112: "starts in 1 hour 30 minutes". An on-time reminder is at most 30 s late (B.3), so its own lead time is right. */
+function leadText(minutes: number): string {
+  const parts = ([["day", Math.floor(minutes / 1440)], ["hour", Math.floor((minutes % 1440) / 60)], ["minute", minutes % 60]] as const)
+    .filter(([, n]) => n > 0)
+    .map(([unit, n]) => `${n} ${unit}${n === 1 ? "" : "s"}`);
+  return parts.length === 0 ? "starts now" : `starts in ${parts.join(" ")}`;
 }
 
 /** Naive local wall-clock string → epoch ms (Spec §7 wall-clock semantics). */
@@ -238,7 +288,7 @@ export function renderNotification(f: ScheduledFire): {
         body: `Was due ${f.event_start_label}`,
       }
     : {
-        summary: f.title,
+        summary: `${f.title} ${f.lead_text}`,
         body: `Starts ${f.event_start_label}`,
       };
 }

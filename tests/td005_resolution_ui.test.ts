@@ -4,6 +4,7 @@
 // cap pruning semantics (oldest resolved, actives untouched, durable count),
 // and the human-readable reason mapping fallback.
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
+import { EndpointCache } from "../src/network/endpoint_bridge.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,10 +42,11 @@ import {
 import { EventCore } from "../src/persistence/bridges/event_core.ts";
 import { loadOrCreateIdentity } from "../src/network/sync_runtime.ts";
 import type { Database } from "better-sqlite3";
+import { seedEvent } from "./sync_seed_helpers.ts";
 
 const T0 = Date.UTC(2026, 8, 1, 9, 0, 0); // fixed epoch ms — deterministic
-const PRODUCER = "d-td005b";
-const SELF = "d-self-td005b";
+const PRODUCER = "d-3deab41f6349e84bfe5e1a3dce5a342d997f523b9b7d1f7af587b12fa3d92f32";
+const SELF = "d-e8bc82c05ca2f28f06d4ef226c71b5852b0646289a757ac530569c974bbdfeb0";
 
 let dir: string;
 let dbPath: string;
@@ -93,6 +95,7 @@ function quarantine(seq: number, valid = true): number {
 // ---------------------------------------------------------------------------
 describe("TD-005 remainder: per-item retry", () => {
   test("success: applies the record, marks resolved 'retried_by_user', removes skip row", () => {
+    seedEvent(db, "evt-td005b");
     const id = quarantine(1, true); // record is NOW valid (e.g. sender fixed it)
     markSeqSkipped(db, PRODUCER, 1);
     expect(isSeqSkipped(db, PRODUCER, 1)).toBe(true);
@@ -121,6 +124,7 @@ describe("TD-005 remainder: per-item retry", () => {
   });
 
   test("idempotent: retry of an already-resolved row is a no-op; missing id reported", () => {
+    seedEvent(db, "evt-td005b");
     const id = quarantine(1, true);
     markSeqSkipped(db, PRODUCER, 1);
     expect(retryQuarantineRecord(db, id, makeEntityMutator()).outcome).toBe("applied");
@@ -181,6 +185,7 @@ describe("TD-005 remainder: per-item delete (give up)", () => {
   });
 
   test("stream stays unblocked: seq N+1 applies after delete", () => {
+    seedEvent(db, "evt-td005b");
     const id = quarantine(1, false);
     markSeqSkipped(db, PRODUCER, 1);
     deleteQuarantineByUser(db, id, { confirm: true });
@@ -199,7 +204,7 @@ describe("TD-005 remainder: per-item delete (give up)", () => {
     const core = new EventCore(join(dir, "core.db"), SELF);
     const identity = loadOrCreateIdentity(dir);
     const sync = new SyncManager(core, identity, dir);
-    const dispatch = makeSyncDispatcher(sync, core);
+    const dispatch = makeSyncDispatcher(sync, core, { endpointCache: new EndpointCache() });
     quarantineRecord(core.db, {
       reason: "invalid_change_record:bad_operation",
       senderDeviceId: SELF,
@@ -238,7 +243,7 @@ describe("TD-005 remainder: per-item delete (give up)", () => {
 function seedResolved(n: number, startId: number): void {
   for (let i = 0; i < n; i++) {
     quarantineRecord(db, {
-      reason: "invalid_change_record:bad_operation",
+      reason: "retention_filler",
       senderDeviceId: SELF,
       rawRecord: makeRecord(10_000 + startId + i, false),
     });

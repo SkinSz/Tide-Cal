@@ -5,7 +5,14 @@
 // Reason codes are shown VERBATIM; raw metadata is expandable via <details>.
 // Data comes through the Tauri `sync_op` passthrough (no new Rust commands).
 import { syncOp } from "./devices.ts";
-import { resolveDeviceLabel, type PairedDeviceEntry } from "./device-label.ts";
+import {
+  fallbackDeviceLabel,
+  ladderPlain,
+  localDateTime,
+  resolveDeviceLabel,
+  shortId,
+  type PairedDeviceEntry,
+} from "./device-label.ts";
 
 export interface QuarantineRow {
   quarantine_id: number;
@@ -22,7 +29,7 @@ export interface QuarantineRow {
 /** One display row of the Sync Errors dialog. */
 export interface SyncErrorView {
   quarantine_id: number;
-  /** producer id truncated for display ("" when unparsable) */
+  /** producer short id ("<8 hex>", DC-28 §4.7; "(unknown)" when unparsable) */
   producer: string;
   /** producer local_seq parsed out of raw_record (-1 when unparsable) */
   seq: number;
@@ -60,6 +67,12 @@ const REASON_HINTS: Record<string, string> = {
   bad_entity_type:
     "The record has a data type this version doesn't recognize.",
   id_mismatch: "The record's ID doesn't match its contents.",
+  waiting_on_change:
+    "This change is waiting for an earlier change from another device (shown as the sender) that has not arrived. It applies by itself once that change arrives.",
+  depends_on_quarantined_change:
+    "This change edits an item whose original record was set aside as unusable on this device, so it was set aside too.",
+  duplicate_seq_different_content:
+    "A change arrived twice with different content. The first copy was kept. The other device may have been restored from an older backup.",
 };
 
 /**
@@ -71,6 +84,20 @@ const REASON_HINTS: Record<string, string> = {
  * shown alongside — information is never hidden. Unknown codes fall back to
  * the code itself — the UI never invents a meaning it doesn't have.
  */
+/**
+ * DC-26 v2 A.2 / TR-10: only a retry that APPLIED the record changed local
+ * data, so only that one asks the calendar to redraw (in-window event,
+ * picked up by data_refresh.ts once this dialog closes).
+ */
+export function notifyRetryOutcome(
+  outcome: string,
+  target: EventTarget = document,
+): boolean {
+  if (outcome !== "applied") return false;
+  target.dispatchEvent(new Event("tide:data-changed"));
+  return true;
+}
+
 export function humanReason(code: string): string {
   if (REASON_HINTS[code]) return REASON_HINTS[code]!;
   const m = /^invalid_change_record:(.+)$/.exec(code);
@@ -91,6 +118,9 @@ export function humanReason(code: string): string {
   }
   if (d.includes("non-finite number")) {
     return "The record contains a number this version can't represent.";
+  }
+  if (d.startsWith("bad_id")) {
+    return "The record names a device in a way this version doesn't accept.";
   }
   if (d.includes("causality_clock")) {
     return "The record's version information is malformed.";
@@ -180,6 +210,34 @@ export function affectedData(raw: string): string {
  * Nothing here interprets the record — producer/seq are read from the raw
  * record when it is shape-compatible, else shown as unavailable.
  */
+/**
+ * Batch B (design 1.2): the quiet sentences for a change that was refused for its size or text length. Plain words only
+ * (no internal terms); null for every other reason code.
+ */
+function limitSentence(code: string, producer: string, raw: string): string | null {
+  const m = /^invalid_change_record:(record_too_large|field_too_long)\b/.exec(code);
+  if (m === null) return null;
+  const from = producer.length > 0 ? `device ${shortId(producer)}` : "another device";
+  let rec: Record<string, unknown> = {};
+  try {
+    rec = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    /* unparsable: generic wording below */
+  }
+  if (m[1] === "record_too_large") {
+    const size = typeof rec.size === "number" && rec.size > 0 ? `${Math.ceil(rec.size / 1024).toLocaleString("en-US")} KB; ` : "";
+    return `A change from ${from} was too big (${size}the most Tide accepts is 128 KB) and was set aside. Nothing from it was applied. The rest of that device's changes are unaffected.`;
+  }
+  const value = (rec.payload as { value?: unknown } | undefined)?.value;
+  const path = typeof rec.field_path === "string" ? rec.field_path : "";
+  const text = (o: unknown, k: string): number => (typeof o === "object" && o !== null && typeof (o as Record<string, unknown>)[k] === "string" ? ((o as Record<string, string>)[k] as string).length : 0);
+  let what = "text";
+  if (text(value, "description") > 5000 || (path === "description" && typeof value === "string" && value.length > 5000)) what = "notes longer than 5,000 characters";
+  else if (text(value, "title") > 500 || (path === "title" && typeof value === "string" && value.length > 500)) what = "a title longer than 500 characters";
+  else what = "text longer than the limit";
+  return `A change from ${from} has ${what} and was set aside. Nothing from it was applied.`;
+}
+
 export function shapeQuarantineRows(rows: QuarantineRow[]): SyncErrorView[] {
   return rows.map((r) => {
     let producer = "";
@@ -198,11 +256,11 @@ export function shapeQuarantineRows(rows: QuarantineRow[]): SyncErrorView[] {
     }
     return {
       quarantine_id: r.quarantine_id,
-      producer: producer ? producer.slice(0, 16) + "…" : "(unknown)",
+      producer: producer ? shortId(producer) : "(unknown)",
       seq,
       sender: r.sender_device_id,
       reason: r.quarantine_reason,
-      reason_human: humanReason(r.quarantine_reason),
+      reason_human: limitSentence(r.quarantine_reason, producer, r.raw_record) ?? humanReason(r.quarantine_reason),
       received_at_hlc: r.received_at_hlc,
       raw: r.raw_record,
       resolved: r.resolved_at_hlc != null,
@@ -235,7 +293,11 @@ export interface PeerStateRow {
   window_ratio: number;
   dropped_while_throttled: number;
   paired: boolean;
-  display_name: string | null;
+  /** DC-28 §4.9: label computed by the sidecar (§4.7, P7 per list). */
+  label: string;
+  short_id: string;
+  nickname: string | null;
+  announced_name: string | null;
   paired_at: number | null;
   ladder_label: string;
   hard_block: {
@@ -244,6 +306,11 @@ export interface PeerStateRow {
     trigger_count: number;
   } | null;
   tally: { total_invalid: number; last_invalid_at: number } | null;
+  /** DC-27 P6: our last session attempt with this peer was refused. */
+  refused_us?: boolean;
+  doesnt_accept?: boolean;
+  /** Completion rule A2: how the last session with this device ended (null: none since start). */
+  last_sync?: import("./sync_lines.ts").LastSyncRow | null;
 }
 
 /** One display row of the per-peer state section. */
@@ -268,26 +335,24 @@ export function shapePeerStates(rows: PeerStateRow[]): PeerStateView[] {
     const notable = r.level > 0 || hardBlocked;
     const parts: string[] = [];
     if (r.level > 0 || hardBlocked) {
-      parts.push(`level ${r.level} (${r.ladder_label})`);
+      if (r.level > 0) parts.push(ladderPlain(r.level));
       parts.push(
-        `window: ${r.window_invalid} invalid / ${r.window_total} received` +
+        `${r.window_invalid} of ${r.window_total} recent changes couldn't be used` +
           ` (${Math.round(r.window_ratio * 100)}%)`,
       );
       if (r.dropped_while_throttled > 0) {
-        parts.push(`${r.dropped_while_throttled} dropped while throttled`);
+        parts.push(`${r.dropped_while_throttled} ignored while paused`);
       }
       if (hardBlocked && r.hard_block) {
         parts.push(
-          `HARD BLOCKED since ${new Date(r.hard_block.first_triggered_at).toISOString()}` +
-            ` (triggers: ${r.hard_block.trigger_count})`,
+          `blocked since ${localDateTime(r.hard_block.first_triggered_at)}` +
+            ` (triggered ${r.hard_block.trigger_count} time${r.hard_block.trigger_count === 1 ? "" : "s"})`,
         );
       }
     }
     return {
       device_id: r.device_id,
-      display:
-        r.display_name ??
-        (r.device_id.length > 16 ? r.device_id.slice(0, 16) + "…" : r.device_id),
+      display: r.label && r.label.length > 0 ? r.label : fallbackDeviceLabel(r.device_id),
       level: r.level,
       label: r.ladder_label,
       notable,
@@ -311,14 +376,14 @@ function renderPeerStates(): void {
     const views = shapePeerStates(rows).filter((v) => v.notable);
     if (views.length === 0) return; // DC-16 §4.1: Level 0 adds nothing
     const heading = document.createElement("h3");
-    heading.textContent = "Peer state";
+    heading.textContent = "Devices sending unusable changes";
     box.appendChild(heading);
     for (const v of views) {
       const row = document.createElement("div");
       row.className = "sync-error-row peer-state-row";
       const name = document.createElement("strong");
       name.textContent = v.display;
-      const state = document.createElement("code");
+      const state = document.createElement("div");
       state.className = "muted";
       state.textContent = v.summary;
       row.append(name, state);
@@ -326,8 +391,16 @@ function renderPeerStates(): void {
         const rec = document.createElement("div");
         rec.className = "muted";
         rec.textContent =
-          "Recommendation: unpair this device via the pairing/revocation flow (requires your confirmation; nothing happens automatically).";
-        row.appendChild(rec);
+          "This device keeps sending changes that can't be used. Consider unpairing it (Paired devices → Unpair...). That stops only this device from syncing with it; to stop its changes completely, unpair it on every one of your devices. Nothing happens automatically.";
+        // DC-27 §4.1: Level 4 links to the one Unpair button (Paired
+        // Devices row); it opens that dialog and never unpairs by itself.
+        const open = document.createElement("button");
+        open.type = "button";
+        open.textContent = "Open Paired Devices";
+        open.addEventListener("click", () => {
+          document.getElementById("btn-paired-devices")?.click();
+        });
+        row.append(rec, open);
       }
       box.appendChild(row);
     }
@@ -352,7 +425,7 @@ interface QuarantineStats {
  * archived diagnostics, not pending problems. Falls back to the pre-TD-005
  * total (list_quarantine) when the stats op is unavailable.
  */
-async function fetchQuarantineStats(): Promise<QuarantineStats> {
+export async function fetchQuarantineStats(): Promise<QuarantineStats> {
   try {
     return await syncOp<QuarantineStats>("quarantine_stats");
   } catch {
@@ -365,6 +438,11 @@ async function fetchQuarantineStats(): Promise<QuarantineStats> {
 /** Update the toolbar badge count (called on init + dialog close + syncs). */
 function setBadgeCount(text: string): void {
   document.getElementById("sync-errors-count")!.textContent = text;
+  // Streamlined toolbar: shown while something needs a look, while the count
+  // is still loading ("…"), and when it can't be read ("?"); hidden at 0.
+  // The menu drawer's "Sync errors…" entry always reaches the dialog.
+  const btn = document.getElementById("btn-sync-errors");
+  if (btn) btn.hidden = text === "0";
 }
 
 /**
@@ -406,6 +484,7 @@ export async function refreshSyncErrorsBadge(attempt = 0): Promise<void> {
   }
   clearTimeout(badgeRetryTimer);
   setBadgeCount(String(stats.active));
+  btn.classList?.toggle("has-sync-errors", stats.active > 0);
   btn.title =
     stats.active > 0
       ? `${stats.active} item${stats.active === 1 ? "" : "s"} couldn't be synced — click to review`
@@ -419,8 +498,8 @@ function renderList(rows: QuarantineRow[]): void {
 /**
  * Owner-approved card redesign (2026-08-27): cards under an "Active (N)"
  * header, resolved rows collapsed below. Device labels come from
- * device_info (paired display names + our own id); on failure the label
- * helper degrades to truncated ids.
+ * device_info (paired labels + our own id); on failure the label helper
+ * degrades to "Device <short id>" (DC-28 §4.7).
  */
 async function renderListAsync(rows: QuarantineRow[]): Promise<void> {
   const list = el<HTMLDivElement>("sync-errors-list");
@@ -435,7 +514,7 @@ async function renderListAsync(rows: QuarantineRow[]): Promise<void> {
     paired = info.paired_peers;
     selfId = info.device_id;
   } catch {
-    /* label degrade: truncated ids instead of display names */
+    /* label degrade: "Device <short id>" instead of names */
   }
   const label = (id: string): string => resolveDeviceLabel(id, paired, selfId);
   if (rows.length === 0) {
@@ -499,10 +578,11 @@ function renderErrorCard(
   // Owner note (smoke test): id + seq side-by-side read as one jumble —
   // stack them on their own line so they parse as separate facts.
   ctx.textContent = `From: ${label(view.sender)}` + (affected ? ` — “${affected}”` : "");
+  // Record number and sequence are diagnosis aids: they live under
+  // "Technical details" below, not in the card's readable lines.
   const metaIds = document.createElement("div");
   metaIds.className = "muted sync-error-ids";
-  metaIds.textContent = `#${view.quarantine_id}` + (view.seq >= 0 ? ` · seq ${view.seq}` : "");
-  ctx.appendChild(metaIds);
+  metaIds.textContent = `Record #${view.quarantine_id}` + (view.seq >= 0 ? ` · sequence ${view.seq}` : "");
 
   // Technical reason code + raw metadata demoted into a collapsed, contained
   // details block — must never widen the dialog (CSS containment in style.css).
@@ -515,7 +595,7 @@ function renderErrorCard(
   code.textContent = view.reason; // verbatim reason code — never hidden
   const pre = document.createElement("pre");
   pre.textContent = view.raw;
-  details.append(summary, code, pre);
+  details.append(summary, metaIds, code, pre);
 
   card.append(head, ctx, details);
   if (view.resolved) {
@@ -523,7 +603,7 @@ function renderErrorCard(
     // row was resolved. Archive only — no retry/discard actions.
     const res = document.createElement("div");
     res.className = "muted";
-    res.textContent = `resolved: ${RESOLVED_HINTS[view.resolved_reason ?? ""] ?? view.resolved_reason ?? "unknown"}`;
+    res.textContent = `resolved: ${resolvedHint(view.resolved_reason, view.reason)}`;
     card.appendChild(res);
     return card;
   }
@@ -547,12 +627,10 @@ function renderErrorCard(
         const r = await syncOp<{ outcome: string }>("retry_quarantine", {
           quarantine_id: view.quarantine_id,
         });
-        note =
-          r.outcome === "applied" || r.outcome === "duplicate"
-            ? "Applied."
-            : r.outcome === "buffered"
-              ? "Still blocked by an earlier missing record."
-              : "Still invalid — remains quarantined.";
+        // DC-26 v2 (owner 2026-11-14, review O-2): an applied retry changed
+        // local data; the calendar redraws once this dialog is closed.
+        notifyRetryOutcome(r.outcome);
+        note = retryNote(r.outcome, view.reason);
       } catch (err) {
         note = `Retry failed: ${err instanceof Error ? err.message : String(err)}`;
       }
@@ -564,10 +642,16 @@ function renderErrorCard(
     })();
   });
 
+  // Rows that only warn about an arrival (the stored copy is kept) are
+  // dismissed; every other row is SKIPPED on this device: the change is never
+  // applied here and the device keeps going without it.
+  const isWarning = isWarningOnlyReason(view.reason);
   const discard = document.createElement("button");
   discard.type = "button";
-  discard.textContent = "Discard";
-  discard.title = "Give up on this record permanently.";
+  discard.textContent = isWarning ? "Dismiss this warning" : "Skip this change on this device";
+  discard.title = isWarning
+    ? "Hide this warning. The copy this device already holds is kept."
+    : "Never apply this change on this device and carry on without it. Other devices are not affected, but this one will differ from them.";
   discard.addEventListener("click", () => {
     // DC-15 §3.5 two-step confirmation (destructive action), in-app:
     // state what happens, require an explicit second click, revert after a
@@ -575,25 +659,33 @@ function renderErrorCard(
     clearTimeout(revertTimer);
     const warn = document.createElement("span");
     warn.className = "delete-warning";
-    warn.textContent =
-      "This record will be permanently discarded from this device. " +
-      "It will NEVER be applied, and the sender will not be notified.";
+    warn.textContent = isWarning
+      ? "This warning will be hidden. The copy this device already holds is kept."
+      : "This device will skip this change for good. It will not be applied here, " +
+        "so this device will differ from the others. The other devices are not told.";
     const confirmBtn = document.createElement("button");
     confirmBtn.type = "button";
-    confirmBtn.textContent = "Confirm discard?";
+    confirmBtn.textContent = isWarning ? "Confirm dismiss?" : "Confirm skip?";
     confirmBtn.addEventListener("click", () => {
       clearTimeout(revertTimer);
       confirmBtn.disabled = true;
       void (async () => {
         let note: string;
         try {
-          await syncOp("delete_quarantine", {
-            quarantine_id: view.quarantine_id,
-            confirm: true, // explicit flag — the op refuses without it
-          });
-          note = "Record given up on. Later records from this device still sync.";
+          if (isWarning) {
+            // Hides the warning only; it never skips a change.
+            await syncOp("dismiss_quarantine_warning", { quarantine_id: view.quarantine_id });
+          } else {
+            await syncOp("delete_quarantine", {
+              quarantine_id: view.quarantine_id,
+              confirm: true, // explicit flag — the op refuses without it
+            });
+          }
+          note = isWarning
+            ? "Warning dismissed."
+            : "Change skipped on this device. Later changes from the same device still sync.";
         } catch (err) {
-          note = `Discard failed: ${err instanceof Error ? err.message : String(err)}`;
+          note = `${isWarning ? "Dismiss" : "Skip"} failed: ${err instanceof Error ? err.message : String(err)}`;
         }
         const noteEl = document.createElement("span");
         noteEl.className = "muted";
@@ -607,13 +699,15 @@ function renderErrorCard(
     cancelBtn.textContent = "Cancel";
     cancelBtn.addEventListener("click", () => {
       clearTimeout(revertTimer);
-      actions.replaceChildren(retry, discard);
+      actions.replaceChildren(...(isWarning ? [discard] : [retry, discard]));
     });
     actions.replaceChildren(warn, confirmBtn, cancelBtn);
-    revertTimer = setTimeout(() => actions.replaceChildren(retry, discard), 8000);
+    revertTimer = setTimeout(() => actions.replaceChildren(...(isWarning ? [discard] : [retry, discard])), 8000);
   });
 
-  actions.append(retry, discard);
+  // A warning has nothing to re-check: it can only be dismissed.
+  if (isWarning) actions.append(discard);
+  else actions.append(retry, discard);
   card.appendChild(actions);
   return card;
 }
@@ -622,8 +716,39 @@ function renderErrorCard(
 const RESOLVED_HINTS: Record<string, string> = {
   revalidated_on_restart: "applied after re-validation",
   retried_by_user: "applied after you clicked Retry",
-  user_deleted: "given up on by you (never applied)",
+  user_deleted: "skipped on this device by you (never applied here; this device now differs from the others)",
+  dismissed_by_user: "dismissed by you (the copy this device held was kept)",
 };
+
+/**
+ * Plain-language result of a Retry click. Only "applied"/"duplicate" mean
+ * something was applied; a blocked row says what it is waiting for.
+ */
+export function retryNote(outcome: string, reasonCode: string): string {
+  if (outcome === "applied" || outcome === "duplicate") return "Applied.";
+  if (outcome === "buffered") return "Still blocked by an earlier missing record.";
+  if (reasonCode === "waiting_on_change") return "Still waiting for the missing change.";
+  if (reasonCode === "depends_on_quarantined_change") {
+    return "Still blocked: a change it depends on is still set aside.";
+  }
+  return "Still invalid — it stays set aside here.";
+}
+
+/** Reason codes that only warn about an arrival (nothing was left unapplied). */
+export function isWarningOnlyReason(code: string): boolean {
+  return code === "duplicate_seq_different_content";
+}
+
+/**
+ * Plain-language text for a resolved row. A user "delete" is a skip on this
+ * device, except for warning-only rows, where it is just a dismissal.
+ */
+export function resolvedHint(resolvedReason: string | null, reasonCode: string): string {
+  if (resolvedReason === "user_deleted" && isWarningOnlyReason(reasonCode)) {
+    return RESOLVED_HINTS.dismissed_by_user!; // older rows: a warning dismissed before the dismiss action existed
+  }
+  return RESOLVED_HINTS[resolvedReason ?? ""] ?? resolvedReason ?? "unknown";
+}
 
 /** Re-render the dialog list + badge after a retry/delete action. */
 async function refreshListAndBadge(): Promise<void> {

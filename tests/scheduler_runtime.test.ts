@@ -20,7 +20,7 @@ interface Harness {
   logs: string[];
   clock: { now: number };
   peers: RuntimePeer[];
-  setEndpoint(deviceId: string, endpoint: RuntimePeer["endpoint"]): void;
+  setEndpoint(deviceId: string, candidates: RuntimePeer["candidates"]): void;
   failNext: { value: boolean };
 }
 
@@ -28,9 +28,9 @@ function makeHarness(clockNow = 1_000_000): Harness {
   const clock = { now: clockNow };
   const scheduler = new Scheduler({ now: () => clock.now });
   const peers: RuntimePeer[] = [
-    { deviceId: "peer-a", endpoint: { host: "127.0.0.1", port: 41001 } },
-    { deviceId: "peer-b", endpoint: { host: "127.0.0.1", port: 41002 } },
-    { deviceId: "peer-c", endpoint: null },
+    { deviceId: "peer-a", candidates: [{ host: "127.0.0.1", port: 41001 }] },
+    { deviceId: "peer-b", candidates: [{ host: "127.0.0.1", port: 41002 }] },
+    { deviceId: "peer-c", candidates: [] },
   ];
   const opened: Array<{ deviceId: string; manual: boolean }> = [];
   const sessions: Array<{ deviceId: string; success: boolean }> = [];
@@ -59,9 +59,9 @@ function makeHarness(clockNow = 1_000_000): Harness {
     logs,
     clock,
     peers,
-    setEndpoint(id, endpoint) {
+    setEndpoint(id, candidates) {
       const p = peers.find((x) => x.deviceId === id);
-      if (p) p.endpoint = endpoint;
+      if (p) p.candidates = candidates;
     },
     failNext,
   };
@@ -177,7 +177,7 @@ describe("startSchedulerRuntime factory", () => {
     const opened: string[] = [];
     const handle = startSchedulerRuntime({
       now: () => Date.now(),
-      listPeers: () => [{ deviceId: "p", endpoint: { host: "h", port: 1 } }],
+      listPeers: () => [{ deviceId: "p", candidates: [{ host: "h", port: 1 }] }],
       openSession: async ({ deviceId }) => {
         opened.push(deviceId);
         return true;
@@ -192,5 +192,73 @@ describe("startSchedulerRuntime factory", () => {
     // After stop, sweep ticks do nothing.
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     expect(opened).toHaveLength(0);
+  });
+});
+
+describe("SchedulerRuntime: DC-11 A.2 unreachable-peer hook", () => {
+  it("fires for a peer with no endpoint and for a failed session, never for a success", async () => {
+    let kicks = 0;
+    let fail = false;
+    const peers: RuntimePeer[] = [
+      { deviceId: "peer-a", candidates: [{ host: "127.0.0.1", port: 41001 }] },
+      { deviceId: "peer-c", candidates: [] },
+    ];
+    const runtime = new SchedulerRuntime({
+      scheduler: new Scheduler({ now: () => 1_000_000 }),
+      now: () => 1_000_000,
+      listPeers: () => peers,
+      openSession: async () => {
+        if (fail) throw new Error("connect failed");
+        return true;
+      },
+      onPeerUnreachable: () => kicks++,
+      log: () => {},
+    });
+    runtime.manualSyncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(kicks).toBe(1); // peer-c only (no endpoint); peer-a succeeded
+    peers.splice(1, 1);
+    fail = true;
+    runtime.manualSyncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(kicks).toBe(2); // peer-a's session failed
+  });
+});
+
+describe("SchedulerRuntime: guards for automatic triggers (DC-13 §3.1, batch E)", () => {
+  it("after stop(), a local change arms nothing and dials nobody", async () => {
+    const h = makeHarness();
+    h.runtime.start();
+    h.runtime.stop();
+    h.runtime.onLocalChange();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.opened).toHaveLength(0);
+  });
+
+  it("after stop(), an automatic decision (push / immediate-sync) opens no session", async () => {
+    const h = makeHarness();
+    h.runtime.start();
+    h.runtime.stop();
+    h.runtime.consume({ action: "push", peers: ["peer-a"] }, { manual: false });
+    h.runtime.consume({ action: "immediate-sync" }, { manual: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.opened).toHaveLength(0);
+  });
+
+  it("a pending debounce survives a settings save: the push still fires once", async () => {
+    const opened: string[] = [];
+    const handle = startSchedulerRuntime({
+      now: () => Date.now(),
+      listPeers: () => [{ deviceId: "p", candidates: [{ host: "h", port: 1 }] }],
+      openSession: async ({ deviceId }) => (opened.push(deviceId), true),
+      log: () => {},
+      settings: { debounceSeconds: 10 },
+    });
+    handle.onLocalChange(); // dirty, 10 s window
+    await vi.advanceTimersByTimeAsync(3_000);
+    handle.updateSchedulerSettings({ sweepMinutes: 20 }); // stop() + start() inside
+    await vi.advanceTimersByTimeAsync(10_001); // covers both the old and a re-based deadline
+    expect(opened, "the change was not stranded by the save").toEqual(["p"]);
+    handle.stop();
   });
 });

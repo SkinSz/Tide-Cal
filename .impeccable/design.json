@@ -1,0 +1,460 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-22T21:06:40.115529+00:00",
+  "title": "Design System: Tide Calendar",
+  "extensions": {
+    "colorMeta": {
+      "harbour-blue": {
+        "role": "primary",
+        "displayName": "Harbour Blue",
+        "canonical": "#4aa3df",
+        "tonalRamp": [
+          "#172936",
+          "#214963",
+          "#276996",
+          "#278bce",
+          "#55a3d8",
+          "#8abadb",
+          "#bdd5e5",
+          "#eef3f6"
+        ]
+      },
+      "harbour-blue-day": {
+        "role": "primary",
+        "displayName": "Harbour Blue (Light theme)",
+        "canonical": "#2a74b0",
+        "tonalRamp": [
+          "#192834",
+          "#26455f",
+          "#2e638f",
+          "#3281c3",
+          "#5e9ccf",
+          "#8fb6d6",
+          "#c0d3e2",
+          "#eff3f6"
+        ]
+      },
+      "buoy-red": {
+        "role": "tertiary",
+        "displayName": "Buoy Red",
+        "canonical": "#e05561",
+        "tonalRamp": [
+          "#36171a",
+          "#632227",
+          "#952731",
+          "#cd2836",
+          "#d75661",
+          "#db8a91",
+          "#e5bec1",
+          "#f6eeef"
+        ]
+      },
+      "buoy-red-day": {
+        "role": "tertiary",
+        "displayName": "Buoy Red (Light theme)",
+        "canonical": "#c73f4b",
+        "tonalRamp": [
+          "#321a1c",
+          "#5c282d",
+          "#8a333a",
+          "#bc3944",
+          "#ca636c",
+          "#d29398",
+          "#e1c2c4",
+          "#f5eff0"
+        ]
+      },
+      "delete-rust": {
+        "role": "tertiary",
+        "displayName": "Delete Rust",
+        "canonical": "#b3402e",
+        "tonalRamp": [
+          "#331d19",
+          "#5e2e26",
+          "#8d3c2f",
+          "#c14734",
+          "#ce6e5f",
+          "#d59990",
+          "#e2c5c0",
+          "#f6f0ef"
+        ]
+      },
+      "night-water": {
+        "role": "neutral",
+        "displayName": "Night Water",
+        "canonical": "#101418",
+        "tonalRamp": [
+          "#22262b",
+          "#39424c",
+          "#4e5e6e",
+          "#637a92",
+          "#8496a9",
+          "#a7b2be",
+          "#cbd1d7",
+          "#f1f2f3"
+        ]
+      },
+      "slate-panel": {
+        "role": "neutral",
+        "displayName": "Slate Panel",
+        "canonical": "#171c22",
+        "tonalRamp": [
+          "#22262b",
+          "#39414b",
+          "#4f5d6e",
+          "#637891",
+          "#8495a8",
+          "#a7b1be",
+          "#ccd1d7",
+          "#f1f2f3"
+        ]
+      },
+      "slate-rule": {
+        "role": "neutral",
+        "displayName": "Slate Rule",
+        "canonical": "#262d36",
+        "tonalRamp": [
+          "#22262a",
+          "#3a414b",
+          "#515d6c",
+          "#66788f",
+          "#8694a7",
+          "#a8b1bd",
+          "#ccd0d6",
+          "#f1f2f3"
+        ]
+      },
+      "sea-mist-text": {
+        "role": "neutral",
+        "displayName": "Sea Mist Text",
+        "canonical": "#e6e9ee",
+        "tonalRamp": [
+          "#22252a",
+          "#39404b",
+          "#4f5b6e",
+          "#647591",
+          "#8592a8",
+          "#a7b0be",
+          "#ccd0d6",
+          "#f1f2f3"
+        ]
+      },
+      "driftwood-grey": {
+        "role": "neutral",
+        "displayName": "Driftwood Grey",
+        "canonical": "#8b95a1",
+        "tonalRamp": [
+          "#242629",
+          "#3d4247",
+          "#565e67",
+          "#6e7987",
+          "#8d96a0",
+          "#acb2b9",
+          "#ced1d4",
+          "#f2f2f3"
+        ]
+      },
+      "deep-channel-ink": {
+        "role": "neutral",
+        "displayName": "Deep Channel Ink",
+        "canonical": "#08131c",
+        "tonalRamp": [
+          "#1a2733",
+          "#28455d",
+          "#32638b",
+          "#3881bd",
+          "#639cca",
+          "#92b6d3",
+          "#c1d3e1",
+          "#eff3f6"
+        ]
+      },
+      "pale-tide": {
+        "role": "neutral",
+        "displayName": "Pale Tide",
+        "canonical": "#f5f6f8",
+        "tonalRamp": [
+          "#22252a",
+          "#3a404b",
+          "#505a6c",
+          "#65738f",
+          "#8691a7",
+          "#a8afbd",
+          "#cccfd6",
+          "#f1f2f3"
+        ]
+      },
+      "white-sail": {
+        "role": "neutral",
+        "displayName": "White Sail",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#262626",
+          "#424242",
+          "#5e5e5e",
+          "#7a7a7a",
+          "#969696",
+          "#b2b2b2",
+          "#d1d1d1",
+          "#f2f2f2"
+        ]
+      },
+      "quay-rule": {
+        "role": "neutral",
+        "displayName": "Quay Rule",
+        "canonical": "#d7dce2",
+        "tonalRamp": [
+          "#23262a",
+          "#3b424a",
+          "#525d6b",
+          "#67798d",
+          "#8895a5",
+          "#a9b2bc",
+          "#cdd1d6",
+          "#f1f2f3"
+        ]
+      },
+      "harbour-ink": {
+        "role": "neutral",
+        "displayName": "Harbour Ink",
+        "canonical": "#1c2430",
+        "tonalRamp": [
+          "#20252c",
+          "#36404f",
+          "#495a73",
+          "#5b749a",
+          "#7e92af",
+          "#a3afc2",
+          "#cad0d9",
+          "#f1f2f4"
+        ]
+      },
+      "pebble-grey": {
+        "role": "neutral",
+        "displayName": "Pebble Grey",
+        "canonical": "#66707c",
+        "tonalRamp": [
+          "#242628",
+          "#3e4247",
+          "#575e66",
+          "#6f7986",
+          "#8d96a0",
+          "#adb2b8",
+          "#ced1d4",
+          "#f2f2f3"
+        ]
+      },
+      "harbour-blue-soft": {
+        "role": "primary",
+        "displayName": "Harbour Blue Wash",
+        "canonical": "rgba(74, 163, 223, 0.18)"
+      },
+      "harbour-blue-day-soft": {
+        "role": "primary",
+        "displayName": "Harbour Blue Wash (Light theme)",
+        "canonical": "rgba(42, 116, 176, 0.14)"
+      },
+      "on-accent-day": {
+        "role": "neutral",
+        "displayName": "White Sail (on accent, Light theme)",
+        "canonical": "#ffffff"
+      }
+    },
+    "typographyMeta": {
+      "app-title": {
+        "displayName": "App title",
+        "purpose": "Toolbar wordmark and options section headings."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Dialog and drawer headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Buttons, inputs, rows, general text."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Field labels, day numbers, secondary lines (muted)."
+      },
+      "section-label": {
+        "displayName": "Section label",
+        "purpose": "Uppercase weekday and drawer section heads."
+      },
+      "chip": {
+        "displayName": "Chip",
+        "purpose": "Event chips."
+      },
+      "micro": {
+        "displayName": "Micro",
+        "purpose": "Hour ruler labels, Soon badges."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Pairing codes and technical detail."
+      }
+    },
+    "shadows": [
+      {
+        "name": "drawer-edge",
+        "value": "4px 0 18px rgba(0,0,0,0.25)",
+        "purpose": "Burger drawer over the calendar."
+      },
+      {
+        "name": "floating-menu",
+        "value": "0 8px 24px rgba(0,0,0,0.45)",
+        "purpose": "Time dropdown in the event dialog."
+      },
+      {
+        "name": "scrim-drawer",
+        "value": "rgba(0,0,0,0.45)",
+        "purpose": "Backdrop behind the drawer."
+      },
+      {
+        "name": "scrim-dialog",
+        "value": "rgba(0,0,0,0.55)",
+        "purpose": "Backdrop behind dialogs."
+      }
+    ],
+    "motion": [],
+    "breakpoints": [
+      {
+        "name": "root-scale-main",
+        "value": "clamp(12px, 0.9vw + 7px, 20px)"
+      },
+      {
+        "name": "root-scale-options",
+        "value": "clamp(12px, 1.2vw + 5px, 20px)"
+      }
+    ],
+    "themes": {
+      "switch": "html[data-theme=dark|light]; dark is default; manual choice only",
+      "light": {
+        "--bg": "#f5f6f8",
+        "--panel": "#ffffff",
+        "--border": "#d7dce2",
+        "--text": "#1c2430",
+        "--muted": "#66707c",
+        "--accent": "#2a74b0",
+        "--accent-soft": "rgba(42, 116, 176, 0.14)",
+        "--danger": "#c73f4b",
+        "--on-accent": "#ffffff"
+      }
+    }
+  },
+  "components": [
+    {
+      "name": "Button",
+      "kind": "button",
+      "refersTo": "button",
+      "description": "Default outlined control; most actions.",
+      "html": "<button class=\"ds-btn\">Today</button>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);} .ds-btn{background:transparent;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 12px;cursor:pointer;font-size:0.85rem;font-family:inherit;} .ds-btn:hover{background:var(--accent-soft);} .ds-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px;}"
+    },
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one main action in a dialog or view.",
+      "html": "<button class=\"ds-btn ds-btn-primary\">Save</button>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);} .ds-btn{background:transparent;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 12px;cursor:pointer;font-size:0.85rem;font-family:inherit;} .ds-btn:hover{background:var(--accent-soft);} .ds-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px;} .ds-btn-primary{background:var(--accent);border-color:var(--accent);color:#08131c;font-weight:600;} .ds-btn-primary:hover{filter:brightness(1.15);background:var(--accent);}"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Destructive actions such as Delete or Unpair.",
+      "html": "<button class=\"ds-btn ds-btn-danger\">Delete</button>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);} .ds-btn{background:transparent;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 12px;cursor:pointer;font-size:0.85rem;font-family:inherit;} .ds-btn:hover{background:var(--accent-soft);} .ds-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px;} .ds-btn-danger{color:var(--danger);border-color:var(--danger);}"
+    },
+    {
+      "name": "View Segments",
+      "kind": "nav",
+      "refersTo": "segment-active",
+      "description": "Month / Week / Day switch in the toolbar.",
+      "html": "<div class=\"ds-seg\"><button class=\"ds-btn active\">Month</button><button class=\"ds-btn\">Week</button><button class=\"ds-btn\">Day</button></div>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);} .ds-btn{background:transparent;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 12px;cursor:pointer;font-size:0.85rem;font-family:inherit;} .ds-btn:hover{background:var(--accent-soft);} .ds-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px;} .ds-seg{display:flex;gap:2px;} .ds-seg .active{background:var(--accent-soft);border-color:var(--accent);}"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Recessed field with a muted label above.",
+      "html": "<label class=\"ds-label\">Title<input class=\"ds-input\" type=\"text\" value=\"Dentist\"></label>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);}  .ds-label{display:block;font-size:0.78rem;color:var(--muted);} .ds-input{display:block;width:100%;margin-top:4px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 9px;font:inherit;font-size:0.85rem;box-sizing:border-box;} .ds-input:focus{outline:1px solid var(--accent);}"
+    },
+    {
+      "name": "Event Chips",
+      "kind": "chip",
+      "refersTo": "event-chip",
+      "description": "Timed chip (wash + accent edge) and all-day chip (solid accent).",
+      "html": "<div class=\"ds-chip\" tabindex=\"0\">09:30 Dentist</div><div class=\"ds-chip ds-chip-allday\" tabindex=\"0\">Holiday</div>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);}  .ds-chip{font-size:0.72rem;background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:4px;padding:2px 5px;margin-bottom:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:160px;cursor:pointer;} .ds-chip:hover{filter:brightness(1.15);} .ds-chip:focus-visible{outline:2px solid var(--accent);outline-offset:1px;} .ds-chip-allday{background:var(--accent);color:#08131c;font-weight:600;}"
+    },
+    {
+      "name": "Day Cell",
+      "kind": "card",
+      "refersTo": "day-cell",
+      "description": "Month-grid day; today marked by an accent border.",
+      "html": "<div class=\"ds-day ds-today\"><div class=\"ds-num\">22</div><div class=\"ds-chip\">10:00 Standup</div></div>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);}  .ds-day{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:4px;width:140px;height:96px;cursor:pointer;} .ds-today{border-color:var(--accent);} .ds-num{font-size:0.78rem;color:var(--muted);margin-bottom:4px;} .ds-today .ds-num{color:var(--accent);font-weight:700;} .ds-chip{font-size:0.72rem;background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:4px;padding:2px 5px;}"
+    },
+    {
+      "name": "Options Nav",
+      "kind": "nav",
+      "refersTo": "options-nav-item-active",
+      "description": "Left nav pane of the options window.",
+      "html": "<nav class=\"ds-onav\"><button class=\"ds-oitem active\">General</button><button class=\"ds-oitem\">Sync</button></nav>",
+      "css": ":host{--bg:#101418;--panel:#171c22;--border:#262d36;--text:#e6e9ee;--muted:#8b95a1;--accent:#4aa3df;--accent-soft:rgba(74,163,223,0.18);--danger:#e05561;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text);}  .ds-onav{display:flex;flex-direction:column;gap:4px;width:200px;background:var(--panel);padding:14px 10px;} .ds-oitem{text-align:left;padding:8px 10px;border-radius:6px;border:none;background:transparent;color:var(--muted);font-size:0.85rem;cursor:pointer;font-family:inherit;} .ds-oitem:hover{background:var(--accent-soft);color:var(--text);} .ds-oitem.active{background:var(--accent-soft);color:var(--accent);font-weight:600;} .ds-oitem:focus-visible{outline:2px solid var(--accent);}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Harbour",
+    "overview": "Tide is a sheltered place for the user's own appointments: calm, private, and still. The interface is a set of flat slate panels separated by thin rules, with one signal colour, Harbour Blue, marking what is today, selected, or the main action. Nothing is decorative. The Tide name is carried by restraint and naming, never by waves, anchors, or nautical ornament.\n\nDensity is that of a desktop work tool: compact type, tight 4\u201312px gaps, a seven-column month grid and a time-ruled week view that fill the window. The whole UI scales with the window through a single root font size, so every text size is set in rem. Dark is the default theme; Light is a plain manual alternative with the same structure. There is deliberately no \"follow system\" mode.\n\nThis record describes the current desktop (Windows/Linux) webview. The product is adaptive: a future Android client follows Android conventions and will need its own section, keeping only the palette roles and the North Star.",
+    "keyCharacteristics": [
+      "Flat tonal panels on a darker ground; thin 1px rules instead of shadows.",
+      "One accent (Harbour Blue) for today, selection, focus and the primary action.",
+      "Outlined controls by default; filled accent only for the one main action.",
+      "System font, rem-sized, scaling with the window.",
+      "Two manual themes, Dark (default) and Light, swapped via `html[data-theme]`."
+    ],
+    "rules": [
+      {
+        "name": "The One Signal Rule",
+        "body": "Harbour Blue is the only accent. Today, selection, focus and the main action all speak in it; a second accent hue is not part of this system.",
+        "section": "colors"
+      },
+      {
+        "name": "The Paired Token Rule",
+        "body": "Every colour is referenced through its CSS custom property (`--bg`, `--panel`, `--border`, `--text`, `--muted`, `--accent`, `--accent-soft`, `--danger`, `--on-accent`, `--delete-armed`) so both themes stay correct. Hard-coded greys or hex values break the Light theme.",
+        "section": "colors"
+      },
+      {
+        "name": "The Window-Scale Rule",
+        "body": "All text sizes are rem. The root size is `clamp(12px, 0.9vw + 7px, 20px)` in the main window and `clamp(12px, 1.2vw + 5px, 20px)` in the smaller options window. Never use px for text, or it stops scaling with the window.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat Harbour Rule",
+        "body": "Surfaces at rest have no shadow. A shadow means \"this is floating above the calendar right now\".",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** reference colours only through the theme custom properties, so Dark and Light both work.",
+      "**Do** size all text in rem, so it scales with the window.",
+      "**Do** keep Harbour Blue as the only accent and fill it only for the main action, all-day events and the picked state.",
+      "**Do** give every interactive element a visible keyboard focus ring (2px solid Harbour Blue, as event chips have). Full keyboard operation is a product requirement.",
+      "**Do** show errors inline in Buoy Red, next to what failed.",
+      "**Do** leave room for longer translated labels: wrapping action rows and no fixed-width text buttons."
+    ],
+    "donts": [
+      "**Don't** add nautical ornament (waves, anchors, ship wheels). The North Star is a mood, not a motif.",
+      "**Don't** add a shadow to a surface at rest.",
+      "**Don't** use translucent accent washes for all-day events; they get confused with the today marking.",
+      "**Don't** use raw greys (`rgba(128,128,128,\u2026)`) or fallback hexes for borders; use `--border`.",
+      "**Don't** add a \"follow system\" theme option; themes are a manual Dark/Light choice.",
+      "**Don't** show internal technical terms in user-visible text."
+    ]
+  }
+}

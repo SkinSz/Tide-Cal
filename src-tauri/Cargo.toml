@@ -1,10 +1,10 @@
 [package]
 name = "tide"
-version = "0.1.1"
+version = "0.3.0"
 description = "Tide — local-first calendar with encrypted sync"
 authors = ["SkinS / Tide Project"]
 license = "LicenseRef-Tide-Source-Available-Non-Commercial"
-repository = "https://github.com/SkinS/Tide-Cal"
+repository = "https://github.com/SkinSz/Tide-Cal"
 edition = "2021"
 rust-version = "1.77.2"
 publish = false
@@ -29,8 +29,30 @@ tauri-plugin-log = "2"
 mdns-sd = { version = "0.21.0", optional = true }
 tauri-plugin-dialog = "2.7.3"
 
+# One-instance lock (unix) and the tray-host watch (Linux); the Run value (Windows).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.18"
+
+# JNI entry point of the core channel (TD-149 WP 2); same version as tauri pulls in (Cargo.lock).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
 [features]
+# mdns is DEFAULT-ON as of 2026-11-13 (owner decision, bug #1b): without
+# browse the sidecar has no live endpoint source, so manual "Sync now"
+# fell back to 127.0.0.1 and cross-device sync silently did nothing.
+# Builds that must run without an mdns daemon still degrade honestly
+# (DC-21 §6.1: daemon-unavailable → last-known endpoints).
+default = ["mdns"]
 mdns = ["dep:mdns-sd"]
+# Step A (TD-113): enables the supervision tests (src/supervisor_tests.rs); test-only, never default.
+supervision_tests = []
 
 # Dev-profile: keep the historical "app" binary stem for the dev launcher
 # (Wayland app_id = binary stem; scripts/install-dev-icons.sh, TD-023).

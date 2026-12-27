@@ -5,12 +5,16 @@
 // people think about appointments (day → duration) instead of two raw
 // datetime ranges. Internally everything still maps to startMs/endMs so the
 // domain core / DC-07 payload shapes are untouched.
+import { isEditingOff } from "./editing_state.ts";
+import { askScope, initScopeQuestion, type ScopeChoice } from "./scope_question.ts";
+
 import {
   createEvent,
   deleteEvent,
   updateEvent,
   updateOccurrence,
   updateSeriesRule,
+  makeSeries,
   listSeries,
   listEvents,
   getReminder,
@@ -20,8 +24,8 @@ import {
   type EventInput,
   type SeriesRow,
 } from "./store.ts";
-import { getSelectedDate } from "./calendar.ts";
-import { dialogRecurrenceLine, describeRule } from "./recurrence.ts";
+import { getSelectedDate, returnFocusToGridIfLost } from "./calendar.ts";
+import { CUSTOM_PATTERN, describeRule } from "./recurrence.ts";
 import {
   buildRRule,
   draftFromRule,
@@ -30,7 +34,10 @@ import {
   wallStamp,
 } from "./recurrence_edit.ts";
 import { formatTimeLabel, getTimeFormat } from "./theme.ts";
-import { occurrenceOf } from "./calendar.ts";
+import { DEFAULT_ALL_DAY_REMINDER_TIME, reminderMinutesLabel } from "../src/application/reminder_engine.ts";
+import { occurrenceOf, seriesRowFor } from "./calendar.ts";
+import { isPhone } from "./phone.ts";
+import { afterReminderSaved, refreshReminderHint } from "./reminder_permission.ts";
 
 const dlg = () => document.getElementById("event-dialog") as HTMLDialogElement;
 
@@ -49,6 +56,15 @@ function showInlineError(msg: string): void {
   div.className = "dialog-error";
   div.setAttribute("role", "alert");
   div.textContent = msg;
+  // Phone: the line sits directly under the field that has focus and is scrolled into view (DC-29 4.10g).
+  const focused = isPhone() ? (document.activeElement as HTMLElement | null) : null;
+  const label = focused?.closest?.("label");
+  const anchor = label && dlg().contains(label) ? (label.closest("#ev-time-row") ?? label) : null;
+  if (anchor?.parentElement) {
+    anchor.parentElement.insertBefore(div, anchor.nextSibling);
+    div.scrollIntoView?.({ block: "center" });
+    return;
+  }
   const menu = dlg().querySelector("menu");
   menu?.parentElement?.insertBefore(div, menu);
 }
@@ -90,7 +106,7 @@ function armDeleteConfirm(
   btn.dataset.revertTimer = window.setTimeout(() => clearDeleteArm(btn), 8000).toString();
 }
 
-function clearDeleteArm(btn: HTMLButtonElement): void {
+export function clearDeleteArm(btn: HTMLButtonElement): void {
   btn.dataset.armed = "";
   if (btn.dataset.revertTimer) {
     clearTimeout(Number(btn.dataset.revertTimer));
@@ -169,34 +185,19 @@ let dialogEvent: CalendarEvent | undefined;
 let dialogOccurrenceId: string | null = null;
 
 /**
- * READ-ONLY recurrence info line (DC-12 §2 / deferred #12 surface): when the
- * edited event is a series' base event, state the rule in plain language and
- * make the THIS-occurrence-vs-SERIES distinction visible. Also drives the
+ * Looks up the edited event's series (if it is a series base) to drive the
  * rule-builder prefill + the Apply-to scope selector. Best-effort: failures
- * simply leave the line hidden and the builder in its default state.
+ * leave the builder in its default state.
  */
 function syncRecurrenceLine(existing?: CalendarEvent): void {
   currentSeries = null;
-  const line = document.getElementById("ev-recurrence-info");
-  if (line) {
-    line.hidden = true;
-    line.textContent = "";
-  }
   if (!existing) return;
   listSeries()
     .then((rows) => {
       const info = rows.find((r) => r.baseEventId === existing.id);
       if (!info) return;
       currentSeries = info;
-      if (line) {
-        line.textContent = dialogRecurrenceLine({
-          seriesId: info.seriesId,
-          baseEventId: info.baseEventId,
-          rule: info.recurrenceRule,
-          overrides: info.overrides,
-        });
-        line.hidden = false;
-      }
+      field<HTMLParagraphElement>("ev-series-note").hidden = false;
       syncRecurrenceControls(existing);
     })
     .catch((e) => console.warn("[tide] series lookup unavailable:", e));
@@ -243,15 +244,32 @@ function clearRuleDraft(): void {
   field<HTMLInputElement>("ev-until").value = "";
   for (const btn of dlg().querySelectorAll<HTMLButtonElement>(".byday-toggle")) {
     btn.classList.remove("picked");
+    btn.setAttribute("aria-pressed", "false");
   }
 }
 
 /** RRULE built from the dialog controls; null = does not repeat. */
 function builderRule(): string | null {
   const d = readDraft();
+  return buildRRule(d, builderBase());
+}
+
+function builderBase(): Date {
   const dayStr = field<HTMLInputElement>("ev-date").value;
-  const base = dayStr ? new Date(`${dayStr}T00:00:00`) : new Date();
-  return buildRRule(d, base);
+  return dayStr ? new Date(`${dayStr}T00:00:00`) : new Date();
+}
+
+/**
+ * The stored rule in the builder's own spelling (part order, INTERVAL=1, BYDAY order), so "did the rule change?" does
+ * not trip on a rule written elsewhere (calendar import, another device). Rules outside the builder subset stay as is.
+ */
+function storedRuleAsBuilt(stored: string): string {
+  try {
+    const d = draftFromRule(stored);
+    return (d && buildRRule(d, builderBase())) ?? stored;
+  } catch {
+    return stored;
+  }
 }
 
 /** Show/hide the builder + interval/weekday/Until pickers for the current draft. */
@@ -262,6 +280,14 @@ function syncRepeatVisibility(): void {
   field<HTMLDivElement>("ev-every-wrap").hidden = freq === "NONE";
   field<HTMLDivElement>("ev-until-wrap").hidden = freq === "NONE";
   field<HTMLDivElement>("ev-byday-row").hidden = freq !== "WEEKLY";
+  // Until is required for a repeat; an empty date field looks like a value, so say so.
+  const untilInput = field<HTMLInputElement>("ev-until");
+  untilInput.classList.toggle("is-empty", untilInput.value === "");
+  const untilHint = document.getElementById("ev-until-hint");
+  if (untilHint) {
+    untilHint.hidden =
+      !on || freq === "NONE" || field<HTMLInputElement>("ev-until").value !== "";
+  }
   const preview = document.getElementById("ev-rule-preview");
   if (!preview) return;
   if (!on || freq === "NONE") {
@@ -284,21 +310,17 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
   const repeatBox = field<HTMLInputElement>("ev-repeat-on");
   const everyWrap = field<HTMLDivElement>("ev-every-wrap");
   const bydayRow = field<HTMLDivElement>("ev-byday-row");
-  const scopeRow = field<HTMLDivElement>("ev-scope-row");
   if (!currentSeries) {
     // New / non-series event: builder stays hidden until "Repeat" is ticked.
     repeatSel.disabled = false;
     everyWrap.hidden = true;
     bydayRow.hidden = true;
-    scopeRow.hidden = true;
     syncRepeatVisibility();
     return;
   }
   // Editing a series base event: the builder shows CHECKED (it IS a series)
   // and prefills from the stored rule.
   repeatBox.checked = true;
-  scopeRow.hidden = false;
-  field<HTMLSelectElement>("ev-scope").value = "series";
   const draft = draftFromRule(currentSeries.recurrenceRule);
   if (!draft) {
     // Exotic rule: keep the builder out of the way; rule stays verbatim.
@@ -307,6 +329,19 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
     everyWrap.hidden = true;
     bydayRow.hidden = true;
     syncRepeatVisibility();
+    // Owner rule (2026-09-22): a ticked Repeat never sits next to "Does not
+    // repeat". Show the pattern in words instead of the unusable dropdown.
+    field<HTMLDivElement>("ev-repeat-row").hidden = true;
+    const hint = document.getElementById("ev-until-hint");
+    if (hint) hint.hidden = true;
+    const fixed = document.getElementById("ev-rule-fixed");
+    if (fixed) {
+      const words = describeRule(currentSeries.recurrenceRule);
+      // describeRule falls back to the raw rule text; never show that to the user.
+      const said = words === currentSeries.recurrenceRule ? CUSTOM_PATTERN : words;
+      fixed.textContent = `${said}. This pattern can't be changed here; Tide keeps it as it is.`;
+      fixed.hidden = false;
+    }
     return;
   }
   repeatSel.disabled = false;
@@ -321,23 +356,78 @@ function syncRecurrenceControls(existing: CalendarEvent): void {
   // starts empty and Save asks for an end date before writing.
   field<HTMLInputElement>("ev-until").value = draft.until ?? "";
   for (const btn of dlg().querySelectorAll<HTMLButtonElement>(".byday-toggle")) {
-    btn.classList.toggle("picked", draft.byDay.includes(btn.dataset.day!));
+    const on = draft.byDay.includes(btn.dataset.day!);
+    btn.classList.toggle("picked", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
   void existing;
   syncRepeatVisibility();
 }
 
-/** True when the Save should write an occurrence override ("this occurrence"). */
-function occurrenceScope(): boolean {
-  return (
-    currentSeries !== null &&
-    field<HTMLSelectElement>("ev-scope").value === "occurrence"
-  );
+/** DC-23 A.4.10: the list entry added for a reminder value the list does not offer; removed when the next appointment opens. */
+let customMinutesOption: HTMLOptionElement | null = null;
+
+/** Reminders held by the event being edited (0 for a new event); drives the notice. */
+let reminderCount = 0;
+// TD-087: whether the dialog knows the event's reminders. Until the lookup has
+// returned (or after it failed) the checkbox shows an unloaded default, so Save
+// must not write any reminder change from it.
+let reminderLookup: "loading" | "loaded" | "failed" = "loaded";
+// Per-open guard: a lookup that returns after the dialog was opened for another
+// event (or reopened) must not touch the current dialog.
+let reminderLookupToken = 0;
+
+/**
+ * Shown whenever the event holds more than one reminder (timed or whole-day),
+ * so it is on screen before any save that removes reminders. "Remind me" ticked: saving keeps the shown one and
+ * removes the others. Unticked: saving removes all of them.
+ */
+function syncReminderNote(): void {
+  void refreshReminderHint("ev-remind-hint", field<HTMLInputElement>("ev-remind-on").checked);
+  const note = field<HTMLParagraphElement>("ev-remind-note");
+  if (reminderLookup === "loading") {
+    note.textContent =
+      "Loading this event's reminders. Until they have loaded, saving leaves them as they are.";
+    note.hidden = false;
+  } else if (reminderLookup === "failed") {
+    note.textContent =
+      "This event's reminders could not be loaded. Saving leaves them as they are.";
+    note.hidden = false;
+  } else if (reminderCount > 1) {
+    note.textContent = field<HTMLInputElement>("ev-remind-on").checked
+      ? `This event has ${reminderCount} reminders. Saving keeps only this one.`
+      : `Saving removes all ${reminderCount} reminders.`;
+    note.hidden = false;
+  } else {
+    note.hidden = true;
+  }
 }
+
+/** DC-22 C.12: ticking "Remind me" on a whole-day event pre-fills the default time when the box is empty. */
+function syncReminderTimeDefault(): void {
+  const box = field<HTMLInputElement>("ev-remind-time");
+  if (wholeDay() && field<HTMLInputElement>("ev-remind-on").checked && box.value.trim() === "") {
+    box.value = DEFAULT_ALL_DAY_REMINDER_TIME;
+  }
+  syncAmPmToggles();
+}
+
+/** DC-22 C.1: the SAVED reminder time is "HH:MM", 24-hour, zero-padded (what normalizeTime returns; typed input is normalised like Start first). */
+const REMINDER_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 function syncTimeVisibility(): void {
   const row = field<HTMLDivElement>("ev-time-row");
   row.style.display = wholeDay() ? "none" : "";
+  // DC-22 C.12: a whole-day event offers "Remind me the day before at [time]"; a timed one the minutes list.
+  // Switching Whole day swaps the two controls; the ticked state is kept.
+  field<HTMLLabelElement>("ev-remind-row").style.display = "";
+  const wd = wholeDay();
+  field<HTMLSpanElement>("ev-remind-text").textContent = wd ? "Remind me the day before at" : "Remind me";
+  field<HTMLSelectElement>("ev-remind-minutes").style.display = wd ? "none" : "";
+  field<HTMLInputElement>("ev-remind-time").style.display = wd ? "" : "none";
+  field<HTMLSpanElement>("ev-remind-time-wrap").style.display = wd ? "" : "none";
+  syncReminderTimeDefault();
+  syncReminderNote();
   syncAmPmToggles();
 }
 
@@ -351,7 +441,9 @@ function syncTimeVisibility(): void {
 function syncAmPmToggles(): void {
   const twelve = getTimeFormat() === "12h";
   for (const btn of dlg().querySelectorAll<HTMLButtonElement>(".ampm-toggle")) {
-    btn.hidden = !twelve || wholeDay();
+    // The reminder time box follows the same rule as Start, but it is the one time field a whole-day event shows.
+    const hideForDay = btn.dataset.for === "ev-remind-time" ? !wholeDay() : wholeDay();
+    btn.hidden = !twelve || hideForDay;
     if (twelve) syncAmPmLabel(btn);
   }
 }
@@ -375,8 +467,72 @@ function flipAmPm(btn: HTMLButtonElement): void {
   syncAmPmToggles();
 }
 
+/**
+ * Auto-close policy for the native date popup (WebKit closes it only on
+ * blur). Keyboard-originated changes (typing a year, arrow-stepping a
+ * segment) never close it; pointer-originated changes close it only when
+ * the day-of-month changed (a day click) — a year/month step in the popover
+ * keeps it open. A click that is not on the year also counts as pointer: the
+ * popup can reopen after typing without a pointerdown, and the source would stay "key".
+ */
+const lastInputSource = new Map<string, "key" | "pointer">();
+const lastDayOfMonth = new Map<string, string>();
+
+function trackDateField(id: string): void {
+  const inp = field<HTMLInputElement>(id);
+  const day = (): string => inp.value.split("-")[2] ?? "";
+  inp.addEventListener("keydown", () => lastInputSource.set(id, "key"));
+  inp.addEventListener("pointerdown", () => lastInputSource.set(id, "pointer"));
+  inp.addEventListener("focus", () => lastDayOfMonth.set(id, day()));
+  inp.addEventListener("click", (e) => {
+    // Phone: a tap anywhere on the field opens the system date picker; the year-typing rule is for a desktop keyboard (TD-130).
+    const cy = !isPhone() && clickedYear(inp, (e as MouseEvent).offsetX);
+    if (cy) e.preventDefault();
+    else lastInputSource.set(id, "pointer");
+  });
+}
+
+
+/**
+ * TD-130: is this click on the year digits? WebKitGTK opens its date popup on any click, and the open popup swallows the
+ * keys, so a year could not be typed. A click on the year leaves the popup closed; a wrong guess (an unusual date
+ * format) only means the popup opens as before.
+ */
+/** WebKitGTK returns "" for getComputedStyle().font, so the canvas font is built from the longhands. */
+export function canvasFont(s: Pick<CSSStyleDeclaration, "fontStyle" | "fontWeight" | "fontSize" | "fontFamily">): string {
+  return `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+}
+
+function clickedYear(inp: HTMLInputElement, x: number): boolean {
+  const day = new Date(`${inp.value}T12:00`);
+  const ctx = document.createElement("canvas").getContext("2d");
+  if (Number.isNaN(day.getTime()) || ctx === null) return false;
+  const style = getComputedStyle(inp);
+  ctx.font = canvasFont(style);
+  let left = parseFloat(style.paddingLeft);
+  const format = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "2-digit", day: "2-digit" });
+  const parts = format.formatToParts(day);
+  for (const [i, part] of parts.entries()) {
+    const width = ctx.measureText(part.value).width;
+    // The year is the last part in en-US and de-DE: reach the right edge (WebKit pads each segment, so the real year starts ~4.5 px right of its measured text and is wider than it).
+    if (part.type === "year") return x >= left + 4 && (i === parts.length - 1 || x <= left + width + 4);
+    left += width;
+  }
+  return false;
+}
+
+function maybeCloseDateField(id: string): void {
+  const inp = field<HTMLInputElement>(id);
+  const day = inp.value.split("-")[2] ?? "";
+  const prev = lastDayOfMonth.get(id) ?? "";
+  lastDayOfMonth.set(id, day);
+  if (lastInputSource.get(id) === "pointer" && day !== "" && day !== prev) {
+    inp.blur();
+  }
+}
+
 function commitDateField(): void {
-  field<HTMLInputElement>("ev-date").blur();
+  maybeCloseDateField("ev-date");
 }
 
 /**
@@ -385,7 +541,7 @@ function commitDateField(): void {
  * closes it; the Done button stays available while the picker is open.
  */
 function commitUntilField(): void {
-  field<HTMLInputElement>("ev-until").blur();
+  maybeCloseDateField("ev-until");
 }
 
 /**
@@ -462,10 +618,24 @@ function closeTimeMenus(): void {
 }
 
 function openFor(date: Date, existing?: CalendarEvent): void {
+  if (isEditingOff()) return; // A2: the calendar is read-only until Start fresh (restore_warning.ts shows why)
   const d = new Date(date);
+  // Owner bug report 2026-10-12: dblclick on an hour band pre-seeds the
+  // dialog with that band's start — but openFor unconditionally reset to
+  // 09:00, discarding the hour the calendar sent in `date`. Fix: keep the
+  // passed wall-clock time; the 09:00 default applies ONLY when no explicit
+  // time was signaled (btn-new passes a bare selected date at 00:00:00).
+  // Sentinel: hour-band dblclicks always carry a whole-hour time (minute,
+  // second, ms = 0) with hour != 0 marker? No — cleaner: an explicit flag
+  // would thread through two event hops, so instead: honor the passed time
+  // whenever it is NOT midnight (btn-new's selectedDate is midnight;
+  // hour-band times are h:00 with h >= 0). Midnight dblclicks on band 0 are
+  // pre-seeded to 00:00 naturally — indistinguishable and correct either way.
+  const explicitTime = d.getHours() !== 0 || d.getMinutes() !== 0;
   clearInlineError();
   dialogEvent = existing;
   currentSeries = null;
+  field<HTMLParagraphElement>("ev-series-note").hidden = true;
   // TD-015: capture the chip's ORIGINAL occurrence id (see variable doc).
   // The chip object is replaced on every re-render, so this must be captured
   // at open time — the Save handler can no longer reach the WeakMap.
@@ -489,11 +659,21 @@ function openFor(date: Date, existing?: CalendarEvent): void {
       ? toTimeInput(existing.endMs)
       : "23:59";
   } else {
-    d.setHours(9, 0, 0, 0);
-    field<HTMLInputElement>("ev-date").value = toDateInput(d.getTime());
-    field<HTMLInputElement>("ev-allday").checked = false;
-    field<HTMLInputElement>("ev-start-t").value = "09:00";
-    field<HTMLInputElement>("ev-end-t").value = "10:00";
+    if (explicitTime) {
+      // Hour-band dblclick (calendar.ts tide:neweventat): the band IS the
+      // start. End = start + 1h (the band's own convention).
+      field<HTMLInputElement>("ev-date").value = toDateInput(d.getTime());
+      field<HTMLInputElement>("ev-allday").checked = false;
+      field<HTMLInputElement>("ev-start-t").value = toTimeInput(d.getTime());
+      const end = new Date(d.getTime() + 60 * 60 * 1000);
+      field<HTMLInputElement>("ev-end-t").value = toTimeInput(end.getTime());
+    } else {
+      d.setHours(9, 0, 0, 0);
+      field<HTMLInputElement>("ev-date").value = toDateInput(d.getTime());
+      field<HTMLInputElement>("ev-allday").checked = false;
+      field<HTMLInputElement>("ev-start-t").value = "09:00";
+      field<HTMLInputElement>("ev-end-t").value = "10:00";
+    }
   }
 
   (dlg().querySelector("#dialog-title") as HTMLElement).textContent = existing
@@ -506,9 +686,11 @@ function openFor(date: Date, existing?: CalendarEvent): void {
   repeatSel.disabled = false;
   const noneOpt = repeatSel.querySelector<HTMLOptionElement>('option[value="NONE"]');
   if (noneOpt) noneOpt.disabled = false;
+  field<HTMLDivElement>("ev-repeat-row").hidden = false;
+  const fixedRule = document.getElementById("ev-rule-fixed");
+  if (fixedRule) fixedRule.hidden = true;
   clearRuleDraft();
   syncRepeatVisibility();
-  field<HTMLDivElement>("ev-scope-row").hidden = true;
   syncRecurrenceLine(existing);
   (dlg().querySelector("#ev-delete") as HTMLButtonElement).hidden =
     !existing;
@@ -517,18 +699,57 @@ function openFor(date: Date, existing?: CalendarEvent): void {
   // (async — the checkbox shows the no-reminder state until the lookup lands;
   // Save writes whatever the checkbox shows at click time).
   field<HTMLInputElement>("ev-remind-on").checked = false;
+  customMinutesOption?.remove(); // the entry added for an earlier appointment
+  customMinutesOption = null;
   field<HTMLSelectElement>("ev-remind-minutes").value = "15";
+  field<HTMLInputElement>("ev-remind-time").value = "";
+  reminderCount = 0;
+  reminderLookup = existing ? "loading" : "loaded";
+  const lookupToken = ++reminderLookupToken;
+  syncReminderNote();
   if (existing) {
     void getReminder(existing.id)
       .then((rem) => {
+        if (lookupToken !== reminderLookupToken) return; // another open superseded this one
+        reminderLookup = "loaded";
         if (rem && rem.enabled) {
           field<HTMLInputElement>("ev-remind-on").checked = true;
-          field<HTMLSelectElement>("ev-remind-minutes").value = String(rem.minutesBefore);
+          const minutesSel = field<HTMLSelectElement>("ev-remind-minutes");
+          minutesSel.value = String(rem.minutesBefore);
+          if (minutesSel.value !== String(rem.minutesBefore)) {
+            // A 0 left over from a whole-day reminder (a time of day next to it, or a whole-day dialog; DC-22 C.8) shows the default 15.
+            // Any other value (an imported 2 hours, or 0 = at the start) gets its own entry, so saving keeps it (DC-23 A.4.10).
+            if (wholeDay() || (rem.atTime != null && rem.minutesBefore === 0)) minutesSel.value = "15";
+            else {
+              const opt = document.createElement("option");
+              opt.value = String(rem.minutesBefore);
+              opt.textContent = reminderMinutesLabel(rem.minutesBefore);
+              customMinutesOption = opt;
+              const next = (Array.from(minutesSel.children) as HTMLOptionElement[]).find((o) => Number(o.value) > rem.minutesBefore);
+              if (next && typeof minutesSel.insertBefore === "function") minutesSel.insertBefore(opt, next); // keeps the list in order
+              else minutesSel.appendChild(opt);
+              minutesSel.value = opt.value;
+            }
+          }
+          // A reminder without a time counts as the default (DC-22 C.2); the dialog shows it.
+          field<HTMLInputElement>("ev-remind-time").value = rem.atTime ?? DEFAULT_ALL_DAY_REMINDER_TIME;
+          syncAmPmToggles();
         }
+        // Several reminders (added on different devices): the dialog shows the
+        // first by a fixed rule (same on every device) and says so before saving.
+        reminderCount = rem?.count ?? (rem ? 1 : 0);
+        syncReminderNote();
       })
-      .catch((e) => console.warn("[tide] reminder lookup unavailable:", e));
+      .catch((e) => {
+        console.warn("[tide] reminder lookup unavailable:", e);
+        if (lookupToken !== reminderLookupToken) return;
+        reminderLookup = "failed";
+        syncReminderNote();
+      });
   }
+  const opener = document.activeElement as HTMLElement | null;
   dlg().showModal();
+  document.dispatchEvent?.(new CustomEvent("tide:editor-opened", { detail: { isNew: !existing, opener } }));
 }
 
 /**
@@ -541,10 +762,12 @@ function readInput(): EventInput | null {
   const day = field<HTMLInputElement>("ev-date").value;
   if (!title) {
     field<HTMLInputElement>("ev-title").focus();
+    if (isPhone()) showInlineError("Enter a title.");
     return null;
   }
   if (!day) {
     field<HTMLInputElement>("ev-date").focus();
+    if (isPhone()) showInlineError("Choose a day.");
     return null;
   }
 
@@ -564,14 +787,14 @@ function readInput(): EventInput | null {
     const s = normalizeTime(sRaw);
     if (s === null) {
       field<HTMLInputElement>("ev-start-t").focus();
-      showInlineError("Start time must be a valid 24h time (HH:MM, e.g. 09:15).");
+      showInlineError("Enter a valid start time, for example 09:15.");
       return null;
     }
     field<HTMLInputElement>("ev-start-t").value = s;
     let e = eRaw.trim() ? normalizeTime(eRaw) : null;
     if (eRaw.trim() && e === null) {
       field<HTMLInputElement>("ev-end-t").focus();
-      showInlineError("End time must be a valid 24h time (HH:MM, e.g. 10:00).");
+      showInlineError("Enter a valid end time, for example 10:00.");
       return null;
     }
     startMs = localMs(day, s);
@@ -589,7 +812,71 @@ function readInput(): EventInput | null {
   };
 }
 
+/**
+ * The delete itself, shared by the editor and the phone's details sheet.
+ * DC-12 §4.1: cancelling ONE occurrence writes the override (series_id,
+ * "overrides.<rid>.cancelled"); the series and its other occurrences are
+ * untouched. Whole-series delete (or a single event): EventCore applies D7,
+ * the series tombstone structurally removes all overrides. TD-015: rid from the
+ * ORIGINAL occurrence (chip meta), not the moved start.
+ */
+async function runDelete(
+  id: string,
+  event: CalendarEvent | undefined,
+  series: SeriesRow | null,
+  occurrenceId: string | null,
+  scope: ScopeChoice | "single",
+): Promise<void> {
+  if (event && scope === "occurrence") {
+    const rid = occurrenceId ?? deriveRecurrenceId(event.startMs, event.allDay);
+    await updateOccurrence(series!.seriesId, rid, { cancelled: true });
+  } else {
+    await deleteEvent(id);
+  }
+}
+
+/**
+ * Phone details sheet (DC-29 4.9): the same delete as the editor's Delete button. A repeating appointment asks the
+ * scope question; a single one needs the two-step confirm on `btn`. `finish` gets an error text, or nothing on success.
+ */
+export async function requestDelete(ev: CalendarEvent, btn: HTMLButtonElement, finish: (error?: string) => void): Promise<void> {
+  if (isEditingOff()) return;
+  const occ = occurrenceOf(ev);
+  let series: SeriesRow | null;
+  try {
+    series = seriesRowFor(ev.id) ?? (await listSeries()).find((r) => r.baseEventId === ev.id) ?? null;
+  } catch {
+    finish("Could not read this appointment's repeat details. Try again in a moment.");
+    return;
+  }
+  if (occ && !series) {
+    // A rendered occurrence whose series cannot be read: a delete now could remove the whole series. Refuse.
+    finish("Could not read this appointment's repeat details. Try again in a moment.");
+    return;
+  }
+  const go = async (scope: ScopeChoice | "single"): Promise<void> => {
+    try {
+      await runDelete(ev.id, ev, series, occ?.recurrenceId ?? null, scope);
+      finish();
+      document.dispatchEvent(new CustomEvent("tide:refresh"));
+    } catch (err) {
+      finish(`Failed to delete event: ${String(err)}`);
+    }
+  };
+  if (series) {
+    void askScope("delete").then((choice) => {
+      if (choice !== null) void go(choice);
+    });
+    return;
+  }
+  armDeleteConfirm(btn, () => void go("single"));
+}
+
 export function initDialog(): void {
+  initScopeQuestion();
+  // Review r1 M4: after Save/Cancel/Delete the grid keeps keyboard focus.
+  dlg()?.addEventListener?.("close", () => setTimeout(returnFocusToGridIfLost, 0));
+
   // New-event button: uses the currently selected day.
   document.getElementById("btn-new")?.addEventListener("click", () => {
     openFor(getSelectedDate());
@@ -611,6 +898,14 @@ export function initDialog(): void {
   });
 
   field("ev-allday").addEventListener("change", syncTimeVisibility);
+  field("ev-remind-on").addEventListener("change", () => {
+    syncReminderTimeDefault();
+    syncReminderNote();
+  });
+  // Back from the system settings: the line about notifications may no longer be true.
+  document.addEventListener("visibilitychange", () => {
+    if (dlg().open && document.visibilityState === "visible") syncReminderNote();
+  });
 
   // DC-12 rule builder: freq select, interval, weekday toggles.
   field("ev-repeat").addEventListener("change", syncRepeatVisibility);
@@ -626,8 +921,10 @@ export function initDialog(): void {
       // next to a dropdown reading "Does not repeat" — that combination is
       // contradictory. The cleared draft starts at DAILY; the user picks a
       // different FREQ from there if they want one.
-      if (field<HTMLSelectElement>("ev-repeat").value === "NONE") {
-        field<HTMLSelectElement>("ev-repeat").value = "DAILY";
+      // A disabled dropdown means a pattern the builder can't show: it stays as stored.
+      const sel = field<HTMLSelectElement>("ev-repeat");
+      if (sel.value === "NONE" && !sel.disabled) {
+        sel.value = "DAILY";
       }
     } else {
       clearRuleDraft();
@@ -641,7 +938,8 @@ export function initDialog(): void {
     dlg().querySelectorAll<HTMLButtonElement>(".byday-toggle"),
   )) {
     btn.addEventListener("click", () => {
-      btn.classList.toggle("picked");
+      const on = btn.classList.toggle("picked");
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
       syncRepeatVisibility();
     });
   }
@@ -652,9 +950,9 @@ export function initDialog(): void {
   // escape hatch — it appeared uselessly whenever the picker was open).
   field("ev-date").addEventListener("focus", () => dlg().classList.add("date-picking"));
   field("ev-date").addEventListener("blur", () => dlg().classList.remove("date-picking"));
+  trackDateField("ev-date");
   field("ev-date").addEventListener("change", () => {
     commitDateField();
-    dlg().classList.remove("date-picking");
   });
 
   // Until picker: same WebKitGTK treatment as the Day picker (owner bug —
@@ -662,10 +960,10 @@ export function initDialog(): void {
   // closes it.
   field("ev-until").addEventListener("focus", () => dlg().classList.add("until-picking"));
   field("ev-until").addEventListener("blur", () => dlg().classList.remove("until-picking"));
+  trackDateField("ev-until");
   field("ev-until").addEventListener("change", () => {
     syncRepeatVisibility();
     commitUntilField();
-    dlg().classList.remove("until-picking");
   });
 
   // Time fields: free typing in the native input OR the ▾ 15-min dropdown.
@@ -703,6 +1001,30 @@ export function initDialog(): void {
       if (!input) return;
       const id = field<HTMLInputElement>("ev-id").value;
       const existing = dialogEvent;
+      // TD-087: decide the reminder write NOW, before any await. Only this
+      // snapshot (lookup state of THIS open plus the checkbox values at click
+      // time) is used after the awaits, so a lookup answer that arrives while
+      // the save is running cannot cause a reminder write.
+      // Whole-day: minutes 0 and the time shown in the box (24-hour "HH:MM", checked BEFORE anything is written).
+      let reminderTime: string | undefined;
+      if (wholeDay() && reminderLookup === "loaded" && field<HTMLInputElement>("ev-remind-on").checked) {
+        // Same acceptance and normalisation as Start (normalizeTime); the saved value is 24-hour "HH:MM".
+        const t = normalizeTime(field<HTMLInputElement>("ev-remind-time").value);
+        if (t === null || !REMINDER_TIME_RE.test(t)) {
+          field<HTMLInputElement>("ev-remind-time").focus();
+          showInlineError("Enter a time like 20:00.");
+          return;
+        }
+        reminderTime = t;
+      }
+      const reminderWrite: { on: true; minutes: number; atTime?: string } | { on: false } | null =
+        reminderLookup === "loaded"
+          ? field<HTMLInputElement>("ev-remind-on").checked
+            ? wholeDay()
+              ? { on: true, minutes: 0, atTime: reminderTime }
+              : { on: true, minutes: Number(field<HTMLSelectElement>("ev-remind-minutes").value) }
+            : { on: false }
+          : null;
       // Mandatory end date (owner decision, 2026-08-31): every built rule
       // carries UNTIL. Friendly inline validation before any write; the
       // picked date is INCLUSIVE (last occurrence) and must be on or after
@@ -711,19 +1033,47 @@ export function initDialog(): void {
         const until = field<HTMLInputElement>("ev-until").value;
         const day = field<HTMLInputElement>("ev-date").value;
         if (!until) {
-          showInlineError("Choose an end date (Until) for the repeating event.");
           field<HTMLInputElement>("ev-until").focus();
+          showInlineError("Choose an end date (Until) for the repeating event.");
           return;
         }
         if (day && until < day) {
-          showInlineError("The end date must be on or after the event's own day.");
           field<HTMLInputElement>("ev-until").focus();
+          showInlineError("The end date must be on or after the event's own day.");
           return;
         }
       }
+      // Repeating appointment, one date edited: ask whether the change is for
+      // this date only or the whole series. Changing the repeat rule itself is
+      // series-wide by nature (no question); so is ending the repetition.
+      let scope: ScopeChoice = "series";
+      if (id && existing && currentSeries && !repeatOn()) {
+        // Unticking Repeat ends the series at this date and removes later dates: ask first.
+        if ((await askScope("end")) === null) return; // Cancel: back to the edit dialog, nothing saved
+      } else if (id && existing && currentSeries) {
+        const rule = builderRule();
+        const ruleChanged =
+          !repeatOn() || (rule !== null && rule !== storedRuleAsBuilt(currentSeries.recurrenceRule));
+        if (!ruleChanged) {
+          const choice = await askScope("save");
+          if (choice === null) return; // Cancel: back to the edit dialog, nothing saved
+          scope = choice;
+        }
+      }
+      // DC-22: reminder member follows the checkbox (update path), for timed and
+      // whole-day events alike (C.10). TD-087: only once the lookup has returned;
+      // otherwise the checkbox is an unloaded default and the reminders are left alone.
+      // Every save path that saves anything writes it (the untick-Repeat path too).
+      const saveReminder = async (): Promise<void> => {
+        if (!reminderWrite) return;
+        if (reminderWrite.on) {
+          await setReminder(id, reminderWrite.minutes, reminderWrite.atTime);
+          void afterReminderSaved();
+        } else await clearReminder(id);
+      };
       try {
         if (id) {
-          if (existing && currentSeries && !repeatOn() && !occurrenceScope()) {
+          if (existing && currentSeries && !repeatOn()) {
             // TD-016 (owner decision, 2026-09-02, binding): unchecking
             // "Repeat" is NOT a delete. It means "END RECURRENCE AT THIS
             // POINT": the series rule is terminated (UNTIL = the edited
@@ -783,11 +1133,12 @@ export function initDialog(): void {
             if (terminated !== currentSeries.recurrenceRule) {
               await updateSeriesRule(currentSeries.seriesId, terminated);
             }
+            await saveReminder();
             dlg().close();
             document.dispatchEvent(new CustomEvent("tide:refresh"));
             return;
           }
-          if (existing && occurrenceScope()) {
+          if (existing && scope === "occurrence") {
             // DC-12 §2.2/§4.1: THIS-occurrence-only edit -> occurrence
             // override keyed (series_id, recurrence_id). TD-015: the id comes
             // from the chip's ORIGINAL occurrence (captured at open via
@@ -843,19 +1194,14 @@ export function initDialog(): void {
             // a different rule. Unparsable rules (builder disabled) are kept
             // verbatim — never rewritten.
             const rule = builderRule();
-            if (currentSeries && rule && rule !== currentSeries.recurrenceRule) {
+            if (currentSeries && rule && rule !== storedRuleAsBuilt(currentSeries.recurrenceRule)) {
               await updateSeriesRule(currentSeries.seriesId, rule);
+            } else if (!currentSeries && rule) {
+              // Repeat ticked on an existing single appointment: it becomes a series with the chosen rule.
+              await makeSeries(id, rule);
             }
           }
-          // DC-22: reminder member follows the checkbox (update path).
-          if (field<HTMLInputElement>("ev-remind-on").checked) {
-            await setReminder(
-              id,
-              Number(field<HTMLSelectElement>("ev-remind-minutes").value),
-            );
-          } else {
-            await clearReminder(id);
-          }
+          await saveReminder();
         } else {
           // New event: optional create-time RRULE makes it a series (DC-12 §2.1).
           const rule = builderRule();
@@ -863,11 +1209,9 @@ export function initDialog(): void {
             rule ? { ...input, recurrenceRule: rule } : input,
           );
           // DC-22: reminder member follows the checkbox (create path).
-          if (field<HTMLInputElement>("ev-remind-on").checked) {
-            await setReminder(
-              saved.id,
-              Number(field<HTMLSelectElement>("ev-remind-minutes").value),
-            );
+          if (reminderWrite?.on) {
+            await setReminder(saved.id, reminderWrite.minutes, reminderWrite.atTime);
+            void afterReminderSaved();
           }
         }
         dlg().close();
@@ -883,35 +1227,25 @@ export function initDialog(): void {
       const btn = document.getElementById("ev-delete") as HTMLButtonElement;
       const id = field<HTMLInputElement>("ev-id").value;
       if (!id) return;
+      const run = async (scope: ScopeChoice | "single"): Promise<void> => {
+        try {
+          await runDelete(id, dialogEvent, currentSeries, dialogOccurrenceId, scope);
+          dlg().close();
+          document.dispatchEvent(new CustomEvent("tide:refresh"));
+        } catch (err) {
+          showInlineError(`Failed to delete event: ${String(err)}`);
+        }
+      };
+      if (dialogEvent && currentSeries) {
+        // Repeating appointment: the question itself is the confirmation.
+        void askScope("delete").then((choice) => {
+          if (choice !== null) void run(choice);
+        });
+        return;
+      }
       // Two-step in-app confirmation (no native confirm() — owner flagged
       // the WebKit popup chrome). Second click executes the delete.
-      armDeleteConfirm(btn, () => {
-        void (async () => {
-          try {
-            if (dialogEvent && occurrenceScope()) {
-              // DC-12 §4.1: cancelling ONE occurrence writes the override
-              // (series_id, "overrides.<rid>.cancelled") — the series and its
-              // other occurrences are untouched. Whole-series delete (below)
-              // is D7. TD-015: rid from the ORIGINAL occurrence (chip meta),
-              // not the moved start — same identity rule as the Save path.
-              const rid =
-                dialogOccurrenceId ??
-                deriveRecurrenceId(dialogEvent.startMs, dialogEvent.allDay);
-              await updateOccurrence(currentSeries!.seriesId, rid, {
-                cancelled: true,
-              });
-            } else {
-              // Whole-series delete (or single event): EventCore applies D7 —
-              // the series tombstone structurally removes all overrides.
-              await deleteEvent(id);
-            }
-            dlg().close();
-            document.dispatchEvent(new CustomEvent("tide:refresh"));
-          } catch (err) {
-            showInlineError(`Failed to delete event: ${String(err)}`);
-          }
-        })();
-      });
+      armDeleteConfirm(btn, () => void run("single"));
     });
 
   document

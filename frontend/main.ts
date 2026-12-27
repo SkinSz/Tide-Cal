@@ -1,11 +1,23 @@
 // Tide app-shell entry: toolbar wiring + calendar render loop.
-import { getViewMode, navigate, render, setViewMode } from "./calendar.ts";
+import { getViewMode, goToMonth, isDragging, navigate, render, setPhoneHooks, setViewMode, shownMonth } from "./calendar.ts";
+import { initMonthMenu } from "./month_menu.ts";
 import { initDialog } from "./dialog.ts";
 import { initConflicts } from "./conflicts.ts";
-import { initDevices } from "./devices.ts";
+import { initDataRefresh } from "./data_refresh.ts";
+import { initDevices, openDevicesDialog, syncOp } from "./devices.ts";
+import { initRestoreWarning, type RestoreView } from "./restore_warning.ts";
+import { initSameDeviceQuestions } from "./same_device_question.ts";
 import { initSyncErrors } from "./sync_errors.ts";
-import { initMenu } from "./menu.ts";
-import { initPairedDevices } from "./paired_devices.ts";
+import { closeDrawer, initMenu } from "./menu.ts";
+import { initBack } from "./back.ts";
+import { initSheets } from "./phone_sheets.ts";
+import { initScreens } from "./phone_screens.ts";
+import { initPhoneIo, serviceExhaustedText, showSnackbar } from "./phone_io.ts";
+import { importFromUri } from "./import_dialog.ts";
+import { initSyncNow, syncNow } from "./sync_now.ts";
+import { initInsets, initPhone, isPhone, syncViewRadios } from "./phone.ts";
+import { fetchPairedDevices, initPairedDevices } from "./paired_devices.ts";
+import { initSyncStatus } from "./sync_status.ts";
 import { applyTheme, getTheme, setTheme, setTimeFormat, type Theme, type TimeFormat } from "./theme.ts";
 
 applyTheme(getTheme()); // theme layer; the General options own the choice
@@ -19,14 +31,15 @@ if ("__TAURI_INTERNALS__" in globalThis) {
   void (async () => {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const shell = await invoke<{ general_theme?: string; general_time_format?: string }>(
-        "get_settings",
-      );
-      if (shell.general_theme === "light" || shell.general_theme === "dark") {
-        setTheme(shell.general_theme);
+      // The shell answers with dotted keys (`general.theme`), see settingsFromShell.
+      const shell = await invoke<Record<string, unknown>>("get_settings");
+      const theme = shell["general.theme"];
+      const timeFormat = shell["general.time_format"];
+      if (theme === "light" || theme === "dark") {
+        setTheme(theme);
       }
-      if (shell.general_time_format === "12h" || shell.general_time_format === "24h") {
-        setTimeFormat(shell.general_time_format);
+      if (timeFormat === "12h" || timeFormat === "24h") {
+        setTimeFormat(timeFormat);
         void render();
       }
     } catch (err) {
@@ -65,6 +78,39 @@ if ("__TAURI_INTERNALS__" in globalThis) {
     .catch((err) => console.warn("[tide] event listen unavailable:", err));
 }
 
+// DC-13 A.5: what the window says when the background service was restarted, or keeps stopping.
+{
+  const box = document.getElementById("service-notice");
+  const text = document.getElementById("service-notice-text");
+  const dismiss = document.getElementById("service-notice-dismiss");
+  const show = (msg: string, dismissible: boolean): void => {
+    if (!box || !text) return;
+    text.textContent = msg;
+    if (dismiss) dismiss.hidden = !dismissible;
+    box.hidden = false;
+  };
+  dismiss?.addEventListener("click", () => {
+    if (box) box.hidden = true;
+  });
+  if ("__TAURI_INTERNALS__" in globalThis) {
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => {
+        void listen<{ by_owner?: boolean }>("tide://service-restarted", (ev) => {
+          // Not after the owner's own "Use a new identity": nothing crashed then.
+          if (!ev.payload?.by_owner) show("Tide's background service stopped and was restarted.", true);
+          // A render during the restart showed an empty calendar (a failed list); reload it from the new service.
+          document.dispatchEvent(new Event("tide:data-changed"));
+        });
+        void listen("tide://service-exhausted", () => show(serviceExhaustedText(isPhone()), false));
+      })
+      .catch((err) => console.warn("[tide] service notice listen unavailable:", err));
+  }
+}
+
+// DC-26: redraw the current view after a sync changed local data. The
+// conflicts badge re-reads itself after every render (tide:rendered).
+initDataRefresh(() => render(), isDragging);
+
 function wire(id: string, fn: () => void): void {
   document.getElementById(id)?.addEventListener("click", fn);
 }
@@ -76,19 +122,53 @@ function wire(id: string, fn: () => void): void {
 // removed. The fallback surface only matters on tray-less desktops; if we
 // ever detect that case (tray build failure logged by the shell), re-add
 // these two buttons behind that runtime condition.
+// Single-key shortcuts for the calendar. Ignored while typing in a field,
+// with a modifier held, or while a dialog, the menu drawer or the month list is open, so they
+// never steal a keystroke meant for something else.
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+  const t = e.target as HTMLElement | null;
+  if (t && (t.closest?.("input, textarea, select, [contenteditable]"))) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (document.getElementById("menu-drawer")?.hidden === false) return;
+  if (document.getElementById("month-menu")) return;
+  const click = (id: string) => document.getElementById(id)?.click();
+  switch (e.key) {
+    case "t": case "T": click("btn-today"); break;
+    case "n": case "N": click("btn-new"); break;
+    case "m": case "M": click("btn-month"); break;
+    case "w": case "W": click("btn-week"); break;
+    case "PageUp": click("btn-prev"); break;
+    case "PageDown": click("btn-next"); break;
+    default: return;
+  }
+  e.preventDefault();
+});
+
 wire("btn-prev", () => navigate(-1));
 wire("btn-next", () => navigate(1));
 wire("btn-today", () => navigate(0));
 wire("btn-month", () => setMode("month"));
 wire("btn-week", () => setMode("week"));
 
+initMonthMenu({
+  shown: shownMonth,
+  go: (year, month) => {
+    if (getViewMode() !== "month") setMode("month");
+    goToMonth(year, month);
+  },
+});
+
 function setMode(m: "month" | "week"): void {
   setViewMode(m);
   document
     .getElementById(`btn-${m}`)
     ?.classList.add("active");
+  document.getElementById(`btn-${m}`)?.setAttribute("aria-pressed", "true");
   const other = m === "month" ? "week" : "month";
   document.getElementById(`btn-${other}`)?.classList.remove("active");
+  document.getElementById(`btn-${other}`)?.setAttribute("aria-pressed", "false");
+  syncViewRadios(m);
 }
 
 document.addEventListener("tide:refresh", () => void render());
@@ -102,5 +182,40 @@ initDevices();
 initMenu();
 initSyncErrors();
 initPairedDevices();
+initSyncStatus();
+// A2: restore warning banner + editing off (read at start, re-read on the shell's notice).
+initRestoreWarning({
+  fetchInfo: () => syncOp<RestoreView>("device_info"),
+  openStartFresh: openDevicesDialog,
+});
+initSameDeviceQuestions((op, args) => syncOp(op, args));
+// DC-29: the phone form. Nothing below does anything on a window wider than the phone breakpoint.
+setPhoneHooks({ pairedCount: async () => (await fetchPairedDevices()).length });
+initBack();
+initSheets();
+initScreens();
+initSyncNow();
+initPhoneIo({ importUri: importFromUri });
+initInsets();
+initPhone({
+  syncNow,
+  notify: showSnackbar,
+  getMode: getViewMode,
+  setMode,
+  navigate,
+  closeDrawer,
+  newEvent: () => document.getElementById("btn-new")?.click(),
+  render: () => void render(),
+});
+// Words such as "Today" and "Tomorrow" follow the device date: redraw after midnight.
+function redrawAtMidnight(): void {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1);
+  setTimeout(() => {
+    if (isPhone()) void render();
+    redrawAtMidnight();
+  }, next.getTime() - now.getTime());
+}
+redrawAtMidnight();
 if (getViewMode() === "week") setMode("week");
 else setMode("month");

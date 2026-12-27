@@ -8,6 +8,8 @@ Status: APPROVED by project owner (2026-08-27, v2 as committed).
         DC-08 signaling); O4 = minimal read-only Paired Devices list
         in this package, extended later. Thresholds (D6) ship as
         config with the §2.4 values as initial defaults.
+AMENDED 2026-11-29 (owner-approved design B): 2.1 (what counts as an invalid
+        record), new 2.6 (runaway origin), 5.2.
 Depends on: DC-05 (device identity, pairing); DC-08 (sync message
             protocol); DC-10 (revocation propagation); DC-13 (background
             sync scheduling: debounce_seconds 10, sweep_minutes 10);
@@ -72,6 +74,12 @@ sends invalid records.
     a small number of consecutive windows used to smooth spikes.
     Detection code must NOT assume a fixed sync frequency; it counts
     what actually arrives per window.
+  - AMENDED 2026-11-29 (batch B): a record over a DC-01 limit (DC-01
+    3.5: too large and replaced by a stub, a field over its limit) or
+    with a malformed device_id or clock key counts as an invalid record.
+    A record refused by a storage bound, by a refusal mark or by the
+    runaway rule (2.6, DC-08 Appendix F) does NOT count: it is dropped
+    before validation and never feeds this ladder.
 
 2.2 What counts as "invalid"
   - COUNTED: validation-rejections that reach applyBatch's quarantine
@@ -148,7 +156,11 @@ sends invalid records.
         database (hardened_blocks table: producer id, first/last
         trigger timestamps, triggering counts), alongside the
         existing quarantine/skip machinery. It is removed ONLY by
-        explicit user action (§4.2) or by unpair/revocation.
+        explicit user action (§4.2). An unpair does not clear it: the
+        blocked device's changes may still arrive through other devices
+        (amended, DC-27 v4). A block on a removed device cannot be undone
+        from the interface (Unblock exists only on a paired row); the
+        device gets a new identity through Start fresh.
       - Intake drops everything from that producer while blocked
         (same receive-side silence as Tier 1 Level 2+, but permanent
         until cleared). Requests FROM the blocked peer are still
@@ -171,6 +183,26 @@ sends invalid records.
       punishable. Snapshot-derived floods are instead bounded by the
       snapshot's own dominance rules — an attacker cannot inject
       snapshots for a producer they do not control.
+
+  2.6 Runaway origin (AMENDMENT 2026-11-29, batch B, owner approved;
+      designed as "2.5" in design B, numbered 2.6 here because 2.5 is the
+      exemption above): An origin whose own records show more than
+      100,000 changes within 24 hours of its own clock is quarantined:
+      nothing more is accepted from it, durably. The span is taken
+      between the origin's number s and number s - 100,000 and counts
+      only when it is non-negative (a backward clock jump is never a
+      runaway). The number at which the rule first holds is stored;
+      every higher number is refused. It is not a ladder rung and is not
+      cleared by an unblock; a device recovers by Start fresh (new
+      identity). Exact rule, lookup, determinism and numbers: DC-08
+      Appendix F.6/F.7 (the 100,000 / 24 hours threshold is provisional,
+      confirmed after measurement, design B tests 55-56). The rule is
+      keyed to the ORIGIN of a record, never to the delivering peer, so
+      a relay that forwards an origin's burst is never penalised; the
+      own origin is never marked. It does not use the ladder's windows
+      or counters (2.1-2.4) and the ladder's in-memory, fail-open
+      principle (2.3) does not apply to it: the mark is a durable row
+      (DC-07 amendment G) that survives restart, compaction and unpair.
 
 ==================================================
 3. ACTION LADDER (graduated, REVERSIBLE)
@@ -205,7 +237,9 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
   sustained Level 3, the UI recommends unpairing and links into the
   EXISTING DC-10 revocation flow. Only the user, with explicit
   confirmation, performs revocation. NO new unpair mechanism is
-  created.
+  created. An unpair stops syncing with that device from the unpairing
+  device only (DC-27 v4); to stop its changes completely the user unpairs
+  it on every one of their devices.
 
 3.1 Binding properties of the ladder
   - Every level below 4 is LOCAL and REVERSIBLE: clearing is
@@ -235,7 +269,8 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
       name, paired-since, last-seen, last-sync summary.
     - Per-device: current Tier-1 ladder level (if any) and Tier-2
       hard-block state (if any), with reason and timestamp.
-    - Per-device actions: "Reset peer state" (Tier 1, one click),
+    - Per-device actions: "Accept its changes again" (Tier 1 reset,
+      one click; label amended 2026-11-23, was "Reset peer state"),
       "Unblock" (Tier 2 hard block — see 4.2), "Unpair" (routes into
       the existing DC-10 revocation flow, with its own confirmation).
   Implementation note for scoping: this menu is a DC-05/pairing
@@ -258,9 +293,13 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     line — never one entry per rejected record.
 
 4.2 Recovery (binding)
-  - Tier 1: manual override ALWAYS available at every level —
-    "Reset peer state" clears all bookkeeping for that producer and
-    returns it to Level 0 immediately. One click, no confirmation
+  - Tier 1: manual override available at every level 1-3 —
+    "Accept its changes again" clears all bookkeeping for that
+    producer and returns it to Level 0 immediately. At Level 0 there
+    is nothing to override: the button is shown disabled, with the
+    tooltip "This device is syncing normally" (amended 2026-11-23).
+    While a device is at Level 1+, its row explains in plain words
+    why its changes are held back. One click, no confirmation
     gauntlet, no restart needed. Automatic recovery on normal input
     or restart also applies (self-clearing by design).
   - Tier 2 (HARD BLOCK): deliberately NOT self-clearing (owner
@@ -270,7 +309,8 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     when, and warning that unblocking re-exposes the receiver to
     the flood that triggered it. Unblocking clears the hardened_
     blocks row and returns the peer to Tier-1 Level 0 observation.
-    Alternative permanent resolution: Unpair via DC-10.
+    Alternative resolution: Unpair (DC-27 v4: this device only; to stop the
+    device's changes completely, unpair it on every device).
     Rationale: a self-clearing DDoS block lets an attacker simply
     wait out a restart; a user-cleared block cannot be outwaited.
   - NO autonomous permanent action beyond the hard block itself:
@@ -291,7 +331,8 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     before validation).
 
 5.2 TD-005 (quarantine retention): a flood can fill quarantine up to
-    the retention cap; TD-005 pruning proceeds normally. Throttling
+    the retention cap (and, since batch B, never beyond the origin's
+    storage allowance, DC-08 Appendix F); TD-005 pruning proceeds normally. Throttling
     exists precisely to stop the flood from outpacing retention. The
     durable per-producer tally (2.3) is NOT part of quarantine
     storage and is not pruned with it (tiny, bounded: one row per
@@ -313,9 +354,11 @@ Level 4 — RECOMMEND UNPAIR: the ladder NEVER executes an unpair. At
     decision can take effect after a batch lands. Detection runs
     inside the existing background cycle — no new timers or wakeups.
 
-5.6 DC-08 (protocol): untouched. This contract is entirely
-    receive-side behavior over existing messages. Any signaling
-    extension is out of scope (O3).
+5.6 DC-08 (protocol): the misbehaviour ladder is receive-side
+    behavior over existing messages; any ladder signaling extension
+    is out of scope (O3). Batch B adds DC-08 changes (C.11 record
+    limits, Appendix F numbers, O3b "storage_limit" and O3c
+    "runaway"); the runaway rule (2.6) is not a ladder rung.
 
 ==================================================
 6. EXPLICITLY DEFERRED (with trigger conditions)

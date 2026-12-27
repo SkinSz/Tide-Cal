@@ -6,6 +6,7 @@
 // checkpoint, which WAL semantics make equivalent to crash-recovery — the
 // QA-2 campaign established this equivalence on the real sidecar).
 // Ports: none (in-process carriers). No production edits.
+import { runScripted } from "./session_helpers.ts";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,7 +21,10 @@ import {
   makeEntityMutator,
   createSyncEngine,
   type Device,
+  useSnapshots,
 } from "./pkg1_helpers.ts";
+
+useSnapshots(); // subject: snapshot exchange under crashes
 import type { SyncTransport, SyncMessage } from "../src/sync/sync_engine.ts";
 import { EventCore } from "../src/persistence/bridges/event_core.ts";
 import type Database from "better-sqlite3";
@@ -43,6 +47,7 @@ function makePeer(name: string): Device & { engine: ReturnType<typeof createSync
     selfDeviceId: d.identity.deviceId,
     mutateEntity: makeEntityMutator(),
     idleTimeoutMs: 300,
+    snapshots: true,
   });
   return { ...d, engine };
 }
@@ -296,10 +301,11 @@ describe("S2: DC-16 flood/throttle (injected short windows)", () => {
     const floodBatch: SyncMessage = {
       v: 1,
       type: "CHANGES_BATCH",
+      request_id: 1,
       changes: invalidPayloads as never,
     };
     const t = fakeTransport([helloFrom(a.identity.deviceId), floodBatch, "EOF"]);
-    const stats = await b.engine.runSession(t);
+    const stats = await runScripted(b.engine, t);
     record("S2a-flood", {
       total,
       receivedQuarantined: stats.receivedQuarantined,
@@ -320,7 +326,7 @@ describe("S2: DC-16 flood/throttle (injected short windows)", () => {
     // clock reset means the idle timer only starts after the batch arrives.
     const batch = batchOf(a);
     const t = fakeTransport([helloFrom(a.identity.deviceId), batch, "EOF"]);
-    const stats = await b.engine.runSession(t);
+    const stats = await runScripted(b.engine, t);
     expect(stats.receivedApplied).toBeGreaterThanOrEqual(1);
   }, 15000);
 });
@@ -340,6 +346,7 @@ describe("S3: combined-fault compositions", () => {
     const hostile: SyncMessage = {
       v: 1,
       type: "CHANGES_BATCH",
+      request_id: 1,
       changes: [
         {
           change_id: "hostile-1",
@@ -357,7 +364,7 @@ describe("S3: combined-fault compositions", () => {
       ],
     };
     const t1 = fakeTransport([helloFrom(a.identity.deviceId), hostile, "EOF"]);
-    await b.engine.runSession(t1);
+    await runScripted(b.engine, t1);
     expect(quarantineCount(b.db)).toBeGreaterThanOrEqual(1);
 
     // Concurrent conflicting edit on A while B holds the quarantine row.
@@ -386,6 +393,7 @@ describe("S3: combined-fault compositions", () => {
     const hostile: SyncMessage = {
       v: 1,
       type: "CHANGES_BATCH",
+      request_id: 1,
       changes: [
         {
           change_id: "malformed-1",
@@ -476,6 +484,7 @@ function batchOf(peer: Device & { engine?: unknown }): SyncMessage {
   return {
     v: 1,
     type: "CHANGES_BATCH",
+      request_id: 1,
     changes: rows.map((r) => ({
       change_id: String(r.change_id),
       device_id: String(r.device_id),
@@ -493,7 +502,7 @@ function batchOf(peer: Device & { engine?: unknown }): SyncMessage {
 }
 
 function helloFrom(deviceId: string): SyncMessage {
-  return { v: 1, type: "HELLO", device_clock: { [deviceId]: 5 } };
+  return { v: 1, type: "HELLO", device_clock: { [deviceId]: 5 }, servable_upto: { [deviceId]: 5 } };
 }
 
 function fingerprintMatch(

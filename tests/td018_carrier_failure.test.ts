@@ -140,8 +140,8 @@ describe("TD-018: dead carrier ends the session LOUD, FIN stays clean", () => {
     const { tA, tB, ca, cb } = await handshakenPair();
 
     // Sanity: session works before the failure.
-    await tA.send({ v: 1, type: "HELLO", device_clock: { "d-a": 1 } });
-    expect(await tB.receive()).toEqual({ v: 1, type: "HELLO", device_clock: { "d-a": 1 } });
+    await tA.send({ v: 1, type: "HELLO", device_clock: { "d-a": 1 }, servable_upto: { "d-a": 1 } });
+    expect(await tB.receive()).toEqual({ v: 1, type: "HELLO", device_clock: { "d-a": 1 }, servable_upto: { "d-a": 1 } });
 
     // B parks on receive(); then A's carrier FAILS (RST shape). The feed
     // loop on A's side observes the failure and pushes the sentinel —

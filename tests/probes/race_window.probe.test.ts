@@ -28,14 +28,13 @@ test("race window measurement", async () => {
   b.id = bb.identity.deviceId;
   pairDevices(a, bb);
   for (let i = 0; i < 5; i++) mkEvent(a, `srv-${i}`);
-  const port = 41210;
-  const srv = await serveSync(a.identity.privateKey, port, (s) => {
+  const srv = await serveSync(a.identity.privateKey, 0, (s) => {
     const eng = createSyncEngine({ db: a.db, selfDeviceId: a.identity.deviceId, mutateEntity: makeEntityMutator() });
     eng.runSession(s.json as never).catch((e) => console.log("[A] session err:", String(e).slice(0, 120)));
   });
   // phase 1
   {
-    const s1 = await connectSync(bb.identity.privateKey, "127.0.0.1", port);
+    const s1 = await connectSync(bb.identity.privateKey, "127.0.0.1", srv.actualPort);
     const eng = createSyncEngine({ db: bb.db, selfDeviceId: bb.identity.deviceId, mutateEntity: makeEntityMutator() });
     await eng.runSession(s1.json as never);
     s1.done();
@@ -43,7 +42,7 @@ test("race window measurement", async () => {
   mkEvent(bb, `cli-1`);
   mkEvent(bb, `cli-2`);
   const t0 = Date.now();
-  const s2 = await connectSync(bb.identity.privateKey, "127.0.0.1", port);
+  const s2 = await connectSync(bb.identity.privateKey, "127.0.0.1", srv.actualPort);
   const eng = createSyncEngine({ db: bb.db, selfDeviceId: bb.identity.deviceId, mutateEntity: makeEntityMutator() });
   await eng.runSession(s2.json as never);
   const tResolve = Date.now();

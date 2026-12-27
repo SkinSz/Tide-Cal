@@ -1,6 +1,13 @@
 /* Tide DC-20 options window — Outlook-style: left nav pane + right content.
    Owned by the options window only; does not touch calendar styles. */
 
+/* Same viewport-bound root scaling as style.css (owner request 2026-11-12):
+   the options window is smaller (fixed inner size), so use a slightly higher
+   coefficient to land in the same visual range as the main window. */
+html {
+  font-size: clamp(12px, 1.2vw + 5px, 20px);
+}
+
 .options-body {
   margin: 0;
   background: var(--bg);
@@ -41,7 +48,9 @@
   font-size: 0.85rem;
   cursor: pointer;
 }
+@media (hover: hover) {
 .options-nav-item:hover { background: var(--accent-soft); color: var(--text); }
+}
 .options-nav-item.active {
   background: var(--accent-soft);
   color: var(--accent);
@@ -55,7 +64,7 @@
   display: flex;
   flex-direction: column;
 }
-.options-content h2 { margin: 0 0 6px; font-size: 1.05rem; }
+.options-content h2 { margin: 0 0 6px; font-size: 1.25rem; }
 .options-content .muted { color: var(--muted); font-size: 0.8rem; margin: 0 0 14px; }
 
 .opt-field {
@@ -66,7 +75,7 @@
   max-width: 420px;
 }
 .opt-label { font-size: 0.82rem; font-weight: 600; }
-.opt-field input {
+.opt-field input:not([type="radio"]) {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -75,8 +84,14 @@
   font-size: 0.85rem;
   width: 140px;
 }
-.opt-field input:focus { outline: 1px solid var(--accent); }
-.opt-hint { font-size: 0.72rem; color: var(--muted); line-height: 1.45; max-width: 460px; }
+.opt-field input:not([type="radio"]):focus { outline: 1px solid var(--accent); }
+.options-nav-item:focus-visible,
+.options-footer button:focus-visible,
+.opt-radio input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.opt-hint { font-size: max(0.78rem, 12px); color: var(--muted); line-height: 1.45; max-width: 460px; }
 
 /* Footer: error + Save/Cancel */
 .options-footer {
@@ -100,10 +115,12 @@
 .options-footer button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #08131c;
+  color: var(--on-accent);
   font-weight: 600;
 }
+@media (hover: hover) {
 .options-footer button:hover { filter: brightness(1.15); }
+}
 
 .dialog-error {
   color: var(--danger);
@@ -126,3 +143,9 @@
   cursor: pointer;
 }
 .opt-radio input { margin: 0; }
+
+/* A confirmation, not an error: the footer line reads "Saved." in the normal text colour. */
+#options-error.ok { color: var(--muted); }
+/* About has nothing to save. */
+.options-footer.read-only #options-save,
+.options-footer.read-only #options-cancel { visibility: hidden; }

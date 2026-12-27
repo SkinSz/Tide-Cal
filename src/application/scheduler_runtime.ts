@@ -35,12 +35,6 @@ import {
   type SchedulerSettings,
   type SyncDecision,
 } from "./scheduler.ts";
-import {
-  SYNC_CONNECT_TIMEOUT_MS,
-  withTimeout,
-} from "../persistence/bridges/sidecar_server.ts";
-import { connectSync } from "../network/sync_runtime.ts";
-
 export interface PeerEndpoint {
   host: string;
   port: number;
@@ -48,13 +42,16 @@ export interface PeerEndpoint {
 
 export interface RuntimePeer {
   deviceId: string;
-  /** null = no known endpoint (skipped with a log line, DC-11 wiring pending). */
-  endpoint: PeerEndpoint | null;
+  /**
+   * TD-111: addresses to try in ONE attempt, in dial order. Empty = no known
+   * address (skipped with a log line).
+   */
+  candidates: PeerEndpoint[];
 }
 
 export interface SessionOpenerArgs {
   deviceId: string;
-  endpoint: PeerEndpoint;
+  candidates: PeerEndpoint[];
 }
 
 export interface SchedulerRuntimeDeps {
@@ -73,6 +70,12 @@ export interface SchedulerRuntimeDeps {
   /** Session-lifecycle observation hooks (tray SYNCING state, logs). */
   onSessionStart?(deviceId: string): void;
   onSessionEnd?(deviceId: string, success: boolean): void;
+  /**
+   * DC-11 Appendix A.2: a paired peer could not be reached (no endpoint
+   * known, or the session failed). The sidecar turns this into a
+   * rate-limited mDNS re-query in the shell. Carries no device id outward.
+   */
+  onPeerUnreachable?(): void;
   log?(message: string): void;
 }
 
@@ -81,31 +84,31 @@ const defaultLog = (message: string): void => {
 };
 
 /**
- * Production session opener: the SAME connect/handshake/session path the
- * sidecar's sync_now op runs (sidecar_server.ts case "sync_now"), reused via
- * its exported withTimeout/SYNC_CONNECT_TIMEOUT_MS + connectSync + the
- * SyncManager's engine session. Injected `runSession` is
- * SyncManager.runEngineSession bound to the live manager.
+ * Production session opener: ONE attempt over all candidates of a device
+ * (TD-111). The injected `dial` is the sidecar's dialCandidates (connect per
+ * address, attributed engine session with the D3 identity check, store of the
+ * address that worked). It throws when no address synced, which the runtime
+ * maps to a failed attempt (backoff arms only after the whole list failed).
  */
 export function makeSessionOpener(deps: {
-  privateKey: Uint8Array;
-  runSession: (session: unknown) => Promise<unknown>;
+  dial: (deviceId: string, candidates: PeerEndpoint[]) => Promise<unknown>;
 }): (args: SessionOpenerArgs) => Promise<boolean> {
-  return async ({ deviceId, endpoint }) => {
-    const session = await withTimeout(
-      connectSync(deps.privateKey, endpoint.host, endpoint.port),
-      SYNC_CONNECT_TIMEOUT_MS,
-      `sync connect timed out waiting for peer ${endpoint.host}:${endpoint.port} ` +
-        `(no TCP connect / Noise handshake within ${SYNC_CONNECT_TIMEOUT_MS}ms)`,
-    );
-    // DC-21 D6: the session records WHICH endpoint it dialed, so a successful
-    // authenticated session can persist that endpoint as last-known. The
-    // deviceId rides along for the D3 post-handshake identity check.
-    (session as unknown as { dialEndpoint?: { host: string; port: number }; deviceId?: string }).dialEndpoint =
-      { host: endpoint.host, port: endpoint.port };
-    (session as unknown as { dialEndpoint?: { host: string; port: number }; deviceId?: string }).deviceId =
-      deviceId;
-    await deps.runSession(session);
+  return async ({ deviceId, candidates }) => {
+    const result = await deps.dial(deviceId, candidates);
+    // Completion rule A4: a session that was INTERRUPTED (the connection ended
+    // before every change arrived) is continued once, at once, while the
+    // connection is still possible. Never for a held change or changes the
+    // other device cannot send: a retry cannot help there. A failing second
+    // attempt is not an error of this one; the normal schedule continues.
+    const outcome = (result as { session?: { outcome?: { state?: string; reason?: string } } } | undefined)
+      ?.session?.outcome;
+    if (outcome?.state === "incomplete" && outcome.reason === "interrupted") {
+      try {
+        await deps.dial(deviceId, candidates);
+      } catch {
+        /* the next scheduled attempt */
+      }
+    }
     return true;
   };
 }
@@ -118,6 +121,17 @@ export class SchedulerRuntime {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  /** One in-flight session per peer: the lock shared by automatic attempts and manual Sync now. */
+  private readonly inflight = new Map<string, Promise<unknown>>();
+  /**
+   * Peers due an automatic attempt that could not start yet (session in flight, backoff, concurrency cap).
+   * Insertion order = first-in-first-out (DC-13 section 4.2). Drained when a session ends, a backoff passes,
+   * or a manual session ends.
+   */
+  private readonly pending = new Set<string>();
+  private pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True between stop() and the next start(): no trigger may act then. */
+  private stopped = false;
 
   constructor(deps: SchedulerRuntimeDeps) {
     this.deps = deps;
@@ -132,19 +146,27 @@ export class SchedulerRuntime {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.stopped = false;
     const sweepMinutes = this.scheduler.getSettings().sweepMinutes ?? SWEEP_MINUTES_DEFAULT;
     this.sweepTimer = setInterval(() => {
       this.consume(this.scheduler.onSweepTick(), { manual: false });
     }, sweepMinutes * 60_000);
+    // A pending debounce (stop() cleared its timer, the Scheduler still holds the deadline) is re-armed.
+    const pending = this.scheduler.getDebounceFireAtMs();
+    if (pending !== null) this.armDebounce(pending);
+    if (this.pending.size > 0) this.pump();
     this.log(`runtime started (sweep every ${sweepMinutes}min; sweep is UNWIRED/no-op)`);
   }
 
   stop(): void {
     this.running = false;
+    this.stopped = true;
     if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
     if (this.sweepTimer !== null) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
+    if (this.pendingTimer !== null) clearTimeout(this.pendingTimer);
+    this.pendingTimer = null;
   }
 
   get isRunning(): boolean {
@@ -157,16 +179,23 @@ export class SchedulerRuntime {
 
   /** Local change applied: (re)arm the debounce timer (every change restarts). */
   onLocalChange(): void {
-    const decision = this.scheduler.onLocalChange();
+    if (this.stopped) return;
+    this.armDebounce(this.scheduler.onLocalChange().fireAtMs);
+  }
+
+  private armDebounce(fireAtMs: number): void {
     if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
-    const delay = Math.max(0, decision.fireAtMs - this.deps.now());
+    const delay = Math.max(0, fireAtMs - this.deps.now());
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       const availablePeers = this.deps
         .listPeers()
-        .filter((p) => p.endpoint !== null)
+        .filter((p) => p.candidates.length > 0)
         .map((p) => p.deviceId);
-      this.consume(this.scheduler.onDebounceFired(availablePeers), { manual: false });
+      // The Scheduler clears its dirty flag here and keeps only the peers free right now; a peer that is busy,
+      // in backoff or over the cap must not lose the change, so ALL of them are queued.
+      if (this.stopped || this.scheduler.onDebounceFired(availablePeers).action === "noop") return;
+      this.enqueue(availablePeers);
     }, delay);
   }
 
@@ -178,8 +207,83 @@ export class SchedulerRuntime {
     this.consume({ action: "immediate-sync" }, { manual: true });
   }
 
+  /**
+   * Manual Sync now: run `fn` (the click's OWN session) once no other session to this peer is in flight.
+   * An automatic attempt that finds a session running is DEFERRED (queued, started when it ends); a manual one waits.
+   */
+  async runExclusive<T>(deviceId: string, fn: () => Promise<T>): Promise<T> {
+    for (let p = this.inflight.get(deviceId); p !== undefined; p = this.inflight.get(deviceId)) {
+      await p.catch(() => undefined);
+    }
+    const run = fn();
+    this.inflight.set(deviceId, run);
+    try {
+      const result = await run;
+      // A session that returned is a success, as for an automatic one (a failure throws): its backoff ends.
+      this.scheduler.recordSuccess(deviceId);
+      return result;
+    } finally {
+      this.inflight.delete(deviceId);
+      this.pump();
+    }
+  }
+
+  private enqueue(ids: Iterable<string>): void {
+    for (const id of ids) this.pending.add(id);
+    this.pump();
+  }
+
+  /** Start the queued peers in FIFO order; whatever cannot start yet stays queued. */
+  private pump(): void {
+    if (this.stopped) return;
+    if (this.pendingTimer !== null) clearTimeout(this.pendingTimer);
+    this.pendingTimer = null;
+    if (this.pending.size === 0) return;
+    const peers = this.deps.listPeers();
+    let wakeAt: number | null = null;
+    for (const id of [...this.pending]) {
+      const peer = peers.find((p) => p.deviceId === id);
+      if (peer === undefined) {
+        this.pending.delete(id); // no longer a trusted peer
+        continue;
+      }
+      if (peer.candidates.length > 0) {
+        if (this.inflight.has(id)) continue; // pump runs again when that session ends
+        if (this.scheduler.isBackoffActive(id)) {
+          const at = this.scheduler.nextAttemptAllowedAt(id);
+          if (wakeAt === null || at < wakeAt) wakeAt = at;
+          continue;
+        }
+        if (!this.scheduler.canStartSession()) break; // FIFO: nobody overtakes the head
+      }
+      this.pending.delete(id);
+      void this.attempt(peer, false);
+    }
+    if (wakeAt !== null) {
+      this.pendingTimer = setTimeout(() => this.pump(), Math.max(0, wakeAt - this.deps.now()));
+    }
+  }
+
+  /** DC-13 §3.1 startup: immediate sync with every trusted peer (not debounced). */
+  onStartup(): void {
+    this.consume(this.scheduler.onStartup(), { manual: false });
+  }
+
+  /** DC-13 §3.4 Wi-Fi came back (TD-149 WP 4, from network_state): immediate attempt, backoff-bounded. */
+  onNetworkChange(): void {
+    this.consume(this.scheduler.onNetworkChange(), { manual: false });
+  }
+
+  /** DC-21 peer discovery: a trusted peer appeared; sync that peer only (per-peer lock/backoff/cap coalesce). */
+  onPeerDiscovered(deviceId: string): void {
+    if (this.stopped) return;
+    if (this.inflight.has(deviceId)) return; // a session to this peer is running (DC-13 §4.1); later writes stay covered by the debounce
+    this.enqueue([deviceId]);
+  }
+
   /** Exposed for tests/embedders that drive decisions directly. */
   consume(decision: SyncDecision, opts: { manual: boolean }): void {
+    if (this.stopped) return; // no trigger after stop() (quiesce, settings restart window)
     switch (decision.action) {
       case "noop":
         return;
@@ -190,15 +294,13 @@ export class SchedulerRuntime {
         this.log("sweep action received: UNWIRED (compaction feature pending) — no-op");
         return;
       case "immediate-sync":
-        for (const peer of this.deps.listPeers()) {
-          void this.attempt(peer, opts.manual);
-        }
+        if (!opts.manual) return this.enqueue(this.deps.listPeers().map((p) => p.deviceId));
+        for (const peer of this.deps.listPeers()) void this.attempt(peer, true);
         return;
       case "push": {
         const wanted = new Set(decision.peers);
-        for (const peer of this.deps.listPeers()) {
-          if (wanted.has(peer.deviceId)) void this.attempt(peer, opts.manual);
-        }
+        if (!opts.manual) return this.enqueue(this.deps.listPeers().map((p) => p.deviceId).filter((id) => wanted.has(id)));
+        for (const peer of this.deps.listPeers()) if (wanted.has(peer.deviceId)) void this.attempt(peer, true);
         return;
       }
     }
@@ -209,8 +311,13 @@ export class SchedulerRuntime {
   // ------------------------------------------------------------------
 
   private async attempt(peer: RuntimePeer, manual: boolean): Promise<void> {
-    if (peer.endpoint === null) {
-      this.log(`peer ${peer.deviceId}: no endpoint known (DC-11 wiring pending) — skipped`);
+    if (peer.candidates.length === 0) {
+      this.log(`peer ${peer.deviceId}: no endpoint known — skipped`);
+      this.deps.onPeerUnreachable?.();
+      return;
+    }
+    if (this.inflight.has(peer.deviceId)) {
+      this.log(`peer ${peer.deviceId}: session not started (another session to this peer is running)`);
       return;
     }
     const ok = this.scheduler.tryBeginSession(peer.deviceId, {
@@ -225,10 +332,12 @@ export class SchedulerRuntime {
     }
     this.deps.onSessionStart?.(peer.deviceId);
     let success = false;
+    let done!: () => void;
+    this.inflight.set(peer.deviceId, new Promise<void>((r) => (done = r)));
     try {
       success = await this.deps.openSession({
         deviceId: peer.deviceId,
-        endpoint: peer.endpoint,
+        candidates: peer.candidates,
       });
     } catch (err) {
       this.log(
@@ -236,13 +345,17 @@ export class SchedulerRuntime {
       );
       success = false;
     } finally {
+      this.inflight.delete(peer.deviceId);
+      done();
       this.scheduler.endSession(peer.deviceId, success);
       this.deps.onSessionEnd?.(peer.deviceId, success);
+      if (!success) this.deps.onPeerUnreachable?.();
     }
     this.log(
       `peer ${peer.deviceId}: session ${success ? "succeeded" : "failed"}` +
         (success ? "" : " — exponential backoff armed (DC-13 §6.1)"),
     );
+    this.pump(); // a slot and this peer are free again: the queued peers go next
   }
 }
 
@@ -251,6 +364,10 @@ export interface SchedulerRuntimeHandle {
   runtime: SchedulerRuntime;
   manualSyncNow(): void;
   onLocalChange(): void;
+  onStartup(): void;
+  onNetworkChange(): void;
+  runExclusive<T>(deviceId: string, fn: () => Promise<T>): Promise<T>;
+  onPeerDiscovered(deviceId: string): void;
   stop(): void;
   /**
    * DC-20 §7.1 live-apply: clamp+apply partial scheduler settings. The
@@ -271,6 +388,7 @@ export function startSchedulerRuntime(deps: {
   openSession(args: SessionOpenerArgs): Promise<boolean>;
   onSessionStart?(deviceId: string): void;
   onSessionEnd?(deviceId: string, success: boolean): void;
+  onPeerUnreachable?(): void;
   log?(message: string): void;
   settings?: Partial<SchedulerSettings>;
 }): SchedulerRuntimeHandle {
@@ -282,6 +400,10 @@ export function startSchedulerRuntime(deps: {
     runtime,
     manualSyncNow: () => runtime.manualSyncNow(),
     onLocalChange: () => runtime.onLocalChange(),
+    onStartup: () => runtime.onStartup(),
+    onNetworkChange: () => runtime.onNetworkChange(),
+    runExclusive: (id, fn) => runtime.runExclusive(id, fn),
+    onPeerDiscovered: (id) => runtime.onPeerDiscovered(id),
     stop: () => runtime.stop(),
     // DC-20 §7.1: live-apply — stop (clears timers), update the Scheduler's
     // clamped settings, restart (rebuilds the sweep interval timer; the

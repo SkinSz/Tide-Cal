@@ -192,9 +192,8 @@ describe("describeRule — UNTIL surfaces in the live preview (DC-12 owner decis
     );
   });
 
-  test("open-ended rules render unchanged; datetime UNTIL stays raw", () => {
+  test("open-ended rules render unchanged; UNTIL with a time shows its date", () => {
     expect(describeRule("FREQ=WEEKLY;BYDAY=MO")).toBe("Repeats weekly on Monday");
-    const rule = "FREQ=WEEKLY;BYDAY=WE;UNTIL=20261231T000000Z";
-    expect(describeRule(rule)).toBe(rule);
+    expect(describeRule("FREQ=WEEKLY;BYDAY=WE;UNTIL=20261231T120000Z")).toBe("Repeats weekly on Wednesday, until 31 Dec 2026");
   });
 });

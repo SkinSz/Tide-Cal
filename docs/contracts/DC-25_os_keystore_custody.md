@@ -369,3 +369,18 @@ is marked done:
   P5  Dev-profile isolation extends to the keystore via the
       com.tide.app.dev service name (profile_id() reused, no second
       literal). (§4.1)
+
+==================================================
+AMENDMENT 2026-12-25 (approved by project owner 2026-12-26) - ANDROID, INTERIM
+==================================================
+
+I.1 Android version 1 keeps the identity key as a file with owner-only
+    access in the app's no-backup folder, written atomically (DC-05
+    E.1). This is the §4.3 interim state, not the steady state; no
+    keystore notice is shown on the phone because the file is private to
+    the app.
+I.2 Planned for a later version: wrap the identity key with an
+    AES-256-GCM key held in the Android Keystore (no user-authentication
+    requirement), with its own restore tests. The Keystore holding
+    Ed25519 directly is not relied on. The trigger of §3 does not apply
+    to Android.
