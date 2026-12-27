@@ -100,8 +100,8 @@ is planned but not in the code.
    fallback, re-arm after boot, time change and core list update,
    delivered markers, overdue reminders posted at once with the missed
    wording, ended events discarded, a blocked channel counts as not
-   delivered. The page side (permission request, hint with a button) is
-   not built.
+   delivered. The page asks for the permission after the first saved
+   reminder and shows a hint with a button (DC-29 4.10e).
 
 7. EXIT CODES (shared with DC-13)
    76 identity switch failed, 77 switch journal damaged,

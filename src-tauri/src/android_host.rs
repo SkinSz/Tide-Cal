@@ -242,7 +242,7 @@ pub fn open_battery_settings(app: &AppHandle) -> Result<(), String> {
     call_unit(app, "openBatterySettings", json!({}))
 }
 
-/// `{enabled, needs_request, can_ask}`: whether reminders can be shown, whether the permission is missing (Android 13+), and whether the system dialog can still be shown.
+/// `{enabled, needs_request, can_ask}`: whether reminders can be shown, whether the permission is missing (Android 13+), and whether the system dialog has not been shown yet (Tide asks once).
 pub fn notification_permission_state(app: &AppHandle) -> Result<serde_json::Value, String> {
     call(app, "notificationPermissionState", json!({}))
 }

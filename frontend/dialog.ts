@@ -37,6 +37,7 @@ import { formatTimeLabel, getTimeFormat } from "./theme.ts";
 import { DEFAULT_ALL_DAY_REMINDER_TIME, reminderMinutesLabel } from "../src/application/reminder_engine.ts";
 import { occurrenceOf, seriesRowFor } from "./calendar.ts";
 import { isPhone } from "./phone.ts";
+import { afterReminderSaved, refreshReminderHint } from "./reminder_permission.ts";
 
 const dlg = () => document.getElementById("event-dialog") as HTMLDialogElement;
 
@@ -382,6 +383,7 @@ let reminderLookupToken = 0;
  * removes the others. Unticked: saving removes all of them.
  */
 function syncReminderNote(): void {
+  void refreshReminderHint("ev-remind-hint", field<HTMLInputElement>("ev-remind-on").checked);
   const note = field<HTMLParagraphElement>("ev-remind-note");
   if (reminderLookup === "loading") {
     note.textContent =
@@ -900,6 +902,10 @@ export function initDialog(): void {
     syncReminderTimeDefault();
     syncReminderNote();
   });
+  // Back from the system settings: the line about notifications may no longer be true.
+  document.addEventListener("visibilitychange", () => {
+    if (dlg().open && document.visibilityState === "visible") syncReminderNote();
+  });
 
   // DC-12 rule builder: freq select, interval, weekday toggles.
   field("ev-repeat").addEventListener("change", syncRepeatVisibility);
@@ -1060,8 +1066,10 @@ export function initDialog(): void {
       // Every save path that saves anything writes it (the untick-Repeat path too).
       const saveReminder = async (): Promise<void> => {
         if (!reminderWrite) return;
-        if (reminderWrite.on) await setReminder(id, reminderWrite.minutes, reminderWrite.atTime);
-        else await clearReminder(id);
+        if (reminderWrite.on) {
+          await setReminder(id, reminderWrite.minutes, reminderWrite.atTime);
+          void afterReminderSaved();
+        } else await clearReminder(id);
       };
       try {
         if (id) {
@@ -1203,6 +1211,7 @@ export function initDialog(): void {
           // DC-22: reminder member follows the checkbox (create path).
           if (reminderWrite?.on) {
             await setReminder(saved.id, reminderWrite.minutes, reminderWrite.atTime);
+            void afterReminderSaved();
           }
         }
         dlg().close();

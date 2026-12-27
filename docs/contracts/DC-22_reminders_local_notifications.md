@@ -671,11 +671,14 @@ H.4 Alarm and permissions. Built (same commit): the alarm service sets
     system settings) counts as not delivered (posted: false), not as
     shown. The host reports to the page the notification state
     (enabled; needs_request on Android 13 and later when the permission
-    is missing; can_ask: the system dialog can still appear, false after
-    the user refused for good) and the exact-alarm state (allowed;
+    is missing; can_ask: the system dialog has not been shown yet; Tide
+    asks once) and the exact-alarm state (allowed;
     fallback_in_use). The host can open the system settings for
     notifications and, on Android 12 and 12L, for "Alarms &
-    reminders". Not built: the page does not yet use these host
-    commands (no permission request at the first reminder, no hint
-    with a button to the system setting is wired in the committed
-    interface).
+    reminders". The page uses these host commands: saving an
+    appointment with a reminder writes it first and then, once, shows
+    the system question; while notifications stay off (or only inexact
+    alarms are allowed) the editor and Options show a line with a
+    button to the system setting (DC-29 4.10e, 4.17a). Before the
+    question was shown, only Options shows the line; the editor stays
+    silent, because saving asks.

@@ -7,11 +7,12 @@ import { docOrder, FEl, FEvent, installDom, settle, touch, type PhoneEnv } from 
 const rpc = vi.hoisted(() => ({
   calls: [] as Array<[string, unknown]>,
   reminder: null as null | { minutesBefore: number; enabled: boolean; atTime?: string | null },
+  cmds: {} as Record<string, unknown>,
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (cmd: string, args: unknown) => {
     rpc.calls.push([cmd, args]);
-    return cmd === "get_reminder" ? rpc.reminder : null;
+    return cmd === "get_reminder" ? rpc.reminder : (rpc.cmds[cmd] ?? null);
   },
 }));
 
@@ -670,5 +671,108 @@ describe("WP 6b round 2 (review M1-m8)", () => {
     dlg.dispatchEvent(new FEvent("click"));
     await settle();
     expect(open("event-dialog")).toBe(true);
+  });
+});
+
+// 4.10e: the system question comes with the first saved reminder; while notifications stay off, the editor says so.
+describe("4.10e reminders and the notification permission", () => {
+  const OFF = "Notifications are off for Tide, so this reminder will not show.";
+  const calls = (cmd: string) => rpc.calls.filter(([c]) => c === cmd).length;
+  const shell = async (cmds: Record<string, unknown>) => {
+    const b = await boot({ events });
+    (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    rpc.cmds = cmds;
+    return b;
+  };
+  const newWithReminder = async ($: (id: string) => FEl, on = true) => {
+    document.dispatchEvent(new CustomEvent("tide:neweventat", { detail: NOW.toISOString() }));
+    await settle();
+    type($("ev-title"), "Bins");
+    (($("ev-remind-on") as unknown) as { checked: boolean }).checked = on;
+    $("ev-remind-on").dispatchEvent(new FEvent("change"));
+    await settle();
+    await settle();
+  };
+  afterEach(() => {
+    rpc.cmds = {};
+    delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  test("first save with a reminder: the reminder is written first, then the system question comes once", async () => {
+    const { $ } = await shell({ notification_permission_state: { enabled: false, can_ask: true }, request_notification_permission: { enabled: true, can_ask: false } });
+    await newWithReminder($);
+    expect($("ev-remind-hint").hidden).toBe(true); // Save will ask
+    expect(calls("request_notification_permission")).toBe(0);
+    $("ev-save").click();
+    for (let i = 0; i < 4; i++) await settle();
+    const names = rpc.calls.map(([c]) => c);
+    expect(calls("request_notification_permission")).toBe(1);
+    expect(names.indexOf("set_reminder")).toBeGreaterThan(-1);
+    expect(names.indexOf("set_reminder")).toBeLessThan(names.indexOf("request_notification_permission"));
+    expect($("event-dialog").open).toBe(false);
+    expect($("snackbar").hidden).toBe(true);
+  });
+  test("refused: the appointment is saved and a line says the reminder will not show", async () => {
+    const { $, spies } = await shell({ notification_permission_state: { enabled: false, can_ask: true }, request_notification_permission: { enabled: false, can_ask: false } });
+    await newWithReminder($);
+    $("ev-save").click();
+    for (let i = 0; i < 4; i++) await settle();
+    expect(spies.created).toHaveLength(1);
+    expect(text($("snackbar"))).toBe(OFF);
+  });
+  test("no reminder: nothing is asked", async () => {
+    const { $ } = await shell({ notification_permission_state: { enabled: false, can_ask: true } });
+    await newWithReminder($, false);
+    $("ev-save").click();
+    for (let i = 0; i < 4; i++) await settle();
+    expect(calls("notification_permission_state")).toBe(0);
+    expect(calls("request_notification_permission")).toBe(0);
+  });
+  test("refused for good: the row shows the line and a button to the settings; unticking removes it", async () => {
+    const { $ } = await shell({ notification_permission_state: { enabled: false, can_ask: false } });
+    await newWithReminder($);
+    expect($("ev-remind-hint").hidden).toBe(false);
+    expect(text($("ev-remind-hint-text"))).toBe(OFF);
+    expect(text($("ev-remind-hint-open"))).toBe("Open settings");
+    (($("ev-remind-hint-open") as unknown) as { onclick: () => void }).onclick();
+    expect(calls("open_notification_settings")).toBe(1);
+    (($("ev-remind-on") as unknown) as { checked: boolean }).checked = false;
+    $("ev-remind-on").dispatchEvent(new FEvent("change"));
+    await settle();
+    expect($("ev-remind-hint").hidden).toBe(true);
+  });
+  test("unticking Repeat with a reminder on asks too", async () => {
+    const b = await boot({ events, series: SERIES });
+    (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    rpc.cmds = { notification_permission_state: { enabled: false, can_ask: true }, request_notification_permission: { enabled: true, can_ask: false } };
+    row("Market").click();
+    b.$("details-edit").click();
+    for (let i = 0; i < 4; i++) await settle();
+    for (const [id, on] of [["ev-remind-on", true], ["ev-repeat-on", false]] as const) {
+      ((b.$(id) as unknown) as { checked: boolean }).checked = on;
+      b.$(id).dispatchEvent(new FEvent("change"));
+    }
+    b.$("ev-save").click();
+    await settle();
+    b.$("scope-all").click();
+    for (let i = 0; i < 6; i++) await settle();
+    expect(calls("set_reminder")).toBe(1);
+    expect(calls("request_notification_permission")).toBe(1);
+  });
+  test("back from the system settings: the line goes away once notifications are on", async () => {
+    const { $ } = await shell({ notification_permission_state: { enabled: false, can_ask: false } });
+    await newWithReminder($);
+    expect($("ev-remind-hint").hidden).toBe(false);
+    rpc.cmds.notification_permission_state = { enabled: true, can_ask: false };
+    (document as unknown as Record<string, unknown>).visibilityState = "visible";
+    document.dispatchEvent(new FEvent("visibilitychange") as unknown as Event);
+    for (let i = 0; i < 4; i++) await settle();
+    expect($("ev-remind-hint").hidden).toBe(true);
+  });
+  test("only inexact alarms: the late line and its own button", async () => {
+    const { $ } = await shell({ notification_permission_state: { enabled: true, can_ask: false }, exact_alarm_state: { allowed: false, fallback_in_use: false } });
+    await newWithReminder($);
+    expect(text($("ev-remind-hint-text"))).toBe("Reminders may arrive a few minutes late.");
+    expect(text($("ev-remind-hint-open"))).toBe("Open alarm settings");
   });
 });

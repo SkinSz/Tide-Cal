@@ -232,8 +232,8 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
     /**
      * Page-facing state of notifications (TD-149 WP 7 step 6): `enabled` is what decides whether a reminder is shown (app
      * switch on and the Reminders channel not blocked). `needs_request`: Android 13+ and the permission is missing.
-     * `can_ask`: the system dialog can still appear; false after the user refused for good (asked before and the system no
-     * longer offers a rationale), then the page offers openNotificationSettings instead.
+     * `can_ask`: the system dialog has not been shown yet. Tide asks once (DC-29 4.10e); after that the page offers
+     * openNotificationSettings instead.
      */
     private fun notificationState(): JSObject {
         val enabled = Notifications.deliverable(ctx, Notifications.REMINDERS)
@@ -241,7 +241,7 @@ class TidePlugin(private var activity: Activity) : Plugin(activity) {
         val perm = android.Manifest.permission.POST_NOTIFICATIONS
         val granted = !runtime || ctx.checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val asked = ctx.getSharedPreferences("tide_host", Context.MODE_PRIVATE).getBoolean("asked_notifications", false)
-        val canAsk = runtime && !granted && !(asked && !activity.shouldShowRequestPermissionRationale(perm))
+        val canAsk = runtime && !granted && !asked
         return JSObject().put("enabled", enabled).put("needs_request", runtime && !granted).put("can_ask", canAsk)
     }
 

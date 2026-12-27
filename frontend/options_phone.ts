@@ -3,6 +3,7 @@
 // to validate, so nothing to lose when Back is pressed). The sync tuning, the tray and the autostart choices are not
 // shown: the phone's schedule is fixed by the product and it has neither a tray nor an autostart.
 import { loadAbout, readGeneralChoices, saveGeneralChoice, type GeneralKey } from "./options.ts";
+import { refreshReminderHint } from "./reminder_permission.ts";
 
 const $ = (id: string): HTMLElement | null => document.getElementById(id);
 
@@ -99,6 +100,21 @@ function about(): HTMLElement {
   return sec;
 }
 
+/** Filled by refreshReminderHint (4.17a): what is off, with the button to the system setting. */
+function reminderHintBox(): HTMLElement {
+  const box = el("div");
+  box.id = "opt-remind-hint";
+  box.hidden = true;
+  const line = el("p", "muted");
+  line.id = "opt-remind-hint-text";
+  line.setAttribute("role", "status");
+  const open = el("button");
+  open.id = "opt-remind-hint-open";
+  open.type = "button";
+  box.append(line, open);
+  return box;
+}
+
 /** (Re)build the page from what the shell has stored. */
 async function fill(): Promise<void> {
   const body = $("options-body");
@@ -117,12 +133,19 @@ async function fill(): Promise<void> {
   const reminders = el("section", "opt-section");
   reminders.append(
     el("h3", "", "Reminders"),
-    el("p", "", "Reminders arrive as notifications on this phone. If they do not appear, allow notifications for Tide in your phone's settings."),
+    el("p", "", "Reminders arrive as notifications on this phone."),
+    reminderHintBox(),
   );
   body.replaceChildren(err, ...OPTION_GROUPS.map((g) => group(g, now[g.key])), reminders, about());
   showError(failed);
+  void refreshReminderHint("opt-remind-hint", true, true);
   void loadAbout();
 }
+
+// Back from the system settings: the reminder line may no longer be true.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && ($("options-dialog") as HTMLDialogElement | null)?.open) void refreshReminderHint("opt-remind-hint", true, true);
+});
 
 /** menu.ts calls this on a phone instead of opening the Options window. */
 export async function openOptionsScreen(): Promise<void> {

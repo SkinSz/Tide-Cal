@@ -602,7 +602,20 @@ describe("TR-16: Options as a screen", () => {
     expect(env.doc.getElementById("opt-sync-debounce")).toBeNull();
     expect(text($("options-body"))).toContain("Tide keeps your choice — it never changes on its own.");
     expect(text($("options-body"))).toContain("the next time you open Tide after closing it");
-    expect(env.doc.querySelectorAll("#options-dialog button").map((b) => text(b))).toEqual(["←", "Close"]); // Back and the footer the phone hides
+    expect($("opt-remind-hint").hidden).toBe(true); // 4.17a: its button exists only while something is off
+    expect(env.doc.querySelectorAll("#options-dialog button").filter((b) => b.id !== "opt-remind-hint-open").map((b) => text(b))).toEqual(["←", "Close"]); // Back and the footer the phone hides
+  });
+
+  test("4.17a Reminders: with notifications off the line and the button to the settings show, also before the system question was asked", async () => {
+    await boot();
+    rpc.cmds.notification_permission_state = () => ({ enabled: false, needs_request: true, can_ask: true });
+    $("menu-options").click();
+    await flush();
+    expect($("opt-remind-hint").hidden).toBe(false);
+    expect(text($("opt-remind-hint-text"))).toBe("Notifications are off for Tide, so reminders will not show.");
+    expect(text($("opt-remind-hint-open"))).toBe("Open settings");
+    ($("opt-remind-hint-open") as unknown as { onclick: () => void }).onclick();
+    expect(count("open_notification_settings")).toBe(1);
   });
 
   test("TR-16 choosing Light sets data-theme and stores it at once, without a Save button, and keeps the other saved values", async () => {
@@ -612,7 +625,8 @@ describe("TR-16: Options as a screen", () => {
     const light = radio("general_theme", "light");
     light.checked = true;
     light.dispatchEvent(new FEvent("change"));
-    await flush();
+    await vi.waitFor(() => expect(count("set_settings")).toBeGreaterThan(0), { timeout: 5000 }); // the save loads a module first: slow on a busy machine
+    await flush(); // a second, unwanted save would show up here
     const set = rpc.calls.filter(([c]) => c === "set_settings");
     expect(set.length).toBe(1);
     const sent = (set[0]![1] as { settings: Record<string, unknown> }).settings;
@@ -780,6 +794,25 @@ describe("TR-26 pull down to sync, Sync now, the status lines (4.15)", () => {
     // the status line comes first in the drawer block, then its detail, then the button
     const block = $("drawer-status").children.map((c) => c.id || c.className);
     expect(block[0]).toBe("sync-status");
+  });
+});
+
+describe("4.15a the status line while Devices & sync is open", () => {
+  test("a pairing and a sync that brought changes update it at once, not at the next 30 s check", async () => {
+    await boot(360, { pairedRows: [] });
+    const { initSyncStatus } = await import("../frontend/sync_status.ts");
+    initSyncStatus();
+    $("btn-devices").click();
+    await flush();
+    const shown = () => text($("devices-status-text"));
+    await vi.waitFor(() => expect(shown()).toBe("No devices paired"));
+    paired = [{ ...peerRow("aaaa1111bbbb2222", "Laptop"), last_sync: null as never }];
+    ($("pairing-code-in") as unknown as { value: string }).value = "code";
+    $("btn-pairing-accept").click();
+    await vi.waitFor(() => expect(shown()).toBe("Not synced yet"), { timeout: 2000 });
+    paired = [peerRow("aaaa1111bbbb2222", "Laptop")];
+    emit("tide://data-changed", { applied: 1 });
+    await vi.waitFor(() => expect(shown()).toMatch(/^Synced with Laptop/), { timeout: 2000 });
   });
 });
 

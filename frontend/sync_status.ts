@@ -160,6 +160,9 @@ export function initSyncStatus(): void {
     document.getElementById(clickTarget)?.click();
   });
   document.addEventListener("tide:rendered", scheduleRefresh);
+  // While a dialog is open the calendar is not redrawn, so a pairing and a sync that brought
+  // changes refresh the line here. A sync that brought nothing is seen by the timer below (TD-173).
+  document.addEventListener("tide:devices-changed", scheduleRefresh);
   // Review r1 M1: a background session that applied nothing (failed, cut
   // short, partial, or only set changes aside) sends no redraw notice, so a
   // timer keeps the label and the Sync errors badge honest within 30 s.
@@ -174,7 +177,10 @@ export function initSyncStatus(): void {
     void refreshSyncErrorsBadge(shown === "?" ? Number.MAX_SAFE_INTEGER : 0);
   }, 30_000);
   void import("@tauri-apps/api/event")
-    .then(({ listen }) => listen("tide://sync-results", () => scheduleRefresh()))
+    .then(async ({ listen }) => {
+      await listen("tide://sync-results", () => scheduleRefresh());
+      await listen("tide://data-changed", () => scheduleRefresh());
+    })
     .catch((err) => console.warn("[tide] event listen unavailable:", err));
   void refreshSyncStatus();
 }

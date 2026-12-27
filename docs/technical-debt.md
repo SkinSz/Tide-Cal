@@ -196,29 +196,31 @@ Operating constraint: full-state snapshots and change-log truncation are off (DC
 | TD-160 | Android: the fire list holds 64 reminders and the core may not run for weeks, so reminders stop silently | OPEN | TD-149 |
 | TD-161 | Android: all-day reminder times may be stale after a time-zone change until the core next starts | OPEN | TD-149 |
 | TD-162 | Android: requesting the notification permission holds a worker thread while the dialog is open | OPEN | TD-149 |
-| TD-163 | Android 12: reminders on the inexact fallback mostly say "Missed" and the page does not say why | OPEN | TD-149 |
+| TD-163 | Android 12: reminders on the inexact fallback mostly say "Missed" and the page does not say why | FIXED | TD-149 |
 | TD-164 | Android: a failed marker write (disk full) can post the same reminder again after the next core refresh | OPEN | TD-149 |
-| TD-165 | Android: `can_ask` is false after the first notification dialog was dismissed without a refusal | OPEN | TD-149 |
+| TD-165 | Android: `can_ask` is false after the first notification dialog was dismissed without a refusal | ACCEPTED LIMITATION | TD-149 |
 | TD-166 | Android: many due reminders are posted in a tight loop; the system may drop notifications over its rate limit | OPEN | TD-149 |
 | TD-167 | Android: after a rare failure of the alarm receiver itself, a due reminder waits for the next trigger instead of retrying | OPEN | TD-149 |
 | TD-170 | Phone export is not the share sheet of DC-29 4.16d (a snackbar after a file save) | OPEN | TD-149 |
 | TD-171 | Pull to sync shows a text pill, not the round indicator of DC-29 4.15g | FIXED | TD-149 |
 | TD-172 | Tide's main app was stopped by Android's low-memory killer on a 2 GB emulator | CLOSED BY DECISION | TD-149 |
+| TD-173 | The sync status line can lag up to 30 s after a sync that brought no changes | OPEN | TD-149 |
+| TD-174 | Options on the phone shows no reminder status line while everything is allowed | OPEN | TD-149 |
 
 Count per status:
 
 | Status | Count |
 |---|---|
-| FIXED | 84 |
+| FIXED | 85 |
 | FIXED (reduced form) | 3 |
 | OPEN | 53 |
 | CONFLICT ENGINE | 1 |
 | NEEDS DECISION | 2 |
 | DORMANT WHILE SNAPSHOTS ARE OFF | 7 |
-| ACCEPTED LIMITATION | 4 |
+| ACCEPTED LIMITATION | 5 |
 | CLOSED BY DECISION | 13 |
 | MERGED | 2 |
-| **Total** | **169** |
+| **Total** | **171** |
 
 ---
 
@@ -1486,9 +1488,9 @@ Count per status:
 
 ## TD-163 — Android 12: inexact fallback reminders and the "Missed" wording
 - **ID:** TD-163
-- **Title:** Without "Alarms & reminders" the alarm is inexact and can fire up to an hour late, so most reminders read "Missed reminder". The wording is correct but the page should say why (hint text from `exactAlarmState().fallback_in_use`, with a button to `openAlarmSettings`). Wired together with the page UI after WP 6c.
+- **Title:** Without "Alarms & reminders" the alarm is inexact and can fire up to an hour late, so most reminders read "Missed reminder". The wording is correct but the page should say why (hint text from `exactAlarmState().fallback_in_use`, with a button to `openAlarmSettings`).
 - **Priority:** 3/10 — LOW
-- **Status:** OPEN.
+- **Status:** FIXED 2026-12-27: the editor and Options show "Reminders may arrive a few minutes late." with "Open alarm settings" when exact alarms are not allowed. Covered by page tests; not yet run on an Android 12 device.
 
 ## TD-164 — Android: repeat post when a delivered marker cannot be written
 - **ID:** TD-164
@@ -1500,7 +1502,7 @@ Count per status:
 - **ID:** TD-165
 - **Title:** `can_ask` (TidePlugin `notificationState`) is false when the dialog was asked once and the system gives no rationale. Dismissing the first dialog without choosing (back button) looks the same as a permanent refusal, so the page offers the settings screen instead of asking again. Harmless: the settings screen always works.
 - **Priority:** 2/10 — LOW
-- **Status:** OPEN.
+- **Status:** ACCEPTED LIMITATION 2026-12-27: Tide shows the system question once (DC-29 4.10e); after any answer the page offers the settings screen.
 
 ## TD-166 — Android: no pacing in the reminder post loop
 - **ID:** TD-166
@@ -1537,3 +1539,15 @@ Count per status:
 - **Title:** On a 2 GB RAM emulator Android stopped Tide's main app (about 250 MB resident: the web view plus the core). The minimum RAM a phone needs is not stated anywhere yet.
 - **Priority:** 4/10 — MEDIUM (unknown until measured)
 - **Status:** CLOSED BY DECISION (owner, 2026-12-26): phones with less than 4 GB RAM are not supported. No minimum-RAM measurement is planned.
+
+## TD-173 — The sync status line can lag after a sync that brought no changes
+- **ID:** TD-173
+- **Title:** The status line refreshes when a sync changed local data, when a manual sync ends and when a pairing changes. An automatic sync that brought nothing new sends no notice, so the line follows with the 30 s timer (example: a full device paired with an empty one reads "Not synced yet" until then). The data notice is also sent just before the outcome of the session is stored, so a slow close can have the same effect. Fix: one notice after the outcome is stored.
+- **Priority:** 2/10 — LOW
+- **Status:** OPEN.
+
+## TD-174 — Options on the phone: no reminder status line while everything is allowed
+- **ID:** TD-174
+- **Title:** DC-29 4.17a wants a reminder status line in Options at all times. The page shows a line (and the button) only when notifications are off or exact alarms are not allowed; with both allowed it shows only "Reminders arrive as notifications on this phone."
+- **Priority:** 1/10 — LOW (nothing is wrong in that state)
+- **Status:** OPEN.
