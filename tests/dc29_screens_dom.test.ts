@@ -145,6 +145,9 @@ async function boot(width = 360, o: { pairedRows?: Array<ReturnType<typeof peerR
   return { menu, back, devices, io, imp, exp };
 }
 afterEach(async () => {
+  // An open Devices & sync keeps its 2 s offer poll, which would then run in the next test.
+  const devices = env?.doc.getElementById("devices-dialog") as unknown as { open: boolean; close(): void } | null | undefined;
+  if (devices?.open) devices.close();
   await flush();
   env?.restore();
   delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
@@ -398,6 +401,155 @@ describe("TR-14: Devices & sync, pairing", () => {
     $("devices-dialog").close();
   });
 
+  describe("Scan QR code (WP 13)", () => {
+    interface Cam { track: { stop: ReturnType<typeof vi.fn> }; asked: unknown[]; show: (px: { data: Uint8ClampedArray; width: number; height: number }) => void }
+    /** A camera whose picture the test chooses; `fail` = the user or the phone refuses it. */
+    const camera = (fail?: Error): Cam => {
+      let px: ReturnType<typeof rasterize> = { data: new Uint8ClampedArray(64 * 64 * 4).fill(255), width: 64, height: 64 };
+      const track = { stop: vi.fn() };
+      const asked: unknown[] = [];
+      vi.stubGlobal("navigator", {
+        userAgent: "Mozilla/5.0 (Linux; Android 16; wv)",
+        mediaDevices: { getUserMedia: async (c: unknown) => { asked.push(c); if (fail) throw fail; return { getTracks: () => [track] }; } },
+      });
+      const video = $("scan-video") as unknown as Record<string, unknown>;
+      video.play = async () => {};
+      const size = (): void => void ((video.videoWidth = px.width), (video.videoHeight = px.height));
+      size();
+      const make = env.doc.createElement.bind(env.doc);
+      (env.doc as unknown as { createElement: (t: string) => unknown }).createElement = (t: string) =>
+        t === "canvas" ? { width: 0, height: 0, getContext: () => ({ drawImage: () => {}, getImageData: () => ({ data: px.data }) }) } : make(t);
+      return { track, asked, show: (p) => ((px = p), size()) };
+    };
+    const start = async (fail?: Error): Promise<{ cam: Cam } & Boot> => {
+      const b = await boot();
+      const cam = camera(fail);
+      await openScreen();
+      expect($("btn-pairing-scan").hidden).toBe(false);
+      $("btn-pairing-scan").click();
+      await flush();
+      return { cam, ...b };
+    };
+
+    test("the desktop has no scan button, and the texts there do not speak of scanning", async () => {
+      await boot();
+      await openScreen();
+      expect($("btn-pairing-scan").hidden).toBe(true);
+      expect(text($("pairing-line"))).toBe("Show this code to your other device, or load a picture of its code.");
+    });
+    test("a Tide code in the camera picture pairs through the same op, once; the camera goes off", async () => {
+      const { cam } = await start();
+      expect($("scan-dialog").open).toBe(true);
+      expect(cam.asked).toEqual([expect.objectContaining({ audio: false })]);
+      expect(opCount("pairing_accept")).toBe(0);
+      const code = shapedCode();
+      const sent: unknown[] = [];
+      rpc.ops.pairing_accept = (a) => (sent.push(a), { peer_device_id: "aaaa1111bbbb2222", safety_number: "1 2 3" });
+      cam.show(rasterize(qrSvg(code, 3)));
+      await vi.waitFor(() => expect(sent).toEqual([{ qr_text: code }]), { timeout: 5000 });
+      await flush();
+      expect($("scan-dialog").open).toBe(false);
+      expect($("devices-dialog").open).toBe(true);
+      expect(cam.track.stop).toHaveBeenCalledTimes(1);
+      expect(sent.length).toBe(1);
+    });
+    test("another QR code (Wi-Fi) is named, sends nothing and scanning goes on", async () => {
+      const { cam } = await start();
+      cam.show(rasterize(qrSvg("WIFI:S:home;T:WPA;P:x;;", 4)));
+      await vi.waitFor(() => expect(text($("scan-message"))).toBe("That is not a Tide pairing code."), { timeout: 5000 });
+      expect($("scan-dialog").open).toBe(true);
+      expect(opCount("pairing_accept")).toBe(0);
+      expect(cam.track.stop).not.toHaveBeenCalled();
+      $("scan-dialog").close();
+      await flush();
+    });
+    test("Back ends the scan, stops the camera and returns to Devices & sync; this device's own code is still offered", async () => {
+      const { cam, back } = await start();
+      expect(back.handleBack()).toBe(true);
+      await flush();
+      expect([$("scan-dialog").open, $("devices-dialog").open]).toEqual([false, true]);
+      expect(cam.track.stop).toHaveBeenCalledTimes(1);
+      expect(opCount("cancel_pairing_offer")).toBe(0);
+      expect($("pairing-qr-slot").hidden).toBe(false);
+    });
+    test("camera refused: the plain line and the box to paste the code", async () => {
+      await start(new Error("NotAllowedError"));
+      expect($("scan-dialog").open).toBe(false);
+      expect(text($("pairing-message"))).toBe("Camera access is off. Paste the code instead, or allow the camera in Android settings.");
+      expect($("pairing-code-entry").hidden).toBe(false);
+    });
+    test("Enter code instead shows the box and stops the camera", async () => {
+      const { cam } = await start();
+      $("scan-enter").click();
+      await flush();
+      expect(cam.track.stop).toHaveBeenCalledTimes(1);
+      expect($("pairing-code-entry").hidden).toBe(false);
+      expect($("pairing-message").hidden).toBe(true);
+    });
+    const see = (v: "visible" | "hidden"): void => {
+      (document as unknown as Record<string, unknown>).visibilityState = v;
+      document.dispatchEvent(new FEvent("visibilitychange") as unknown as Event);
+    };
+    /** The scan is open, the system still asks; `answer` hands over the camera. */
+    const asking = async (): Promise<{ stops: () => number[]; answer: () => Promise<void> }> => {
+      await boot();
+      camera();
+      const waiting: ((s: unknown) => void)[] = [];
+      const tracks: { stop: ReturnType<typeof vi.fn> }[] = [];
+      (navigator.mediaDevices as unknown as Record<string, unknown>).getUserMedia = () => new Promise((r) => waiting.push(r));
+      await openScreen();
+      $("btn-pairing-scan").click();
+      $("btn-pairing-scan").click(); // a double tap asks once
+      await flush();
+      expect(waiting.length).toBe(1);
+      return {
+        stops: () => tracks.map((t) => t.stop.mock.calls.length),
+        answer: async () => {
+          const t = { stop: vi.fn() };
+          tracks.push(t);
+          waiting.shift()!({ getTracks: () => [t] });
+          await flush();
+        },
+      };
+    };
+    test("a camera that arrives after Back is switched off at once", async () => {
+      const a = await asking();
+      $("scan-dialog").close();
+      await flush();
+      await a.answer();
+      expect(a.stops()).toEqual([1]);
+    });
+    test("a camera that arrives while Tide is hidden is switched off, and asked for again when Tide is back", async () => {
+      const a = await asking();
+      see("hidden");
+      await a.answer();
+      expect(a.stops()).toEqual([1]);
+      expect($("scan-dialog").open).toBe(true);
+      see("visible");
+      await a.answer();
+      expect(a.stops()).toEqual([1, 0]);
+      $("scan-dialog").close();
+      await flush();
+      expect(a.stops()).toEqual([1, 1]);
+    });
+    test("a camera picture that cannot be played counts as no camera, and the camera is switched off", async () => {
+      const a = await asking();
+      ($("scan-video") as unknown as Record<string, unknown>).play = async () => { throw new Error("NotSupportedError"); };
+      await a.answer();
+      expect(a.stops()).toEqual([1]);
+      expect($("scan-dialog").open).toBe(false);
+      expect($("pairing-code-entry").hidden).toBe(false);
+    });
+    test("another app in front stops the camera", async () => {
+      const { cam } = await start();
+      (document as unknown as Record<string, unknown>).visibilityState = "hidden";
+      document.dispatchEvent(new FEvent("visibilitychange") as unknown as Event);
+      await flush();
+      expect(cam.track.stop).toHaveBeenCalledTimes(1);
+      expect($("scan-dialog").open).toBe(false);
+    });
+  });
+
   test("owner spec 2026-12-25: a loaded QR picture ends the own offer, then pairs through the same op; a picture without a QR code shows the message, sends no accept and keeps the own offer", async () => {
     const { devices } = await boot();
     await openScreen();
@@ -512,11 +664,6 @@ describe("TR-14: Devices & sync, pairing", () => {
     $("btn-pairing-input-toggle").click();
     expect(text($("pairing-line"))).toBe("Paste the code of your other device.");
     $("devices-dialog").close();
-  });
-
-  test("TR-14 no scan button exists while no scanner is reported (the scanner is a later slice)", async () => {
-    await boot();
-    expect(env.doc.querySelectorAll("button").filter((b) => /scan/i.test(text(b)) || /scan/i.test(b.id))).toEqual([]);
   });
 
   test("TR-14 a successful pairing shows the result card with the name and the safety number; Done hides it", async () => {

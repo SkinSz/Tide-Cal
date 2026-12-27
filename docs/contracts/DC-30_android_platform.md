@@ -74,8 +74,8 @@ is planned but not in the code.
    INTERNET, ACCESS_NETWORK_STATE, CHANGE_WIFI_MULTICAST_STATE,
    POST_NOTIFICATIONS (asked at the first reminder), USE_EXACT_ALARM,
    SCHEDULE_EXACT_ALARM (Android 12 and 12L only), RECEIVE_BOOT_COMPLETED.
-   CAMERA is added with QR scanning (not built yet, WP 13) and is asked
-   at the first tap on "Scan QR code". No location, contacts or storage
+   CAMERA (camera hardware not required to install) is asked at the first
+   tap on "Scan QR code". No location, contacts or storage
    permission.
 
 5. NETWORK
@@ -120,5 +120,5 @@ is planned but not in the code.
    size of at most 100 MB. The licence list is
    docs/android_third_party_licenses.md.
    OPEN (to be added when built): the certificate digest value (known
-   when the key is created), install and update screens (WP 12);
-   scanner dependency (WP 13).
+   when the key is created), install and update screens (WP 12).
+   The camera scan adds no dependency (WP 13).

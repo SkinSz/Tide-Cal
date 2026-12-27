@@ -271,6 +271,7 @@
             <div id="pairing-qr-slot" class="pairing-qr-slot" hidden>
               <img id="pairing-qr" class="pairing-qr" alt="QR code for pairing">
             </div>
+            <button type="button" id="btn-pairing-scan" class="primary" hidden>Scan QR code</button>
             <button type="button" id="btn-pairing-load-qr">Load QR image</button>
             <input type="file" id="pairing-qr-file" accept="image/png,image/jpeg,image/webp" hidden>
             <div id="pairing-code-entry" hidden>
@@ -363,6 +364,18 @@
       </div>
     </dialog>
 
+    <!-- Phone only: the camera picture while a pairing code is scanned (scan.ts). It lies over Devices & sync. -->
+    <dialog id="scan-dialog" aria-modal="true" aria-labelledby="scan-title">
+      <div class="dlg-body scan-body">
+        <h2 id="scan-title">Scan code</h2>
+        <!-- The empty poster replaces Android's grey play symbol before the camera starts. -->
+        <video id="scan-video" muted playsinline aria-label="Camera picture" poster="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="></video>
+        <p>Point the camera at the code on your other device.</p>
+        <p id="scan-message" role="status"></p>
+        <p class="muted">Tide uses the camera only to read the pairing code.</p>
+        <button type="button" id="scan-enter">Enter code instead</button>
+      </div>
+    </dialog>
     <!-- Phone only (DC-29 4.16): the result of an import or export, and the question before a file from another app is added. -->
     <dialog id="result-dialog" aria-modal="true" aria-labelledby="result-title">
       <div class="dlg-body">

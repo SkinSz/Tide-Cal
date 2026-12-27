@@ -1,10 +1,10 @@
 // src/application/build_info.ts
 function getBuildInfo() {
   return {
-    version: "0.2.0",
-    commit: "4c6c77c84b1c0b5b146e7ad7263266411b5b8e83",
+    version: "0.3.0",
+    commit: "d46ab0d801d03c74ad4fbd02af286582d3da0abe",
     dirty: !0,
-    label: "4c6c77c84b1c-dirty"
+    label: "d46ab0d801d0-dirty"
   };
 }
 

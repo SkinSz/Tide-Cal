@@ -707,8 +707,8 @@ The desktop layout above the breakpoint is unchanged (D5).
          the recent-apps thumbnail are blocked while a code is shown
          is open item OI-3 (verify V11).
      SCAN OR ENTER A CODE (card 2; replaced by the 2026-12-25/26
-     amendment below, except the camera scan screen, which stays
-     planned for WP 13):
+     amendment below; the camera scan as built is described there
+     under CAMERA SCAN):
        - [Scan QR code] (primary) is present only where the scanner
          exists (Android; hidden on desktop, WP 13 step 3). First tap:
          the sentence "Tide uses the camera only to read the pairing
@@ -780,8 +780,25 @@ The desktop layout above the breakpoint is unchanged (D5).
          QR code gives "No pairing QR code was found in that picture. Try
          another picture, or use the pairing code instead." and sends
          nothing. Pairing messages show inside the pairing area.
-       - The camera scan (Android, [Scan QR code], TD-149 WP 13) is not
-         built yet. The QR display and "Load QR image" are built on
+       - CAMERA SCAN (Android only, TD-149 WP 13, built 2026-12-27):
+         [Scan QR code] (primary) stands above [Load QR image] in QR
+         mode, and the line reads "Show this code to your other device,
+         or scan its code." The scan screen is an ordinary full screen
+         with the app bar [Back] "Scan code", a square camera picture,
+         "Point the camera at the code on your other device.", "Tide
+         uses the camera only to read the pairing code." and [Enter code
+         instead]. The system permission question appears over it at the
+         first tap. The picture comes from the WebView's own camera
+         access and goes through the reader of [Load QR image]; no
+         scanner plugin and no transparent WebView (replaces V12). Only
+         a text with the shape of a Tide pairing code is taken; any
+         other QR code shows "That is not a Tide pairing code." and
+         scanning goes on. The camera stops on a result, on Back and
+         when Tide leaves the screen. A scanned code runs the same
+         [Pair device] path. Camera denied or missing: text mode opens
+         with "Camera access is off. Paste the code instead, or allow
+         the camera in Android settings."
+       - The QR display and "Load QR image" are built on
          Linux, Windows and Android (TD-149 WP 6c). Typing the code by hand is not offered: the box exists
          for pasting.
        - OI-11 is closed by this: "typed" means pasted.
@@ -1194,10 +1211,10 @@ SK-9  Devices & sync                                        [4.14]
 |  Start fresh ...                     |
 +--------------------------------------+
 
-SK-10 Scan screen (WP 13, not built) / pairing result       [4.14]
+SK-10 Scan screen (WP 13) / pairing result       [4.14]
 +--------------------------------------+
 | [<] Scan code                        |
-|  (camera view fills the screen)      |
+|  (square camera picture)             |
 |        +---------+                   |
 |        |         |                   |
 |        +---------+                   |
@@ -1387,7 +1404,7 @@ bounds and content descriptions.
         autofocus (DC-14 §4.2); after Keep the next conflict opens;
         the empty text appears when none is left.
   TR-14 vitest. Devices & sync (as amended 2026-12-25/26, see 4.14):
-        the scan button (WP 13, not built) exists only when the scanner
+        the scan button (WP 13) exists only when the scanner
         is reported present; the QR block exists only in QR mode while
         an offer is open and has a white background in both themes;
         there is no "Create code" and no "Cancel offer" button; an
@@ -1435,10 +1452,10 @@ bounds and content descriptions.
         shows the confirm sheet, then the result sheet; Cancel imports
         nothing (event count unchanged); sharing the export reaches
         the share sheet.
-  TR-24 emulator (WP 13, not built). Pairing: camera permission
+  TR-24 emulator (WP 13). Pairing: camera permission
         prompt appears only at the first scan tap, never at start;
-        scanning a QR that is not a Tide code shows the existing refusal
-        text; denying the permission shows the paste-code hint (the
+        scanning a QR that is not a Tide code shows "That is not a
+        Tide pairing code." and goes on; denying the permission shows the paste-code hint (the
         code is pasted, never typed, see 4.14 amendment and DC-05 F.2);
         WP 13 device tests otherwise unchanged.
   TR-25 emulator. Swipe and scroll: a vertical fling in the day list
@@ -1485,7 +1502,7 @@ bounds and content descriptions.
         sets FLAG_SECURE and keeps the screen awake (V11). The 2026-12-26
         amendment of 4.14 says the code is not treated as a secret
         beyond the offer's life, so no extra guarding is built. The
-        scanner dependency decision (TD-149 WP 13 step 5) is open.
+        camera scan needs no scanner dependency (TD-149 WP 13).
   OI-4  DC-13: wording "Please restart Tide" (main.ts:95) for a phone;
         process model and core_exit event (WP 3).
   OI-5  DC-18 / DC-23: content URIs, share, "Share calendar file"
@@ -1541,8 +1558,8 @@ bounds and content descriptions.
   V10 Whether HTML5 drag events fire from touch (TD-149 4.3: INFERRED
       no). Not relied on.
   V11 FLAG_SECURE and screen-awake while a pairing code is shown.
-  V12 Windowed scanner: camera behind a transparent WebView, the
-      screen state under it, and no-internet operation (WP 13).
+  V12 (Dropped 2026-12-27: the scan uses no scanner plugin and no
+      transparent WebView, see 4.14 CAMERA SCAN.)
   V13 Predictive back (Android 13+) with sheets and the dispatcher.
   V14 Notification tap payload reaches the page before first render.
   V15 First-frame colour for a Light-theme user.

@@ -76,7 +76,7 @@ function wireDragClose(dlg: HTMLDialogElement): void {
 
 const BEHIND = "body > :not(dialog):not(script):not(style)";
 /** Full screens (DC-29 3 "screen") and the two bottom sheets of slice 6c; phone_screens.ts gives the screens their app bar. */
-export const SCREEN_IDS = ["conflict-dialog", "devices-dialog", "sync-errors-dialog", "paired-devices-dialog", "options-dialog"];
+export const SCREEN_IDS = ["conflict-dialog", "devices-dialog", "sync-errors-dialog", "paired-devices-dialog", "options-dialog", "scan-dialog"];
 export const BOTTOM_IDS = ["details-dialog", "scope-dialog", "result-dialog", "share-dialog"];
 const SHEET_IDS = ["event-dialog", ...BOTTOM_IDS, ...SCREEN_IDS];
 

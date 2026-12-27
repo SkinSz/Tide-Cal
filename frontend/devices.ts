@@ -11,9 +11,10 @@ import { shortId, type PairedDeviceEntry } from "./device-label.ts";
 import { createNameEditor } from "./name_editor.ts";
 import { manualSyncLine, type ManualSyncEntry } from "./sync_lines.ts";
 import { isPhone } from "./phone.ts";
-import { resetMode, setOfferCode, setOfferNote, setPairingMessage, toggleMode } from "./pairing_layout.ts";
+import { resetMode, setOfferCode, setOfferNote, setPairingMessage, showTextMode, toggleMode } from "./pairing_layout.ts";
 import { decodeQrPixels, looksLikePairingCode } from "./pairing_qr.ts";
 import { readImagePixels } from "./qr_image.ts";
+import { CAMERA_OFF_TEXT, scanPairingCode } from "./scan.ts";
 import { renderStartFreshBlock, startFreshRequest, type RestoreView } from "./restore_warning.ts";
 
 /** Tauri `sync_op` passthrough; shared by the Devices and Sync Errors views. */
@@ -327,7 +328,7 @@ async function renderDeviceInfo(): Promise<void> {
 let accepting = false;
 
 function setAcceptControls(disabled: boolean): void {
-  for (const id of ["btn-pairing-accept", "btn-pairing-load-qr", "btn-pairing-paste"]) {
+  for (const id of ["btn-pairing-accept", "btn-pairing-scan", "btn-pairing-load-qr", "btn-pairing-paste"]) {
     const b = document.getElementById(id) as HTMLButtonElement | null;
     if (b) b.disabled = disabled;
   }
@@ -417,6 +418,25 @@ async function loadQrImage(file: File | undefined): Promise<void> {
     return;
   }
   await acceptPairing(code.trim());
+}
+
+let scanning = false;
+
+/** "Scan QR code": the camera reads the code, then pairing runs exactly as "Pair device" does. */
+async function scanQrCode(): Promise<void> {
+  if (accepting || scanning) return;
+  scanning = true;
+  setPairingMessage("");
+  try {
+    const r = await scanPairingCode();
+    if (typeof r === "object") return await acceptPairing(r.code);
+    if (r === "cancelled") return;
+    showTextMode();
+    document.getElementById("btn-pairing-input-toggle")?.focus(); // the scan button is hidden now; the box would open the keyboard
+    if (r === "off") pairingMessage(CAMERA_OFF_TEXT);
+  } finally {
+    scanning = false;
+  }
 }
 
 /** The code is about 300 characters and is never typed (DC-05): the clipboard fills the box. */
@@ -552,6 +572,7 @@ export function initDevices(): void {
     .getElementById("btn-pairing-copy")
     ?.addEventListener("click", () => void copyPairingCode());
   document.getElementById("btn-pairing-input-toggle")?.addEventListener("click", toggleMode);
+  document.getElementById("btn-pairing-scan")?.addEventListener("click", () => void scanQrCode());
   document.getElementById("btn-pairing-load-qr")?.addEventListener("click", () => document.getElementById("pairing-qr-file")?.click());
   document.getElementById("pairing-qr-file")?.addEventListener("change", (e) => {
     const f = e.target as HTMLInputElement;

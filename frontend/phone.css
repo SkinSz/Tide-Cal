@@ -402,7 +402,8 @@
   #devices-dialog[open],
   #sync-errors-dialog[open],
   #paired-devices-dialog[open],
-  #options-dialog[open] {
+  #options-dialog[open],
+  #scan-dialog[open] {
     display: flex;
     flex-direction: column;
     margin: 0;
@@ -421,7 +422,8 @@
   #devices-dialog .dlg-body,
   #sync-errors-dialog .dlg-body,
   #paired-devices-dialog .dlg-body,
-  #options-dialog .dlg-body {
+  #options-dialog .dlg-body,
+  #scan-dialog .dlg-body {
     flex: 1 1 auto;
     min-width: 0;
     max-width: none;

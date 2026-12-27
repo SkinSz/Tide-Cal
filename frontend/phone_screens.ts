@@ -16,6 +16,7 @@ const TITLES: Record<string, string> = {
   "sync-errors-dialog": "sync-errors-title",
   "paired-devices-dialog": "paired-devices-title",
   "options-dialog": "options-title",
+  "scan-dialog": "scan-title",
 };
 
 function setBar(dlgId: string, on: boolean): void {

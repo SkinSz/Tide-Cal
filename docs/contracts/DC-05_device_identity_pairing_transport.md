@@ -1357,7 +1357,7 @@ E.3 The address in connect.ip is the address the host reports for the
     non-internal IPv4 address. It stays an untrusted hint (§5.1 b).
 
 ==================================================
-AMENDMENT 2026-12-25/26 (owner) - QR FIRST, PASTE OR PICTURE (QR display and picture reading: built, TD-149 WP 6c; camera scan: not built, WP 13)
+AMENDMENT 2026-12-25/26 (owner) - QR FIRST, PASTE OR PICTURE (QR display and picture reading: built, TD-149 WP 6c; camera scan on Android: built, WP 13)
 ==================================================
 
 F.1 One code text, several ways to show and enter it. The text of the
@@ -1374,8 +1374,8 @@ F.1 One code text, several ways to show and enter it. The text of the
        the same decoder and the same ceremony (B.1 to B.10, safety
        number included) as pasted text. No pairing or crypto step
        changes.
-    c) Camera scan on Android is not built (WP 13) and will read the
-       same QR code. Showing the QR code and loading a QR picture are
+    c) Camera scan on Android (WP 13) reads the same QR code and runs
+       the same ceremony. Showing the QR code and loading a QR picture are
        built on Linux, Windows and Android (branch feat/android-wp6,
        commit 74a01d3).
 F.2 The code is never typed by hand: it is too long, and B.D P1 stays

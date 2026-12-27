@@ -901,3 +901,10 @@ dialog label.check select { padding-right: 26px; }
 #ev-until.is-empty:not(:focus)::-webkit-datetime-edit-day-field,
 #ev-until.is-empty:not(:focus)::-webkit-datetime-edit-year-field,
 #ev-until.is-empty:not(:focus)::-webkit-datetime-edit-text { color: transparent; }
+
+/* Scan code (Android): outside the phone rules, because an unfolded phone or a tablet shows it as a dialog. */
+.scan-body { display: flex; flex-direction: column; gap: 12px; }
+.scan-body p { margin: 0; font-size: 1rem; }
+.scan-body button { width: 100%; }
+/* The square is exactly the part of the camera picture that is read. */
+#scan-video { width: min(100%, 60dvh); aspect-ratio: 1; align-self: center; object-fit: cover; background: #000; border-radius: 8px; }
